@@ -1,0 +1,431 @@
+use std::sync::Arc;
+
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::time::{sleep, Duration};
+use tracing::info;
+
+use crate::chat::actor::{ChatActor, ChatCommand};
+use crate::chat::message::DecryptedChatMessage;
+use crate::config::MeshConfig;
+use crate::crypto::Keypair;
+use crate::discovery::actor::{DiscoveryActor, DiscoveryCommand};
+use crate::error::Result;
+use crate::event::MeshEvent;
+use crate::identity::{NodeId, NodeInfo};
+use crate::invitation;
+use crate::membership::actor::{MembershipActor, MembershipQuery};
+use crate::plumtree::actor::{PlumtreeActor, PlumtreeCommand};
+use crate::protocol::messages::Message;
+use crate::router::MessageRouter;
+use crate::topology::actor::{TopologyActor, TopologyCommand};
+use crate::transport::tcp::TcpTransport;
+use crate::transport::udp::UdpTransport;
+
+/// The main mesh node — a thin launcher that wires actors together.
+pub struct MeshNode {
+    id: NodeId,
+    info: NodeInfo,
+    keypair: Keypair,
+    tcp: Arc<TcpTransport>,
+    event_tx: broadcast::Sender<MeshEvent>,
+    topology_cmd_tx: mpsc::Sender<TopologyCommand>,
+    plumtree_cmd_tx: mpsc::Sender<PlumtreeCommand>,
+    #[allow(dead_code)]
+    discovery_cmd_tx: mpsc::Sender<DiscoveryCommand>,
+    chat_cmd_tx: mpsc::Sender<ChatCommand>,
+    membership_query_tx: mpsc::Sender<MembershipQuery>,
+}
+
+impl MeshNode {
+    /// Start a new mesh node with the given configuration.
+    pub async fn start(config: MeshConfig) -> Result<Self> {
+        let id = NodeId::new();
+        info!("Starting mesh node {id}");
+
+        // ── Keypair ───────────────────────────────────────────────────
+        let keypair = match config.keypair_seed {
+            Some(seed) => Keypair::from_seed(seed),
+            None => Keypair::generate(),
+        };
+
+        // ── TCP transport ────────────────────────────────────────────
+        let (tcp_incoming_tx, tcp_incoming_rx) = mpsc::channel(256);
+        let tcp = Arc::new(TcpTransport::new(
+            config.bind_addr,
+            tcp_incoming_tx,
+            config.connect_timeout,
+        ));
+        let (listener, actual_addr) = tcp.listen().await?;
+
+        let info = NodeInfo {
+            id,
+            tcp_addr: actual_addr,
+            pub_key: keypair.pub_key_bytes(),
+        };
+
+        // ── UDP transport (ephemeral port) ───────────────────────────
+        let _udp = Arc::new(
+            UdpTransport::bind("0.0.0.0:0".parse().unwrap(), config.discovery_port).await?,
+        );
+
+        // ── Event bus ────────────────────────────────────────────────
+        let (event_tx, _) = broadcast::channel(256);
+        let (disconnect_tx, disconnect_rx) = mpsc::channel(64);
+
+        // ── Actor channels ───────────────────────────────────────────
+        let (membership_msg_tx, membership_msg_rx) = mpsc::channel(256);
+        let (plumtree_msg_tx, plumtree_msg_rx) = mpsc::channel(256);
+        let (topology_msg_tx, topology_msg_rx) = mpsc::channel(256);
+
+        let (topology_cmd_tx, topology_cmd_rx) = mpsc::channel(16);
+        let (plumtree_cmd_tx, plumtree_cmd_rx) = mpsc::channel(16);
+        let (discovery_cmd_tx, discovery_cmd_rx) = mpsc::channel(16);
+        let (chat_cmd_tx, chat_cmd_rx) = mpsc::channel(16);
+
+        // Inter-actor query channels
+        let (alive_query_tx, alive_query_rx) = mpsc::channel(16);
+        let (member_query_tx, member_query_rx) = mpsc::channel(16);
+        let (membership_query_tx, membership_query_rx) = mpsc::channel(32);
+
+        // ── TCP accept loop ──────────────────────────────────────────
+        tcp.spawn_accept_loop(listener, disconnect_tx.clone());
+
+        // ── Message router ───────────────────────────────────────────
+        let router = MessageRouter::new(membership_msg_tx, plumtree_msg_tx, topology_msg_tx);
+        router.spawn(tcp_incoming_rx);
+
+        // ── Topology actor ───────────────────────────────────────────
+        let topology_actor = TopologyActor::new(
+            id,
+            info.clone(),
+            config.clone(),
+            tcp.clone(),
+            event_tx.clone(),
+            topology_msg_rx,
+            topology_cmd_rx,
+            disconnect_rx,
+            disconnect_tx.clone(),
+            alive_query_tx,
+            Some(membership_query_tx.clone()),
+            config.require_invitation,
+        );
+        tokio::spawn(topology_actor.run());
+
+        // ── Membership actor ─────────────────────────────────────────
+        let membership_actor = MembershipActor::new(
+            id,
+            info.clone(),
+            config.clone(),
+            tcp.clone(),
+            event_tx.clone(),
+            membership_msg_rx,
+            alive_query_rx,
+            member_query_rx,
+            membership_query_rx,
+        );
+        tokio::spawn(membership_actor.run());
+
+        // ── Plumtree actor ───────────────────────────────────────────
+        let plumtree_actor = PlumtreeActor::new(
+            id,
+            config.clone(),
+            tcp.clone(),
+            event_tx.clone(),
+            plumtree_msg_rx,
+            plumtree_cmd_rx,
+        );
+        tokio::spawn(plumtree_actor.run());
+
+        // ── Chat actor ───────────────────────────────────────────────
+        let chat_actor = ChatActor::new(
+            id,
+            &keypair,
+            plumtree_cmd_tx.clone(),
+            membership_query_tx.clone(),
+            event_tx.clone(),
+            chat_cmd_rx,
+        );
+        tokio::spawn(chat_actor.run());
+
+        // ── Discovery actor ──────────────────────────────────────────
+        let (discovery_ready_tx, discovery_ready_rx) = oneshot::channel();
+        let discovery_actor = DiscoveryActor::new(
+            id,
+            info.clone(),
+            config.clone(),
+            tcp.clone(),
+            event_tx.clone(),
+            disconnect_tx,
+            discovery_cmd_rx,
+            member_query_tx,
+            discovery_ready_tx,
+        );
+        tokio::spawn(discovery_actor.run());
+
+        // Wait for initial discovery to complete (responder up + peer scan done)
+        let _ = discovery_ready_rx.await;
+
+        // Wait until min_degree connections established or timeout elapses.
+        let _ = tokio::time::timeout(config.startup_readiness_timeout, async {
+            loop {
+                if tcp.peer_count().await >= config.min_degree {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+
+        info!("Mesh node {id} started on {actual_addr}");
+        Ok(Self {
+            id,
+            info,
+            keypair,
+            tcp,
+            event_tx,
+            topology_cmd_tx,
+            plumtree_cmd_tx,
+            discovery_cmd_tx,
+            chat_cmd_tx,
+            membership_query_tx,
+        })
+    }
+
+    /// Broadcast data to all nodes via the Plumtree epidemic broadcast tree.
+    pub async fn broadcast(&self, data: &[u8]) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.plumtree_cmd_tx
+            .send(PlumtreeCommand::Broadcast {
+                payload: data.to_vec(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+        let _ = reply_rx.await;
+        Ok(())
+    }
+
+    /// Send data directly to a specific peer.
+    pub async fn send(&self, target: NodeId, data: &[u8]) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.plumtree_cmd_tx
+            .send(PlumtreeCommand::Send {
+                target,
+                payload: data.to_vec(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+        reply_rx
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?
+    }
+
+    /// Send an encrypted broadcast chat message to all nodes.
+    pub async fn send_chat(&self, plaintext: &[u8]) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.chat_cmd_tx
+            .send(ChatCommand::SendBroadcast {
+                plaintext: plaintext.to_vec(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+        reply_rx
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?
+    }
+
+    /// Send an encrypted direct chat message to a specific node.
+    pub async fn send_direct_chat(&self, recipient: NodeId, plaintext: &[u8]) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.chat_cmd_tx
+            .send(ChatCommand::SendDirect {
+                recipient,
+                plaintext: plaintext.to_vec(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+        reply_rx
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?
+    }
+
+    /// Get decrypted chat message history after a given timestamp.
+    pub async fn chat_history(&self, after_ms: u64) -> Vec<DecryptedChatMessage> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .chat_cmd_tx
+            .send(ChatCommand::GetHistory {
+                after_ms,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        reply_rx.await.unwrap_or_default()
+    }
+
+    /// Sync chat history from a specific peer.
+    pub async fn sync_chat_from(&self, peer: NodeId, after_ms: u64) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.chat_cmd_tx
+            .send(ChatCommand::SyncFrom {
+                peer,
+                after_ms,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+        reply_rx
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?
+    }
+
+    /// Load previously persisted messages into the ChatActor's in-memory history.
+    /// These become available for sync responses when new peers join.
+    pub async fn load_chat_history(&self, messages: Vec<DecryptedChatMessage>) -> Result<()> {
+        self.chat_cmd_tx
+            .send(ChatCommand::LoadHistory { messages })
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+        Ok(())
+    }
+
+    /// Invite a node (by pub_key) to join the mesh.
+    pub async fn invite(&self, invitee_pub_key: [u8; 32]) -> Result<()> {
+        let inv = invitation::create_invitation(&self.keypair, invitee_pub_key);
+        let key = invitation::scuttlebutt_key(&invitee_pub_key);
+        let value = bincode::serialize(&inv).map_err(|e| crate::error::MeshError::Codec(e))?;
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.membership_query_tx
+            .send(MembershipQuery::SetLocal {
+                key,
+                value,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+        reply_rx
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+        Ok(())
+    }
+
+    /// Revoke a node's key, preventing it from connecting to the mesh.
+    pub async fn revoke(&self, revoked_pub_key: [u8; 32]) -> Result<()> {
+        let rev = invitation::create_revocation(&self.keypair, revoked_pub_key);
+        let key = invitation::scuttlebutt_revoke_key(&revoked_pub_key);
+        let value =
+            bincode::serialize(&rev).map_err(|e| crate::error::MeshError::Codec(e))?;
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.membership_query_tx
+            .send(MembershipQuery::SetLocal {
+                key,
+                value,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+        reply_rx
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+        Ok(())
+    }
+
+    /// Set this node's display nickname (propagated via Scuttlebutt).
+    pub async fn set_nick(&self, nick: &str) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.membership_query_tx
+            .send(MembershipQuery::SetLocal {
+                key: "nick".to_string(),
+                value: nick.as_bytes().to_vec(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+        reply_rx
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+        Ok(())
+    }
+
+    /// Get all known mesh members with their pub_key and nick.
+    pub async fn members(
+        &self,
+    ) -> Vec<crate::membership::actor::MemberInfo> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .membership_query_tx
+            .send(MembershipQuery::GetMembers {
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        reply_rx.await.unwrap_or_default()
+    }
+
+    /// Get this node's Ed25519 public key.
+    pub fn pub_key(&self) -> [u8; 32] {
+        self.keypair.pub_key_bytes()
+    }
+
+    /// Subscribe to mesh events.
+    pub fn subscribe(&self) -> broadcast::Receiver<MeshEvent> {
+        self.event_tx.subscribe()
+    }
+
+    /// Get list of directly connected peer IDs.
+    pub async fn connections(&self) -> Vec<NodeId> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .topology_cmd_tx
+            .send(TopologyCommand::GetConnections(reply_tx))
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        reply_rx.await.unwrap_or_default()
+    }
+
+    /// Get this node's ID.
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+
+    /// Get this node's info.
+    pub fn info(&self) -> &NodeInfo {
+        &self.info
+    }
+
+    /// Gracefully shut down the node.
+    pub async fn shutdown(self) -> Result<()> {
+        info!("Shutting down mesh node {}", self.id);
+
+        // Notify peers
+        let leave = Message::Leave { id: self.id };
+        self.tcp.broadcast_msg(leave).await;
+
+        // Give a moment for the leave message to propagate
+        sleep(Duration::from_millis(100)).await;
+
+        // Drop command channels which will cause actors to wind down
+        drop(self.topology_cmd_tx);
+        drop(self.plumtree_cmd_tx);
+        drop(self.discovery_cmd_tx);
+        drop(self.chat_cmd_tx);
+        drop(self.membership_query_tx);
+
+        info!("Mesh node {} shut down", self.id);
+        Ok(())
+    }
+}
