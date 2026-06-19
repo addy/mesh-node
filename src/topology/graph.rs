@@ -149,10 +149,9 @@ impl TopologyGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
 
     fn nid() -> NodeId {
-        NodeId(Uuid::new_v4())
+        NodeId::random()
     }
 
     #[test]

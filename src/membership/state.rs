@@ -9,7 +9,8 @@ use crate::identity::NodeId;
 ///
 /// Special keys:
 /// - `"heartbeat"` — bumped periodically for failure detection
-/// - `"tcp_addr"` — the node's TCP listen address
+/// - `"nick"` — the node's display nickname
+/// - `"invite:*"` / `"revoke:*"` — membership invitations and revocations
 pub struct ScuttlebuttState {
     /// `node -> (key -> (value, version))`
     entries: HashMap<NodeId, HashMap<String, (Vec<u8>, u64)>>,
@@ -140,10 +141,9 @@ impl ScuttlebuttState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
 
     fn nid() -> NodeId {
-        NodeId(Uuid::new_v4())
+        NodeId::random()
     }
 
     #[test]

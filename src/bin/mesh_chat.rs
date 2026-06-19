@@ -1,9 +1,22 @@
 use std::net::SocketAddr;
+use std::str::FromStr;
 
 use clap::Parser;
+use iroh::EndpointAddr;
+use iroh_tickets::endpoint::EndpointTicket;
 use mesh_node::crypto;
-use mesh_node::{MeshConfig, MeshEvent, MeshNode};
+use mesh_node::{MeshConfig, MeshEvent, MeshNode, NodeId};
 use tokio::io::{AsyncBufReadExt, BufReader};
+
+/// Parse a seed string as either a full node ticket or a bare NodeId.
+fn parse_seed(s: &str) -> Option<EndpointTicket> {
+    if let Ok(ticket) = EndpointTicket::from_str(s) {
+        return Some(ticket);
+    }
+    NodeId::from_str(s)
+        .ok()
+        .map(|id| EndpointTicket::new(EndpointAddr::new(id.0)))
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "mesh-chat", about = "Encrypted P2P chat over mesh-node")]
@@ -12,19 +25,12 @@ struct Args {
     #[arg(short, long)]
     nick: String,
 
-    /// TCP port to bind for peer connections (0 = auto)
-    #[arg(short, long, default_value = "9000")]
-    port: u16,
+    /// Optional fixed UDP port for the iroh endpoint (default: ephemeral)
+    #[arg(short, long)]
+    port: Option<u16>,
 
-    /// UDP port for LAN discovery broadcasts
-    #[arg(short, long, default_value = "9999")]
-    discovery_port: u16,
-
-    /// Bind address (use your Tailscale IP for remote, 0.0.0.0 for LAN)
-    #[arg(short, long, default_value = "0.0.0.0")]
-    bind: String,
-
-    /// Seed peer address (repeatable, e.g. --seed alice-macbook.ts.net:9000)
+    /// Seed peer to bootstrap from: a node ticket (`endpoint…`) or a bare NodeId.
+    /// Repeatable.
     #[arg(short, long)]
     seed: Vec<String>,
 
@@ -72,22 +78,15 @@ async fn main() -> anyhow::Result<()> {
         seed
     });
 
-    let bind_addr: SocketAddr = format!("{}:{}", args.bind, args.port).parse()?;
+    let bind_addr: Option<SocketAddr> = args.port.map(|p| SocketAddr::from(([0, 0, 0, 0], p)));
 
-    // Resolve seed addresses (supports DNS names like Tailscale MagicDNS)
+    // Parse seeds as node tickets or bare NodeIds (no DNS resolution — iroh
+    // addresses peers by NodeId).
     let mut seed_peers = Vec::new();
     for seed in &args.seed {
-        match tokio::net::lookup_host(seed).await {
-            Ok(mut addrs) => {
-                if let Some(addr) = addrs.next() {
-                    seed_peers.push(addr);
-                } else {
-                    eprintln!("Warning: {seed} resolved to no addresses, skipping");
-                }
-            }
-            Err(e) => {
-                eprintln!("Warning: failed to resolve {seed}: {e}");
-            }
+        match parse_seed(seed) {
+            Some(ticket) => seed_peers.push(ticket),
+            None => eprintln!("Warning: could not parse seed '{seed}', skipping"),
         }
     }
 
@@ -98,7 +97,6 @@ async fn main() -> anyhow::Result<()> {
     };
     let config = MeshConfig {
         bind_addr,
-        discovery_port: args.discovery_port,
         seed_peers,
         keypair_seed,
         require_invitation: args.invite_only,
@@ -113,9 +111,10 @@ async fn main() -> anyhow::Result<()> {
 
     let pk = node.pub_key();
     eprintln!("You are: {} [{}]", args.nick, short_id(&pk));
-    eprintln!("Listening on: {}", node.info().tcp_addr);
+    eprintln!("Your node ticket (share to let peers connect):");
+    eprintln!("  {}", node.ticket());
     if !args.seed.is_empty() {
-        eprintln!("Seeding to: {:?} (resolved: {:?})", args.seed, resolved_seeds);
+        eprintln!("Seeding to {} peer(s)", resolved_seeds.len());
     }
     eprintln!();
     if args.invite_only {
@@ -171,7 +170,7 @@ async fn main() -> anyhow::Result<()> {
                     eprintln!("Nick:    {}", our_nick);
                     eprintln!("Pub key: {}", crypto::to_hex(&our_pub_key));
                     eprintln!("Node ID: {}", node.id());
-                    eprintln!("Address: {}", node.info().tcp_addr);
+                    eprintln!("Ticket:  {}", node.ticket());
                 } else if let Some(hex) = line.strip_prefix("/invite ") {
                     let hex = hex.trim();
                     let Some(bytes) = crypto::from_hex(hex) else {

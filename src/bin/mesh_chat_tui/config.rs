@@ -3,42 +3,14 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatConfig {
     pub nick: String,
-    #[serde(default = "default_port")]
-    pub port: u16,
-    #[serde(default = "default_discovery_port")]
-    pub discovery_port: u16,
-    #[serde(default = "default_bind")]
-    pub bind_addr: String,
+    /// Seed peers to bootstrap from: node tickets (`endpoint…`) or bare NodeIds.
     #[serde(default)]
     pub seed_peers: Vec<String>,
     #[serde(default)]
     pub wan_mode: bool,
-}
-
-fn default_port() -> u16 {
-    0
-}
-fn default_discovery_port() -> u16 {
-    9999
-}
-fn default_bind() -> String {
-    "0.0.0.0".to_string()
-}
-
-impl Default for ChatConfig {
-    fn default() -> Self {
-        Self {
-            nick: String::new(),
-            port: default_port(),
-            discovery_port: default_discovery_port(),
-            bind_addr: default_bind(),
-            seed_peers: Vec::new(),
-            wan_mode: false,
-        }
-    }
 }
 
 pub fn config_dir() -> PathBuf {

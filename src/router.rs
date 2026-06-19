@@ -56,11 +56,6 @@ impl MessageRouter {
                     warn!("Topology actor channel full, dropping message from {from}");
                 }
             }
-
-            // Discovery messages should not arrive over TCP
-            Message::DiscoveryRequest { .. } | Message::DiscoveryResponse { .. } => {
-                warn!("Received discovery message over TCP from {from}, ignoring");
-            }
         }
     }
 
@@ -78,10 +73,9 @@ impl MessageRouter {
 mod tests {
     use super::*;
     use crate::protocol::messages::MessageId;
-    use uuid::Uuid;
 
     fn nid() -> NodeId {
-        NodeId(Uuid::new_v4())
+        NodeId::random()
     }
 
     #[test]
@@ -194,11 +188,7 @@ mod tests {
 
         let router = MessageRouter::new(membership_tx, plumtree_tx, topology_tx);
         let from = nid();
-        let info = crate::identity::NodeInfo {
-            id: from,
-            tcp_addr: "127.0.0.1:9000".parse().unwrap(),
-            pub_key: [0u8; 32],
-        };
+        let info = crate::identity::NodeInfo { id: from };
 
         router.route(from, Message::ConnectRequest { from: info });
 

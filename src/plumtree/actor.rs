@@ -10,7 +10,7 @@ use crate::identity::NodeId;
 use crate::plumtree::state::PlumtreeState;
 use crate::protocol::messages::{Message, MessageId};
 use crate::router::InboundMessage;
-use crate::transport::tcp::TcpTransport;
+use crate::transport::iroh::IrohTransport;
 
 /// Commands sent to the PlumtreeActor from the application API.
 pub enum PlumtreeCommand {
@@ -31,7 +31,7 @@ pub struct PlumtreeActor {
     our_id: NodeId,
     config: MeshConfig,
     state: PlumtreeState,
-    tcp: Arc<TcpTransport>,
+    tcp: Arc<IrohTransport>,
     event_tx: broadcast::Sender<MeshEvent>,
     msg_rx: mpsc::Receiver<InboundMessage>,
     cmd_rx: mpsc::Receiver<PlumtreeCommand>,
@@ -43,7 +43,7 @@ impl PlumtreeActor {
     pub fn new(
         our_id: NodeId,
         config: MeshConfig,
-        tcp: Arc<TcpTransport>,
+        tcp: Arc<IrohTransport>,
         event_tx: broadcast::Sender<MeshEvent>,
         msg_rx: mpsc::Receiver<InboundMessage>,
         cmd_rx: mpsc::Receiver<PlumtreeCommand>,

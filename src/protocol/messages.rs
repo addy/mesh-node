@@ -1,41 +1,39 @@
 use crate::identity::{NodeId, NodeInfo};
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
-use uuid::Uuid;
 
 /// Unique identifier for a broadcast message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct MessageId(pub Uuid);
+pub struct MessageId([u8; 16]);
 
 impl MessageId {
     pub fn new() -> Self {
-        Self(Uuid::new_v4())
+        Self(rand::random())
+    }
+}
+
+impl Default for MessageId {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 impl std::fmt::Display for MessageId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", &self.0.to_string()[..8])
+        for b in &self.0[..4] {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
     }
 }
 
 /// Wire protocol message enum.
+///
+/// All variants travel over the per-peer iroh QUIC bi-stream (bincode, length
+/// prefixed). Peer discovery and addressing are handled by iroh itself, so there
+/// are no discovery messages on the wire.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Message {
-    // ── Discovery (UDP) ──────────────────────────────────────────────
-    DiscoveryRequest {
-        id: NodeId,
-        tcp_addr: SocketAddr,
-        pub_key: [u8; 32],
-    },
-    DiscoveryResponse {
-        id: NodeId,
-        tcp_addr: SocketAddr,
-        pub_key: [u8; 32],
-        members: Vec<NodeInfo>,
-    },
-
-    // ── Scuttlebutt anti-entropy (TCP) ───────────────────────────────
+    // ── Scuttlebutt anti-entropy ─────────────────────────────────────
     /// Digest: for each known node, the max version per key.
     ScuttlebuttDigest {
         from: NodeId,
@@ -49,7 +47,7 @@ pub enum Message {
         deltas: Vec<(NodeId, String, Vec<u8>, u64)>,
     },
 
-    // ── Plumtree epidemic broadcast (TCP) ────────────────────────────
+    // ── Plumtree epidemic broadcast ──────────────────────────────────
     /// Full broadcast message (eager push).
     Gossip {
         message_id: MessageId,
@@ -72,7 +70,7 @@ pub enum Message {
         from: NodeId,
     },
 
-    // ── Topology management (TCP) ────────────────────────────────────
+    // ── Topology management ──────────────────────────────────────────
     ConnectRequest {
         from: NodeInfo,
     },
@@ -84,7 +82,7 @@ pub enum Message {
         reason: String,
     },
 
-    // ── Lifecycle (TCP) ──────────────────────────────────────────────
+    // ── Lifecycle ────────────────────────────────────────────────────
     Leave {
         id: NodeId,
     },
@@ -103,14 +101,13 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
 
     #[test]
     fn roundtrip_scuttlebutt_digest() {
         let msg = Message::ScuttlebuttDigest {
-            from: NodeId(Uuid::new_v4()),
+            from: NodeId::random(),
             digests: vec![(
-                NodeId(Uuid::new_v4()),
+                NodeId::random(),
                 vec![("heartbeat".to_string(), 42)],
             )],
         };
@@ -128,11 +125,11 @@ mod tests {
     #[test]
     fn roundtrip_scuttlebutt_delta() {
         let msg = Message::ScuttlebuttDelta {
-            from: NodeId(Uuid::new_v4()),
+            from: NodeId::random(),
             deltas: vec![(
-                NodeId(Uuid::new_v4()),
-                "tcp_addr".to_string(),
-                b"127.0.0.1:9000".to_vec(),
+                NodeId::random(),
+                "nick".to_string(),
+                b"alice".to_vec(),
                 1,
             )],
         };
@@ -141,7 +138,7 @@ mod tests {
         match decoded {
             Message::ScuttlebuttDelta { deltas, .. } => {
                 assert_eq!(deltas.len(), 1);
-                assert_eq!(deltas[0].1, "tcp_addr");
+                assert_eq!(deltas[0].1, "nick");
             }
             _ => panic!("wrong variant"),
         }
@@ -151,8 +148,8 @@ mod tests {
     fn roundtrip_gossip() {
         let msg = Message::Gossip {
             message_id: MessageId::new(),
-            from: NodeId(Uuid::new_v4()),
-            origin: NodeId(Uuid::new_v4()),
+            from: NodeId::random(),
+            origin: NodeId::random(),
             payload: b"hello mesh".to_vec(),
         };
         let encoded = msg.encode().unwrap();
@@ -168,7 +165,7 @@ mod tests {
         let mid = MessageId::new();
         let msg = Message::IHave {
             message_id: mid,
-            from: NodeId(Uuid::new_v4()),
+            from: NodeId::random(),
         };
         let encoded = msg.encode().unwrap();
         let decoded = Message::decode(&encoded).unwrap();
@@ -183,7 +180,7 @@ mod tests {
         let mid = MessageId::new();
         let msg = Message::Graft {
             message_id: mid,
-            from: NodeId(Uuid::new_v4()),
+            from: NodeId::random(),
         };
         let encoded = msg.encode().unwrap();
         let decoded = Message::decode(&encoded).unwrap();
@@ -195,7 +192,7 @@ mod tests {
 
     #[test]
     fn roundtrip_prune() {
-        let nid = NodeId(Uuid::new_v4());
+        let nid = NodeId::random();
         let msg = Message::Prune { from: nid };
         let encoded = msg.encode().unwrap();
         let decoded = Message::decode(&encoded).unwrap();
@@ -208,9 +205,7 @@ mod tests {
     #[test]
     fn roundtrip_connect_request() {
         let info = NodeInfo {
-            id: NodeId(Uuid::new_v4()),
-            tcp_addr: "127.0.0.1:9000".parse().unwrap(),
-            pub_key: [0u8; 32],
+            id: NodeId::random(),
         };
         let msg = Message::ConnectRequest { from: info.clone() };
         let encoded = msg.encode().unwrap();
@@ -223,7 +218,7 @@ mod tests {
 
     #[test]
     fn roundtrip_leave() {
-        let nid = NodeId(Uuid::new_v4());
+        let nid = NodeId::random();
         let msg = Message::Leave { id: nid };
         let encoded = msg.encode().unwrap();
         let decoded = Message::decode(&encoded).unwrap();

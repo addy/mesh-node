@@ -51,15 +51,14 @@ mod tests {
     use super::*;
     use crate::identity::NodeId;
     use crate::protocol::messages::MessageId;
-    use uuid::Uuid;
 
     #[test]
     fn codec_roundtrip() {
         let mut codec = MessageCodec;
         let msg = Message::Gossip {
             message_id: MessageId::new(),
-            from: NodeId(Uuid::new_v4()),
-            origin: NodeId(Uuid::new_v4()),
+            from: NodeId::random(),
+            origin: NodeId::random(),
             payload: b"test".to_vec(),
         };
 
@@ -77,7 +76,7 @@ mod tests {
     fn codec_partial_read() {
         let mut codec = MessageCodec;
         let msg = Message::Leave {
-            id: NodeId(Uuid::new_v4()),
+            id: NodeId::random(),
         };
 
         let mut full = BytesMut::new();

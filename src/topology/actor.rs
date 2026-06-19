@@ -10,7 +10,7 @@ use crate::membership::actor::MembershipQuery;
 use crate::protocol::messages::Message;
 use crate::router::InboundMessage;
 use crate::topology::graph::TopologyGraph;
-use crate::transport::tcp::TcpTransport;
+use crate::transport::iroh::IrohTransport;
 
 /// Commands sent to the TopologyActor from the application API.
 pub enum TopologyCommand {
@@ -28,7 +28,7 @@ pub struct TopologyActor {
     our_info: NodeInfo,
     config: MeshConfig,
     graph: TopologyGraph,
-    tcp: Arc<TcpTransport>,
+    tcp: Arc<IrohTransport>,
     event_tx: broadcast::Sender<MeshEvent>,
     msg_rx: mpsc::Receiver<InboundMessage>,
     cmd_rx: mpsc::Receiver<TopologyCommand>,
@@ -47,7 +47,7 @@ impl TopologyActor {
         our_id: NodeId,
         our_info: NodeInfo,
         config: MeshConfig,
-        tcp: Arc<TcpTransport>,
+        tcp: Arc<IrohTransport>,
         event_tx: broadcast::Sender<MeshEvent>,
         msg_rx: mpsc::Receiver<InboundMessage>,
         cmd_rx: mpsc::Receiver<TopologyCommand>,
@@ -116,7 +116,7 @@ impl TopologyActor {
             Message::ConnectRequest { from } => {
                 debug!("ConnectRequest from {}", from.id);
 
-                if self.check_revocation(from.pub_key).await {
+                if self.check_revocation(*from.id.as_bytes()).await {
                     let reject = Message::ConnectReject {
                         from: self.our_id,
                         reason: "key revoked".to_string(),
@@ -126,7 +126,7 @@ impl TopologyActor {
                     return;
                 }
 
-                if self.require_invitation && !self.check_invitation(from.pub_key).await {
+                if self.require_invitation && !self.check_invitation(*from.id.as_bytes()).await {
                     let reject = Message::ConnectReject {
                         from: self.our_id,
                         reason: "no invitation".to_string(),
@@ -303,7 +303,7 @@ impl TopologyActor {
                 };
                 match self
                     .tcp
-                    .connect(candidate.id, candidate.tcp_addr, self.disconnect_tx.clone())
+                    .connect(candidate.id, self.disconnect_tx.clone())
                     .await
                 {
                     Ok(sender) => {

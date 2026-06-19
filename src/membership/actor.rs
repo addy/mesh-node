@@ -8,7 +8,6 @@ use tracing::{debug, info, warn};
 use tokio::sync::oneshot;
 
 use crate::config::MeshConfig;
-use crate::discovery::actor::MemberQuery;
 use crate::event::MeshEvent;
 use crate::identity::{NodeId, NodeInfo};
 use crate::invitation;
@@ -17,7 +16,7 @@ use crate::membership::state::ScuttlebuttState;
 use crate::protocol::messages::Message;
 use crate::router::InboundMessage;
 use crate::topology::actor::AliveQuery;
-use crate::transport::tcp::TcpTransport;
+use crate::transport::iroh::IrohTransport;
 
 /// Info about a mesh member, resolved from Scuttlebutt state.
 #[derive(Debug, Clone)]
@@ -60,11 +59,10 @@ pub struct MembershipActor {
     config: MeshConfig,
     state: ScuttlebuttState,
     phi: PhiAccrualDetector,
-    tcp: Arc<TcpTransport>,
+    tcp: Arc<IrohTransport>,
     event_tx: broadcast::Sender<MeshEvent>,
     msg_rx: mpsc::Receiver<InboundMessage>,
     alive_query_rx: mpsc::Receiver<AliveQuery>,
-    member_query_rx: mpsc::Receiver<MemberQuery>,
     membership_query_rx: mpsc::Receiver<MembershipQuery>,
     /// Monotonic start instant, used to compute elapsed ms.
     epoch: Instant,
@@ -76,17 +74,18 @@ impl MembershipActor {
         our_id: NodeId,
         our_info: NodeInfo,
         config: MeshConfig,
-        tcp: Arc<TcpTransport>,
+        tcp: Arc<IrohTransport>,
         event_tx: broadcast::Sender<MeshEvent>,
         msg_rx: mpsc::Receiver<InboundMessage>,
         alive_query_rx: mpsc::Receiver<AliveQuery>,
-        member_query_rx: mpsc::Receiver<MemberQuery>,
         membership_query_rx: mpsc::Receiver<MembershipQuery>,
     ) -> Self {
         let mut state = ScuttlebuttState::new(our_id);
-        // Seed our own tcp_addr and pub_key
-        state.set_local("tcp_addr", our_info.tcp_addr.to_string().into_bytes());
-        state.set_local("pub_key", our_info.pub_key.to_vec());
+        // Seed an initial heartbeat so peers learn about us on the first gossip
+        // round. The NodeId *is* our identity, so neither pub_key nor address
+        // need to be gossiped — pub_key == id.as_bytes(), and iroh resolves the
+        // id to network paths via discovery.
+        state.bump_heartbeat();
 
         let phi = PhiAccrualDetector::new(config.phi_threshold, config.phi_max_samples);
 
@@ -100,7 +99,6 @@ impl MembershipActor {
             event_tx,
             msg_rx,
             alive_query_rx,
-            member_query_rx,
             membership_query_rx,
             epoch: Instant::now(),
         }
@@ -127,11 +125,6 @@ impl MembershipActor {
                 }
 
                 Some(query) = self.alive_query_rx.recv() => {
-                    let members = self.alive_members();
-                    let _ = query.0.send(members);
-                }
-
-                Some(query) = self.member_query_rx.recv() => {
                     let members = self.alive_members();
                     let _ = query.0.send(members);
                 }
@@ -286,10 +279,12 @@ impl MembershipActor {
                 let _ = reply.send(found);
             }
             MembershipQuery::GetPubKey { node_id, reply } => {
+                // The pub_key is the node id itself; only resolve it for nodes we
+                // actually know about (preserves the old "unknown -> None" semantic).
                 let pub_key = self
                     .state
-                    .get(&node_id, "pub_key")
-                    .and_then(|(bytes, _)| bytes.as_slice().try_into().ok());
+                    .contains_node(&node_id)
+                    .then(|| *node_id.as_bytes());
                 let _ = reply.send(pub_key);
             }
             MembershipQuery::GetAllPubKeys { reply } => {
@@ -298,12 +293,7 @@ impl MembershipActor {
                     .known_nodes()
                     .into_iter()
                     .filter(|id| *id != self.our_id)
-                    .filter_map(|id| {
-                        let pub_key_bytes = self.state.get(&id, "pub_key")?;
-                        let pub_key: [u8; 32] =
-                            pub_key_bytes.0.as_slice().try_into().ok()?;
-                        Some((id, pub_key))
-                    })
+                    .map(|id| (id, *id.as_bytes()))
                     .collect();
                 let _ = reply.send(pub_keys);
             }
@@ -332,19 +322,16 @@ impl MembershipActor {
                     .known_nodes()
                     .into_iter()
                     .filter(|id| *id != self.our_id)
-                    .filter_map(|id| {
-                        let pub_key_bytes = self.state.get(&id, "pub_key")?;
-                        let pub_key: [u8; 32] =
-                            pub_key_bytes.0.as_slice().try_into().ok()?;
+                    .map(|id| {
                         let nick = self
                             .state
                             .get(&id, "nick")
                             .and_then(|(bytes, _)| String::from_utf8(bytes.clone()).ok());
-                        Some(MemberInfo {
+                        MemberInfo {
                             node_id: id,
-                            pub_key,
+                            pub_key: *id.as_bytes(),
                             nick,
-                        })
+                        }
                     })
                     .collect();
                 let _ = reply.send(members);
@@ -357,18 +344,7 @@ impl MembershipActor {
             .known_nodes()
             .into_iter()
             .filter(|id| *id != self.our_id)
-            .filter_map(|id| {
-                let tcp_addr_bytes = self.state.get(&id, "tcp_addr")?;
-                let addr_str = std::str::from_utf8(&tcp_addr_bytes.0).ok()?;
-                let tcp_addr = addr_str.parse().ok()?;
-                let pub_key_bytes = self.state.get(&id, "pub_key")?;
-                let pub_key: [u8; 32] = pub_key_bytes.0.as_slice().try_into().ok()?;
-                Some(NodeInfo {
-                    id,
-                    tcp_addr,
-                    pub_key,
-                })
-            })
+            .map(|id| NodeInfo { id })
             .collect()
     }
 }

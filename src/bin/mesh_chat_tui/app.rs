@@ -1,7 +1,10 @@
+use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
 use futures::StreamExt;
+use iroh::EndpointAddr;
+use iroh_tickets::endpoint::EndpointTicket;
 use mesh_node::chat::message::Channel;
 use mesh_node::crypto;
 use mesh_node::event::MeshEvent;
@@ -13,6 +16,16 @@ use tokio::sync::broadcast;
 
 use crate::config::{self, ChatConfig};
 use crate::ui;
+
+/// Parse a seed string as either a full node ticket or a bare NodeId.
+fn parse_seed(s: &str) -> Option<EndpointTicket> {
+    if let Ok(ticket) = EndpointTicket::from_str(s) {
+        return Some(ticket);
+    }
+    NodeId::from_str(s)
+        .ok()
+        .map(|id| EndpointTicket::new(EndpointAddr::new(id.0)))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Screen {
@@ -213,10 +226,8 @@ impl App {
     async fn start_node(&mut self) -> color_eyre::Result<broadcast::Receiver<MeshEvent>> {
         let mut seed_peers = Vec::new();
         for seed in &self.config.seed_peers {
-            if let Ok(mut addrs) = tokio::net::lookup_host(seed).await {
-                if let Some(addr) = addrs.next() {
-                    seed_peers.push(addr);
-                }
+            if let Some(ticket) = parse_seed(seed) {
+                seed_peers.push(ticket);
             }
         }
 
@@ -226,10 +237,6 @@ impl App {
             MeshConfig::default()
         };
 
-        let bind_addr = format!("{}:{}", self.config.bind_addr, self.config.port)
-            .parse()
-            .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
-
         // If no seeds, this is the first node — don't block on futile discovery.
         let (retries, base_delay) = if seed_peers.is_empty() {
             (1, Duration::from_millis(50))
@@ -238,14 +245,12 @@ impl App {
         };
 
         let config = MeshConfig {
-            bind_addr,
-            discovery_port: self.config.discovery_port,
+            bind_addr: None,
             seed_peers,
             keypair_seed: Some(self.keypair_seed),
             require_invitation: true,
             max_discovery_retries: retries,
             recovery_base_delay: base_delay,
-            startup_readiness_timeout: Duration::from_millis(500),
             ..base
         };
 
@@ -256,7 +261,10 @@ impl App {
             .await
             .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
 
-        // Seed ChatActor with persisted history so it can serve sync requests
+        // Seed ChatActor with persisted history so it can serve sync requests.
+        // DM channel targets aren't preserved on disk, so use a single throwaway
+        // placeholder id (never used for routing — only marks the message as a DM).
+        let dm_placeholder = NodeId::random();
         let persisted: Vec<mesh_node::chat::message::DecryptedChatMessage> = self
             .messages
             .iter()
@@ -265,7 +273,7 @@ impl App {
                 sender_pub_key: m.sender_pub_key,
                 sender_node_id: None,
                 channel: if m.is_dm {
-                    Channel::Direct(NodeId::new()) // placeholder — DM channel target not preserved on disk
+                    Channel::Direct(dm_placeholder)
                 } else {
                     Channel::Broadcast
                 },

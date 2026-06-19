@@ -18,15 +18,15 @@ use crate::plumtree::actor::{PlumtreeActor, PlumtreeCommand};
 use crate::protocol::messages::Message;
 use crate::router::MessageRouter;
 use crate::topology::actor::{TopologyActor, TopologyCommand};
-use crate::transport::tcp::TcpTransport;
-use crate::transport::udp::UdpTransport;
+use crate::transport::iroh::IrohTransport;
+use iroh::SecretKey;
 
 /// The main mesh node — a thin launcher that wires actors together.
 pub struct MeshNode {
     id: NodeId,
     info: NodeInfo,
     keypair: Keypair,
-    tcp: Arc<TcpTransport>,
+    tcp: Arc<IrohTransport>,
     event_tx: broadcast::Sender<MeshEvent>,
     topology_cmd_tx: mpsc::Sender<TopologyCommand>,
     plumtree_cmd_tx: mpsc::Sender<PlumtreeCommand>,
@@ -39,38 +39,37 @@ pub struct MeshNode {
 impl MeshNode {
     /// Start a new mesh node with the given configuration.
     pub async fn start(config: MeshConfig) -> Result<Self> {
-        let id = NodeId::new();
+        // ── Identity ──────────────────────────────────────────────────
+        // The iroh secret key and the chat keypair are derived from the SAME
+        // 32-byte seed, so the node's iroh NodeId equals its chat / invitation
+        // public key (`id.as_bytes()`).
+        let secret_key = match config.keypair_seed {
+            Some(seed) => SecretKey::from_bytes(&seed),
+            None => SecretKey::generate(),
+        };
+        let keypair = Keypair::from_seed(secret_key.to_bytes());
+        let id = NodeId(secret_key.public());
+        let info = NodeInfo { id };
         info!("Starting mesh node {id}");
 
-        // ── Keypair ───────────────────────────────────────────────────
-        let keypair = match config.keypair_seed {
-            Some(seed) => Keypair::from_seed(seed),
-            None => Keypair::generate(),
-        };
-
-        // ── TCP transport ────────────────────────────────────────────
-        let (tcp_incoming_tx, tcp_incoming_rx) = mpsc::channel(256);
-        let tcp = Arc::new(TcpTransport::new(
-            config.bind_addr,
-            tcp_incoming_tx,
-            config.connect_timeout,
-        ));
-        let (listener, actual_addr) = tcp.listen().await?;
-
-        let info = NodeInfo {
-            id,
-            tcp_addr: actual_addr,
-            pub_key: keypair.pub_key_bytes(),
-        };
-
-        // ── UDP transport (ephemeral port) ───────────────────────────
-        let _udp = Arc::new(
-            UdpTransport::bind("0.0.0.0:0".parse().unwrap(), config.discovery_port).await?,
-        );
-
-        // ── Event bus ────────────────────────────────────────────────
+        // ── Event bus + cross-cutting channels ───────────────────────
+        let (incoming_tx, incoming_rx) = mpsc::channel(256);
         let (event_tx, _) = broadcast::channel(256);
         let (disconnect_tx, disconnect_rx) = mpsc::channel(64);
+
+        // ── iroh transport (endpoint + accept router + mDNS) ─────────
+        let tcp = Arc::new(
+            IrohTransport::new(
+                secret_key,
+                config.bind_addr,
+                config.relay_mode.clone(),
+                config.enable_mdns,
+                incoming_tx,
+                disconnect_tx.clone(),
+                config.connect_timeout,
+            )
+            .await?,
+        );
 
         // ── Actor channels ───────────────────────────────────────────
         let (membership_msg_tx, membership_msg_rx) = mpsc::channel(256);
@@ -84,15 +83,11 @@ impl MeshNode {
 
         // Inter-actor query channels
         let (alive_query_tx, alive_query_rx) = mpsc::channel(16);
-        let (member_query_tx, member_query_rx) = mpsc::channel(16);
         let (membership_query_tx, membership_query_rx) = mpsc::channel(32);
-
-        // ── TCP accept loop ──────────────────────────────────────────
-        tcp.spawn_accept_loop(listener, disconnect_tx.clone());
 
         // ── Message router ───────────────────────────────────────────
         let router = MessageRouter::new(membership_msg_tx, plumtree_msg_tx, topology_msg_tx);
-        router.spawn(tcp_incoming_rx);
+        router.spawn(incoming_rx);
 
         // ── Topology actor ───────────────────────────────────────────
         let topology_actor = TopologyActor::new(
@@ -120,7 +115,6 @@ impl MeshNode {
             event_tx.clone(),
             membership_msg_rx,
             alive_query_rx,
-            member_query_rx,
             membership_query_rx,
         );
         tokio::spawn(membership_actor.run());
@@ -150,19 +144,17 @@ impl MeshNode {
         // ── Discovery actor ──────────────────────────────────────────
         let (discovery_ready_tx, discovery_ready_rx) = oneshot::channel();
         let discovery_actor = DiscoveryActor::new(
-            id,
             info.clone(),
             config.clone(),
             tcp.clone(),
             event_tx.clone(),
             disconnect_tx,
             discovery_cmd_rx,
-            member_query_tx,
             discovery_ready_tx,
         );
         tokio::spawn(discovery_actor.run());
 
-        // Wait for initial discovery to complete (responder up + peer scan done)
+        // Wait for the initial discovery pass to complete (seed dial + mDNS up).
         let _ = discovery_ready_rx.await;
 
         // Wait until min_degree connections established or timeout elapses.
@@ -176,7 +168,7 @@ impl MeshNode {
         })
         .await;
 
-        info!("Mesh node {id} started on {actual_addr}");
+        info!("Mesh node {id} started");
         Ok(Self {
             id,
             info,
@@ -189,6 +181,16 @@ impl MeshNode {
             chat_cmd_tx,
             membership_query_tx,
         })
+    }
+
+    /// This node's full iroh address (id + home relay + direct addrs).
+    pub fn endpoint_addr(&self) -> iroh::EndpointAddr {
+        self.tcp.endpoint_addr()
+    }
+
+    /// A shareable ticket encoding this node's address, for bootstrapping peers.
+    pub fn ticket(&self) -> iroh_tickets::endpoint::EndpointTicket {
+        iroh_tickets::endpoint::EndpointTicket::new(self.tcp.endpoint_addr())
     }
 
     /// Broadcast data to all nodes via the Plumtree epidemic broadcast tree.
@@ -417,6 +419,10 @@ impl MeshNode {
 
         // Give a moment for the leave message to propagate
         sleep(Duration::from_millis(100)).await;
+
+        // Gracefully shut down the iroh endpoint (drains QUIC close frames so peers
+        // see a clean leave instead of a sudden failure that trips phi-accrual).
+        self.tcp.shutdown().await;
 
         // Drop command channels which will cause actors to wind down
         drop(self.topology_cmd_tx);

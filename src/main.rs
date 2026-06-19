@@ -1,28 +1,25 @@
-use clap::Parser;
-use mesh_node::crypto;
-use mesh_node::{MeshConfig, MeshEvent, MeshNode};
 use std::net::SocketAddr;
+use std::str::FromStr;
+
+use clap::Parser;
+use iroh::EndpointAddr;
+use iroh_tickets::endpoint::EndpointTicket;
+use mesh_node::crypto;
+use mesh_node::{MeshConfig, MeshEvent, MeshNode, NodeId};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
-#[command(name = "mesh-node", about = "Self-healing IPC mesh network node")]
+#[command(name = "mesh-node", about = "Self-healing P2P mesh network node (over iroh QUIC)")]
 struct Args {
-    /// TCP port to bind for peer connections
-    #[arg(short, long, default_value = "9000")]
-    port: u16,
-
-    /// UDP port for discovery broadcasts
-    #[arg(short, long, default_value = "9999")]
-    discovery_port: u16,
-
-    /// Bind address
-    #[arg(short, long, default_value = "0.0.0.0")]
-    bind: String,
-
-    /// Seed peer address (repeatable, e.g. --seed 1.2.3.4:9000 --seed 5.6.7.8:9000)
+    /// Optional fixed UDP port for the iroh endpoint (default: ephemeral).
     #[arg(short, long)]
-    seed: Vec<SocketAddr>,
+    port: Option<u16>,
+
+    /// Seed peer to bootstrap from: a node ticket (`endpoint…`) or a bare NodeId
+    /// (hex/base32). Repeatable.
+    #[arg(short, long)]
+    seed: Vec<String>,
 
     /// Use WAN-optimized timing defaults
     #[arg(long)]
@@ -32,9 +29,19 @@ struct Args {
     #[arg(long)]
     require_invitation: bool,
 
-    /// Hex-encoded 32-byte seed for deterministic key generation (64 hex chars)
+    /// Hex-encoded 32-byte seed for deterministic identity (64 hex chars)
     #[arg(long)]
     keypair_seed: Option<String>,
+}
+
+/// Parse a seed string as either a full node ticket or a bare NodeId.
+fn parse_seed(s: &str) -> Option<EndpointTicket> {
+    if let Ok(ticket) = EndpointTicket::from_str(s) {
+        return Some(ticket);
+    }
+    NodeId::from_str(s)
+        .ok()
+        .map(|id| EndpointTicket::new(EndpointAddr::new(id.0)))
 }
 
 #[tokio::main]
@@ -46,7 +53,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let bind_addr: SocketAddr = format!("{}:{}", args.bind, args.port).parse()?;
+    let bind_addr: Option<SocketAddr> = args.port.map(|p| SocketAddr::from(([0, 0, 0, 0], p)));
 
     let keypair_seed = args.keypair_seed.map(|s| {
         let bytes = crypto::from_hex(&s).expect("invalid hex keypair seed");
@@ -59,6 +66,14 @@ async fn main() -> anyhow::Result<()> {
         seed
     });
 
+    let mut seed_peers = Vec::new();
+    for s in &args.seed {
+        match parse_seed(s) {
+            Some(ticket) => seed_peers.push(ticket),
+            None => eprintln!("Warning: could not parse seed '{s}', skipping"),
+        }
+    }
+
     let base = if args.wan {
         MeshConfig::wan_default()
     } else {
@@ -66,8 +81,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let config = MeshConfig {
         bind_addr,
-        discovery_port: args.discovery_port,
-        seed_peers: args.seed,
+        seed_peers,
         keypair_seed,
         require_invitation: args.require_invitation,
         ..base
@@ -75,11 +89,11 @@ async fn main() -> anyhow::Result<()> {
 
     let node = MeshNode::start(config).await?;
     info!(
-        "Node {} running on {} (pub_key: {})",
+        "Node {} running (pub_key: {})",
         node.id(),
-        node.info().tcp_addr,
         crypto::to_hex(&node.pub_key()[..8])
     );
+    info!("Share this ticket so peers can connect: {}", node.ticket());
 
     let mut events = node.subscribe();
 

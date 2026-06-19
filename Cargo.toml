@@ -2,9 +2,10 @@
 name = "mesh-node"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.91"  # MSRV floor required by the iroh 1.0 dependency tree
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1.49", features = ["full"] }  # 1.49 floor required by iroh-tickets
 serde = { version = "1", features = ["derive"] }
 bincode = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -17,7 +18,12 @@ tokio-util = { version = "0.7", features = ["codec"] }
 futures = "0.3"
 tokio-stream = "0.1"
 anyhow = "1"
-socket2 = "0.6"
+
+# ── Iroh QUIC P2P transport (replaces the raw-TCP transport + Tailscale) ──
+iroh = "1.0"                      # QUIC + relay + n0 DNS/pkarr discovery (all in default features)
+iroh-tickets = "1.0"             # EndpointTicket: shareable/parseable node addresses
+iroh-mdns-address-lookup = "0.4" # LAN mDNS discovery (separate crate, not an iroh feature)
+
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 curve25519-dalek = "4"

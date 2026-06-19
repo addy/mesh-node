@@ -56,7 +56,7 @@ pub fn render(frame: &mut Frame, pub_key: &[u8; 32], step: u8, input: &str, curs
             )),
             Line::from(""),
             Line::from(Span::styled(
-                " e.g. alice-macbook.ts.net:9000",
+                " paste a node ticket (endpoint…) or NodeId",
                 Style::new().fg(theme::DIM),
             )),
             Line::from(""),

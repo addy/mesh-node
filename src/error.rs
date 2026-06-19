@@ -4,6 +4,8 @@ use std::fmt;
 pub enum MeshError {
     Io(std::io::Error),
     Codec(Box<bincode::ErrorKind>),
+    /// An iroh transport-layer error (bind, dial, stream, etc.).
+    Transport(String),
     AlreadyRunning,
     NotRunning,
     PeerNotFound,
@@ -18,6 +20,7 @@ impl fmt::Display for MeshError {
         match self {
             Self::Io(e) => write!(f, "IO error: {e}"),
             Self::Codec(e) => write!(f, "Codec error: {e}"),
+            Self::Transport(e) => write!(f, "Transport error: {e}"),
             Self::AlreadyRunning => write!(f, "Node is already running"),
             Self::NotRunning => write!(f, "Node is not running"),
             Self::PeerNotFound => write!(f, "Peer not found"),
