@@ -745,6 +745,8 @@ async fn port_only_bind_uses_port_on_both_families() {
             sockets.iter().any(|s| s.is_ipv6() && s.port() == port),
             "v6 should be bound on {port} too: {sockets:?}"
         );
+        // No leftover default socket on an ephemeral port.
+        assert_eq!(sockets.len(), 2, "{sockets:?}");
     } else {
         eprintln!("IPv6 unavailable on this host; only checked v4");
     }

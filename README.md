@@ -443,8 +443,8 @@ Integration tests are hermetic (relays + mDNS + address lookup disabled, seed-ba
 
 ### Test coverage
 
-- 95 library unit tests: crypto roundtrips, sign/verify, invitation create/verify/tamper, Scuttlebutt anti-entropy, phi accrual detector, Plumtree state machine, protocol codec, message routing
-- 13 integration tests: single node lifecycle, two-node bootstrap (seed ticket), three-node cluster formation, Plumtree broadcast delivery, graceful leave, encrypted broadcast chat, direct message delivery, invitation accept/reject, history sync on join
+- 105 library unit tests: crypto roundtrips, sign/verify, invitation create/verify/tamper, Scuttlebutt anti-entropy, phi accrual detector, Plumtree state machine, protocol codec, message routing
+- 15 integration tests (+1 `#[ignore]`d n0 relay smoke test needing internet): single node lifecycle, two-node bootstrap (seed ticket), three-node cluster formation, Plumtree broadcast delivery, graceful leave, encrypted broadcast chat, direct message delivery, invitation accept/reject, history sync on join, simultaneous dial, dual-stack `--port` bind
 - 5 relay tests: right token → two nodes connect via a relay-only ticket and chat; wrong token → refused; ticket relay outside the node's own map gets no token → refused (and the open-relay control connects); custom address lookup publishes to a local pkarr server
 - (included above) netcfg unit tests: seed parsing, relay/discovery settings → iroh config (errors, env token override, QAD port), TOML round-trips, CLI flags, identity file, token redaction in Debug; 13 TUI tests: old-format config.toml, parse errors without secrets, setup wizard relay steps, TestBackend render checks (masked token, relay in status bar / identity popup, wrapped error popup)
 
