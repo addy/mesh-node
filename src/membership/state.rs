@@ -84,6 +84,24 @@ impl ScuttlebuttState {
         deltas
     }
 
+    /// Whether their digest shows they hold something we lack: a higher version
+    /// of a key we know, or a node / key we don't know at all. Our own namespace
+    /// is ignored, since [`apply_deltas`](Self::apply_deltas) never accepts it,
+    /// and so is an unknown node listed with no keys (nothing to pull).
+    /// Used to decide whether a digest deserves a digest reply.
+    pub fn is_behind(&self, their_digest: &[(NodeId, Vec<(String, u64)>)]) -> bool {
+        their_digest
+            .iter()
+            .filter(|(node, _)| *node != self.local_id)
+            .any(|(node, kvs)| match self.entries.get(node) {
+                // An unknown node only matters if it has entries we could pull.
+                None => !kvs.is_empty(),
+                Some(ours) => kvs
+                    .iter()
+                    .any(|(key, ver)| ours.get(key).is_none_or(|(_, v)| *ver > *v)),
+            })
+    }
+
     /// Merge incoming deltas. Newer version wins.
     /// Returns the set of node IDs whose state changed.
     pub fn apply_deltas(
@@ -275,6 +293,112 @@ mod tests {
         assert!(state_b.contains_node(&id_a));
         assert_eq!(state_a.get(&id_b, "tcp_addr").unwrap().0, b"10.0.0.2:9000");
         assert_eq!(state_b.get(&id_a, "tcp_addr").unwrap().0, b"10.0.0.1:9000");
+    }
+
+    #[test]
+    fn is_behind_false_when_in_sync() {
+        let (id_a, id_b) = (nid(), nid());
+        let mut a = ScuttlebuttState::new(id_a);
+        let mut b = ScuttlebuttState::new(id_b);
+        a.bump_heartbeat();
+        b.bump_heartbeat();
+        b.apply_deltas(&a.apply_digest(&b.build_digest()));
+        a.apply_deltas(&b.apply_digest(&a.build_digest()));
+        assert!(!a.is_behind(&b.build_digest()));
+        assert!(!b.is_behind(&a.build_digest()));
+    }
+
+    #[test]
+    fn is_behind_true_on_higher_version() {
+        let (id_a, id_b) = (nid(), nid());
+        let mut a = ScuttlebuttState::new(id_a);
+        let mut b = ScuttlebuttState::new(id_b);
+        a.bump_heartbeat();
+        b.apply_deltas(&a.apply_digest(&b.build_digest()));
+        a.bump_heartbeat();
+        assert!(b.is_behind(&a.build_digest()));
+        assert!(!a.is_behind(&b.build_digest()));
+    }
+
+    #[test]
+    fn is_behind_true_on_unknown_node_or_key() {
+        let (id_a, id_b, id_c) = (nid(), nid(), nid());
+        let a = ScuttlebuttState::new(id_a);
+        // Unknown node with entries (one with no entries has nothing to pull).
+        assert!(a.is_behind(&[(id_b, vec![("heartbeat".to_string(), 1)])]));
+        assert!(!a.is_behind(&[(id_b, Vec::new())]));
+        // Known node, unknown key.
+        let mut a = a;
+        a.apply_deltas(&[(id_c, "heartbeat".to_string(), Vec::new(), 1)]);
+        assert!(a.is_behind(&[(id_c, vec![("nick".to_string(), 1)])]));
+    }
+
+    #[test]
+    fn is_behind_ignores_own_namespace() {
+        // A peer remembering a higher version of OUR keys (e.g. we restarted with
+        // the same id) must not make us ask for them: we'd never accept them.
+        let id_a = nid();
+        let a = ScuttlebuttState::new(id_a);
+        assert!(!a.is_behind(&[(id_a, vec![("heartbeat".to_string(), 99)])]));
+    }
+
+    /// Simulates the membership actor's digest handling between two nodes:
+    /// a Digest is answered with deltas (if they're missing anything) and, only
+    /// if we're behind, our own digest. Returns how many digests one gossip round
+    /// started by `a` produces before the exchange goes quiet.
+    fn digests_in_one_round(a: &mut ScuttlebuttState, b: &mut ScuttlebuttState) -> usize {
+        enum Msg {
+            Digest(Vec<(NodeId, Vec<(String, u64)>)>),
+            Delta(Vec<(NodeId, String, Vec<u8>, u64)>),
+        }
+        // (to_a, msg): to_a == true means the message is delivered to `a`.
+        let mut queue = std::collections::VecDeque::from([(false, Msg::Digest(a.build_digest()))]);
+        let mut digests = 1;
+        while let Some((to_a, msg)) = queue.pop_front() {
+            assert!(digests < 1000, "digest exchange never terminates");
+            let (me, back) = if to_a { (&mut *a, true) } else { (&mut *b, false) };
+            match msg {
+                Msg::Digest(theirs) => {
+                    let deltas = me.apply_digest(&theirs);
+                    if !deltas.is_empty() {
+                        queue.push_back((!back, Msg::Delta(deltas)));
+                    }
+                    if me.is_behind(&theirs) {
+                        queue.push_back((!back, Msg::Digest(me.build_digest())));
+                        digests += 1;
+                    }
+                }
+                Msg::Delta(deltas) => {
+                    me.apply_deltas(&deltas);
+                }
+            }
+        }
+        digests
+    }
+
+    #[test]
+    fn digest_exchange_is_bounded() {
+        let (id_a, id_b) = (nid(), nid());
+        let mut a = ScuttlebuttState::new(id_a);
+        let mut b = ScuttlebuttState::new(id_b);
+        a.bump_heartbeat();
+        b.bump_heartbeat();
+
+        // Fresh pair: A digest -> B (behind) digest -> A delta; B delta.
+        assert!(digests_in_one_round(&mut a, &mut b) <= 2);
+        assert_eq!(a.build_digest().len(), 2);
+        assert_eq!(b.build_digest().len(), 2);
+
+        // In sync: a single digest, no reply.
+        assert_eq!(digests_in_one_round(&mut a, &mut b), 1);
+
+        // Both bumped heartbeats since the last round: still bounded.
+        for _ in 0..10 {
+            a.bump_heartbeat();
+            b.bump_heartbeat();
+            assert!(digests_in_one_round(&mut a, &mut b) <= 2);
+            assert!(!a.is_behind(&b.build_digest()) && !b.is_behind(&a.build_digest()));
+        }
     }
 
     #[test]

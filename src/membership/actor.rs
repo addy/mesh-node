@@ -159,10 +159,6 @@ impl MembershipActor {
                 // Compute deltas for them (what we have that they don't)
                 let deltas_for_them = self.state.apply_digest(&digests);
 
-                // Compute what they have that we don't — send our digest back
-                // so they can compute deltas for us
-                let our_digest = self.state.build_digest();
-
                 // Send our deltas to them
                 if !deltas_for_them.is_empty() {
                     let delta_msg = Message::ScuttlebuttDelta {
@@ -172,12 +168,17 @@ impl MembershipActor {
                     let _ = self.tcp.send_to(from, delta_msg).await;
                 }
 
-                // Send our digest back so they can send us what we're missing
-                let digest_reply = Message::ScuttlebuttDigest {
-                    from: self.our_id,
-                    digests: our_digest,
-                };
-                let _ = self.tcp.send_to(from, digest_reply).await;
+                // Send our digest back so they can send us what we're missing,
+                // but only if they actually have something we lack. Replying
+                // unconditionally turned every gossip round into an endless
+                // digest ping-pong between each pair of peers.
+                if self.state.is_behind(&digests) {
+                    let digest_reply = Message::ScuttlebuttDigest {
+                        from: self.our_id,
+                        digests: self.state.build_digest(),
+                    };
+                    let _ = self.tcp.send_to(from, digest_reply).await;
+                }
 
                 if !was_known {
                     let _ = self.event_tx.send(MeshEvent::NodeJoined(from));
