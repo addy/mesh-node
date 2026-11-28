@@ -526,3 +526,115 @@ async fn history_sync_on_join() {
     node_b.shutdown().await.unwrap();
     node_a.shutdown().await.unwrap();
 }
+
+// ── Transport race tests ───────────────────────────────────────────
+
+/// Pick a currently-free loopback UDP port (racy in theory, fine for tests).
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Wait up to `timeout` for a ChatMessageReceived with `expected` plaintext.
+async fn wait_for_chat(
+    events: &mut tokio::sync::broadcast::Receiver<MeshEvent>,
+    expected: &[u8],
+    timeout: Duration,
+) -> bool {
+    let deadline = sleep(timeout);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => return false,
+            event = events.recv() => {
+                if let Ok(MeshEvent::ChatMessageReceived { plaintext, .. }) = event {
+                    if plaintext == expected {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Both nodes seed each other and start at the same time, so each dials the other
+/// while also accepting the other's inbound dial (two QUIC connections per pair).
+/// The link must survive: neither side may evict the live connection when the
+/// redundant one's loop exits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_dial_keeps_link() {
+    let (seed_a, seed_b) = ([11u8; 32], [12u8; 32]);
+    let id_a = NodeId(iroh::SecretKey::from_bytes(&seed_a).public());
+    let id_b = NodeId(iroh::SecretKey::from_bytes(&seed_b).public());
+    let (port_a, port_b) = (free_udp_port(), free_udp_port());
+    let addr_a: std::net::SocketAddr = format!("127.0.0.1:{port_a}").parse().unwrap();
+    let addr_b: std::net::SocketAddr = format!("127.0.0.1:{port_b}").parse().unwrap();
+    let ticket_a = EndpointTicket::new(EndpointAddr::from_parts(id_a.0, [TransportAddr::Ip(addr_a)]));
+    let ticket_b = EndpointTicket::new(EndpointAddr::from_parts(id_b.0, [TransportAddr::Ip(addr_b)]));
+
+    let config_a = MeshConfig {
+        bind_addr: Some(addr_a),
+        keypair_seed: Some(seed_a),
+        seed_peers: vec![ticket_b],
+        ..test_config()
+    };
+    let config_b = MeshConfig {
+        bind_addr: Some(addr_b),
+        keypair_seed: Some(seed_b),
+        seed_peers: vec![ticket_a],
+        ..test_config()
+    };
+
+    let (node_a, node_b) = tokio::join!(MeshNode::start(config_a), MeshNode::start(config_b));
+    let (node_a, node_b) = (node_a.unwrap(), node_b.unwrap());
+    assert_eq!(node_a.id(), id_a);
+    assert_eq!(node_b.id(), id_b);
+    let mut events_a = node_a.subscribe();
+    let mut events_b = node_b.subscribe();
+
+    // Let both dials settle, gossip converge, and any stale loop exit.
+    sleep(Duration::from_secs(5)).await;
+
+    // No link-loss event for the peer may have fired after startup.
+    let lost = |events: &mut tokio::sync::broadcast::Receiver<MeshEvent>, peer: NodeId| {
+        let mut bad = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                MeshEvent::ConnectionLost(id) | MeshEvent::NodeDied(id) | MeshEvent::NodeLeft(id)
+                    if id == peer =>
+                {
+                    bad.push(format!("{ev:?}"))
+                }
+                MeshEvent::Disconnected => bad.push("Disconnected".into()),
+                _ => {}
+            }
+        }
+        bad
+    };
+    let lost_a = lost(&mut events_a, id_b);
+    let lost_b = lost(&mut events_b, id_a);
+    assert!(lost_a.is_empty(), "A saw link loss for B: {lost_a:?}");
+    assert!(lost_b.is_empty(), "B saw link loss for A: {lost_b:?}");
+
+    let a_conns = node_a.connections().await;
+    let b_conns = node_b.connections().await;
+    assert!(a_conns.contains(&id_b), "A should be connected to B: {a_conns:?}");
+    assert!(b_conns.contains(&id_a), "B should be connected to A: {b_conns:?}");
+
+    node_a.send_chat(b"a to b").await.unwrap();
+    assert!(
+        wait_for_chat(&mut events_b, b"a to b", Duration::from_secs(5)).await,
+        "B should receive A's chat"
+    );
+    node_b.send_chat(b"b to a").await.unwrap();
+    assert!(
+        wait_for_chat(&mut events_a, b"b to a", Duration::from_secs(5)).await,
+        "A should receive B's chat"
+    );
+
+    node_b.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+}

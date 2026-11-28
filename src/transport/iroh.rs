@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::sink::SinkExt;
 use futures::stream::StreamExt;
 use iroh::endpoint::presets;
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
@@ -35,7 +36,25 @@ impl PeerSender {
     }
 }
 
-type Connections = Arc<Mutex<HashMap<NodeId, PeerSender>>>;
+/// One registered link to a peer. `conn_id` is unique per registration so a
+/// stale peer loop can tell whether the map entry is still its own; `dialer` is
+/// the node that opened the connection (drives the duplicate tie-break).
+struct PeerEntry {
+    sender: PeerSender,
+    conn_id: u64,
+    dialer: NodeId,
+    conn: Connection,
+}
+
+type Connections = Arc<Mutex<HashMap<NodeId, PeerEntry>>>;
+
+/// Source of unique per-registration connection ids.
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(0);
+
+/// QUIC application close code for a connection dropped because another
+/// connection to the same peer won the duplicate tie-break. The receiving side
+/// must not treat this as the peer going away.
+const DUPLICATE_CONN: VarInt = VarInt::from_u32(1);
 
 /// Manages iroh QUIC connections: accepting, dialing, sending, and receiving.
 ///
@@ -184,6 +203,7 @@ impl IrohTransport {
         debug!("dialed {peer}");
         Ok(register_and_spawn(
             peer,
+            self.node_id(),
             conn,
             send,
             recv,
@@ -203,8 +223,8 @@ impl IrohTransport {
 
     pub async fn send_to(&self, peer: NodeId, msg: Message) -> Result<()> {
         let conns = self.connections.lock().await;
-        if let Some(sender) = conns.get(&peer) {
-            sender.send(msg).await.map_err(|_| MeshError::PeerNotFound)
+        if let Some(entry) = conns.get(&peer) {
+            entry.sender.send(msg).await.map_err(|_| MeshError::PeerNotFound)
         } else {
             Err(MeshError::PeerNotFound)
         }
@@ -212,8 +232,8 @@ impl IrohTransport {
 
     pub async fn broadcast_msg(&self, msg: Message) {
         let conns = self.connections.lock().await;
-        for (id, sender) in conns.iter() {
-            if sender.send(msg.clone()).await.is_err() {
+        for (id, entry) in conns.iter() {
+            if entry.sender.send(msg.clone()).await.is_err() {
                 warn!("Failed to send to {id}");
             }
         }
@@ -263,6 +283,7 @@ impl ProtocolHandler for MeshProto {
         debug!("accepted connection from {peer}");
         register_and_spawn(
             peer,
+            peer,
             conn,
             send,
             recv,
@@ -280,8 +301,20 @@ impl ProtocolHandler for MeshProto {
 /// The spawned task takes ownership of the [`Connection`] to keep it alive for the
 /// lifetime of the link (for inbound connections this is what prevents the router
 /// from dropping the connection when `accept()` returns).
+///
+/// Duplicate policy: at most one connection per peer. If both nodes dial each
+/// other at once there are two connections, and both sides must keep the *same*
+/// one, so the tie-break is deterministic: keep the connection whose `dialer`
+/// has the lower [`NodeId`]. (The two dialers are exactly {us, peer}, so the
+/// accept path never needs our own id.) If both were dialed by the same node (a
+/// reconnect), or the existing connection is already closed, the new one wins.
+/// The loser is closed with [`DUPLICATE_CONN`]. If the *new* connection loses,
+/// no loop is spawned and the existing link's sender is returned, so a dialing
+/// caller's `ConnectRequest` goes over the surviving link.
+#[allow(clippy::too_many_arguments)]
 async fn register_and_spawn(
     peer: NodeId,
+    dialer: NodeId,
     conn: Connection,
     send: SendStream,
     recv: RecvStream,
@@ -289,11 +322,33 @@ async fn register_and_spawn(
     incoming_tx: mpsc::Sender<(NodeId, Message)>,
     disconnect_tx: mpsc::Sender<NodeId>,
 ) -> PeerSender {
+    let mut map = connections.lock().await;
+    if let Some(existing) = map.get(&peer) {
+        let existing_wins = existing.conn.close_reason().is_none() && existing.dialer < dialer;
+        if existing_wins {
+            debug!("dropping duplicate connection to {peer} (dialed by {dialer})");
+            conn.close(DUPLICATE_CONN, b"duplicate connection");
+            return existing.sender.clone();
+        }
+        debug!("replacing connection to {peer} (new one dialed by {dialer})");
+        existing.conn.close(DUPLICATE_CONN, b"duplicate connection");
+    }
     let (tx, rx) = mpsc::channel::<Message>(64);
     let sender = PeerSender { tx };
-    connections.lock().await.insert(peer, sender.clone());
+    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+    map.insert(
+        peer,
+        PeerEntry {
+            sender: sender.clone(),
+            conn_id,
+            dialer,
+            conn: conn.clone(),
+        },
+    );
+    drop(map);
     tokio::spawn(run_peer_loop(
         peer,
+        conn_id,
         conn,
         send,
         recv,
@@ -311,6 +366,7 @@ async fn register_and_spawn(
 #[allow(clippy::too_many_arguments)]
 async fn run_peer_loop(
     peer: NodeId,
+    conn_id: u64,
     conn: Connection,
     send: SendStream,
     recv: RecvStream,
@@ -352,10 +408,28 @@ async fn run_peer_loop(
         }
     }
 
-    // Cleanup: remove from the map, notify the topology actor, and close the
-    // connection by dropping our sole handle to it.
-    connections.lock().await.remove(&peer);
-    let _ = disconnect_tx.send(peer).await;
-    drop(conn);
+    // Cleanup: remove our entry, notify the topology actor, and close the
+    // connection. If the map now holds a *different* connection for this peer, we
+    // were superseded: leave the live link alone and stay quiet. (An absent entry
+    // means an explicit `disconnect()`, which still notifies, as before.) Also stay
+    // quiet if the peer closed us as a duplicate: it is keeping another link.
+    let mut map = connections.lock().await;
+    let superseded = match map.get(&peer) {
+        Some(entry) if entry.conn_id == conn_id => {
+            map.remove(&peer);
+            false
+        }
+        Some(_) => true,
+        None => false,
+    };
+    drop(map);
+    let closed_as_duplicate = matches!(
+        conn.close_reason(),
+        Some(ConnectionError::ApplicationClosed(ref close)) if close.error_code == DUPLICATE_CONN
+    );
+    if !superseded && !closed_as_duplicate {
+        let _ = disconnect_tx.send(peer).await;
+    }
+    conn.close(VarInt::from_u32(0), b"closed");
     debug!("connection to {peer} closed");
 }
