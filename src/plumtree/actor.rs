@@ -81,8 +81,8 @@ impl PlumtreeActor {
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
 
-                Some((_, msg)) = self.msg_rx.recv() => {
-                    self.handle_message(msg).await;
+                Some((sender, msg)) = self.msg_rx.recv() => {
+                    self.handle_message(sender, msg).await;
                 }
 
                 Some(cmd) = self.cmd_rx.recv() => {
@@ -108,25 +108,25 @@ impl PlumtreeActor {
         }
     }
 
-    async fn handle_message(&mut self, msg: Message) {
+    async fn handle_message(&mut self, sender: NodeId, msg: Message) {
         match msg {
             Message::Gossip {
                 message_id,
-                from,
                 origin,
                 payload,
+                ..
             } => {
                 if self.state.record_message(message_id, origin, payload.clone()) {
                     // New message — deliver to app
-                    debug!("New broadcast {message_id} from {origin} via {from}");
+                    debug!("New broadcast {message_id} from {origin} via {sender}");
                     let _ = self.event_tx.send(MeshEvent::BroadcastReceived {
-                        from,
+                        from: sender,
                         origin,
                         payload: payload.clone(),
                     });
 
                     // Forward to eager peers (except sender)
-                    let eager = self.state.eager_peers_except(&from);
+                    let eager = self.state.eager_peers_except(&sender);
                     for peer in &eager {
                         let fwd = Message::Gossip {
                             message_id,
@@ -148,21 +148,21 @@ impl PlumtreeActor {
                     }
                 } else {
                     // Duplicate — send Prune to sender (move them to lazy)
-                    debug!("Duplicate broadcast {message_id} from {from}, pruning");
-                    self.state.move_to_lazy(&from);
+                    debug!("Duplicate broadcast {message_id} from {sender}, pruning");
+                    self.state.move_to_lazy(&sender);
                     let prune = Message::Prune { from: self.our_id };
-                    let _ = self.tcp.send_to(from, prune).await;
+                    let _ = self.tcp.send_to(sender, prune).await;
                 }
             }
 
-            Message::IHave { message_id, from } => {
-                self.state.record_ihave(message_id, from, self.now_ms());
+            Message::IHave { message_id, .. } => {
+                self.state.record_ihave(message_id, sender, self.now_ms());
             }
 
-            Message::Graft { message_id, from } => {
-                debug!("Graft from {from} for {message_id}");
+            Message::Graft { message_id, .. } => {
+                debug!("Graft from {sender} for {message_id}");
                 // Move to eager
-                self.state.move_to_eager(&from);
+                self.state.move_to_eager(&sender);
 
                 // Re-send the cached message
                 if let Some(cached) = self.state.get_cached(&message_id) {
@@ -172,15 +172,15 @@ impl PlumtreeActor {
                         origin: cached.origin,
                         payload: cached.payload.clone(),
                     };
-                    let _ = self.tcp.send_to(from, msg).await;
+                    let _ = self.tcp.send_to(sender, msg).await;
                 } else {
                     warn!("Graft for {message_id} but message not in cache");
                 }
             }
 
-            Message::Prune { from } => {
-                debug!("Prune from {from}");
-                self.state.move_to_lazy(&from);
+            Message::Prune { .. } => {
+                debug!("Prune from {sender}");
+                self.state.move_to_lazy(&sender);
             }
 
             _ => {}

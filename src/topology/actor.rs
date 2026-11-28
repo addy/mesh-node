@@ -128,78 +128,96 @@ impl TopologyActor {
 
     async fn handle_message(&mut self, sender: NodeId, msg: Message) {
         match msg {
-            Message::ConnectRequest { from } => {
-                debug!("ConnectRequest from {}", from.id);
+            Message::ConnectRequest { .. } => {
+                debug!("ConnectRequest from {sender}");
 
-                if self.check_revocation(*from.id.as_bytes()).await {
+                if self.check_revocation(*sender.as_bytes()).await {
                     let reject = Message::ConnectReject {
                         from: self.our_id,
                         reason: "key revoked".to_string(),
                     };
-                    let _ = self.tcp.send_to(from.id, reject).await;
-                    debug!("Rejected connection from {} (key revoked)", from.id);
+                    self.tcp.send_and_disconnect(sender, reject).await;
+                    debug!("Rejected connection from {sender} (key revoked)");
                     return;
                 }
 
-                if self.require_invitation && !self.check_invitation(*from.id.as_bytes()).await {
+                if self.require_invitation && !self.check_invitation(*sender.as_bytes()).await {
                     let reject = Message::ConnectReject {
                         from: self.our_id,
                         reason: "no invitation".to_string(),
                     };
-                    let _ = self.tcp.send_to(from.id, reject).await;
-                    debug!("Rejected connection from {} (no invitation)", from.id);
+                    self.tcp.send_and_disconnect(sender, reject).await;
+                    debug!("Rejected connection from {sender} (no invitation)");
                     return;
                 }
 
-                let can_accept = self.graph.degree(&self.our_id) < self.config.max_degree;
+                let can_accept = self.graph.has_edge(&self.our_id, &sender)
+                    || self.graph.degree(&self.our_id) < self.config.max_degree;
 
                 if can_accept {
+                    // Admit before sending ConnectAccept so frames sent by the
+                    // peer upon receiving ConnectAccept are never dropped.
+                    self.tcp.admit_peer(&sender).await;
                     let accept = Message::ConnectAccept {
                         from: self.our_info.clone(),
                     };
-                    let _ = self.tcp.send_to(from.id, accept).await;
+                    let _ = self.tcp.send_to(sender, accept).await;
 
-                    self.graph.add_node(from.id);
-                    self.graph.add_edge(self.our_id, from.id);
+                    self.graph.add_node(sender);
+                    self.graph.add_edge(self.our_id, sender);
                     // It dialled us, so it's back (e.g. restarted).
-                    self.departed.clear(&from.id);
+                    self.departed.clear(&sender);
 
-                    info!("Accepted connection from {}", from.id);
-                    let _ = self.event_tx.send(MeshEvent::NodeJoined(from.id));
-                    let _ = self.event_tx.send(MeshEvent::ConnectionEstablished(from.id));
+                    info!("Accepted connection from {sender}");
+                    let _ = self.event_tx.send(MeshEvent::NodeJoined(sender));
+                    let _ = self.event_tx.send(MeshEvent::ConnectionEstablished(sender));
                 } else {
                     let reject = Message::ConnectReject {
                         from: self.our_id,
                         reason: "at max degree".to_string(),
                     };
-                    let _ = self.tcp.send_to(from.id, reject).await;
-                    debug!("Rejected connection from {} (at max degree)", from.id);
+                    self.tcp.send_and_disconnect(sender, reject).await;
+                    debug!("Rejected connection from {sender} (at max degree)");
                 }
             }
 
-            Message::ConnectAccept { from } => {
-                debug!("ConnectAccept from {}", from.id);
-                self.departed.clear(&from.id);
-                self.graph.add_node(from.id);
-                self.graph.add_edge(self.our_id, from.id);
-                let _ = self.event_tx.send(MeshEvent::NodeJoined(from.id));
-                let _ = self.event_tx.send(MeshEvent::ConnectionEstablished(from.id));
+            Message::ConnectAccept { .. } => {
+                debug!("ConnectAccept from {sender}");
+                let expected = self.tcp.has_outbound_dial(&sender).await
+                    || self.tcp.is_admitted(&sender).await;
+                if !expected {
+                    warn!("Rejecting unsolicited ConnectAccept from {sender}");
+                    self.tcp.disconnect(&sender).await;
+                    return;
+                }
+                if self.check_revocation(*sender.as_bytes()).await {
+                    warn!("Rejecting ConnectAccept from revoked peer {sender}");
+                    self.tcp.disconnect(&sender).await;
+                    return;
+                }
+                self.tcp.clear_outbound_dial(&sender).await;
+                self.tcp.admit_peer(&sender).await;
+                self.departed.clear(&sender);
+                self.graph.add_node(sender);
+                self.graph.add_edge(self.our_id, sender);
+                let _ = self.event_tx.send(MeshEvent::NodeJoined(sender));
+                let _ = self.event_tx.send(MeshEvent::ConnectionEstablished(sender));
             }
 
-            Message::ConnectReject { from, reason } => {
-                warn!("Connection rejected by {from}: {reason}");
-                self.tcp.disconnect(&from).await;
+            Message::ConnectReject { reason, .. } => {
+                warn!("Connection rejected by {sender}: {reason}");
+                self.tcp.disconnect(&sender).await;
             }
 
             // Only the node itself can announce its leave.
             Message::Leave { id } if id == sender => {
-                info!("Node {id} is leaving");
+                info!("Node {sender} is leaving");
                 // Mark it first: the rebalance below must not redial it.
-                self.departed.mark(id);
-                self.graph.remove_node(&id);
-                self.tcp.disconnect(&id).await;
-                let _ = self.event_tx.send(MeshEvent::NodeLeft(id));
-                let _ = self.event_tx.send(MeshEvent::ConnectionLost(id));
+                self.departed.mark(sender);
+                self.graph.remove_node(&sender);
+                self.tcp.disconnect(&sender).await;
+                let _ = self.event_tx.send(MeshEvent::NodeLeft(sender));
+                let _ = self.event_tx.send(MeshEvent::ConnectionLost(sender));
                 self.try_rebalance_if_needed().await;
             }
 
@@ -255,6 +273,10 @@ impl TopologyActor {
     }
 
     async fn handle_disconnect(&mut self, peer_id: NodeId) {
+        if !self.graph.has_edge(&self.our_id, &peer_id) {
+            debug!("Ignoring disconnect for non-established peer {peer_id}");
+            return;
+        }
         info!("Peer {peer_id} disconnected");
         self.graph.remove_edge(&self.our_id, &peer_id);
         let _ = self.event_tx.send(MeshEvent::ConnectionLost(peer_id));
@@ -320,6 +342,10 @@ impl TopologyActor {
             });
 
             for candidate in candidates.into_iter().take(needed) {
+                if self.check_revocation(*candidate.id.as_bytes()).await {
+                    debug!("Skipping revoked candidate {} during rebalance", candidate.id);
+                    continue;
+                }
                 let connect_msg = Message::ConnectRequest {
                     from: self.our_info.clone(),
                 };
@@ -330,12 +356,7 @@ impl TopologyActor {
                 {
                     Ok(sender) => {
                         if sender.send(connect_msg).await.is_ok() {
-                            self.graph.add_node(candidate.id);
-                            self.graph.add_edge(self.our_id, candidate.id);
-                            info!("Connected to {} during rebalance", candidate.id);
-                            let _ = self
-                                .event_tx
-                                .send(MeshEvent::ConnectionEstablished(candidate.id));
+                            debug!("Sent ConnectRequest to {} during rebalance", candidate.id);
                         }
                     }
                     Err(e) => {

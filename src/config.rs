@@ -165,6 +165,21 @@ impl Default for MeshConfig {
 }
 
 impl MeshConfig {
+    /// Zeroize any secret material held in this config (`keypair_seed`).
+    ///
+    /// Note: `Drop` is not implemented directly on `MeshConfig` in Wave 1 because
+    /// external callers construct it with struct update syntax (`..base`), which
+    /// Rust forbids on `Drop` types with non-`Copy` fields (E0509). `MeshNode::start`
+    /// immediately extracts `keypair_seed` into `Zeroizing<[u8; 32]>` before cloning
+    /// `MeshConfig` into actors.
+    pub fn zeroize_secrets(&mut self) {
+        if let Some(ref mut seed) = self.keypair_seed {
+            use zeroize::Zeroize;
+            seed.zeroize();
+        }
+        self.keypair_seed = None;
+    }
+
     /// Returns a config with defaults tuned for WAN (high-latency, less reliable) networks.
     pub fn wan_default() -> Self {
         Self {

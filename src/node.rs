@@ -33,7 +33,6 @@ pub struct MeshNode {
     event_tx: broadcast::Sender<MeshEvent>,
     topology_cmd_tx: mpsc::Sender<TopologyCommand>,
     plumtree_cmd_tx: mpsc::Sender<PlumtreeCommand>,
-    #[allow(dead_code)]
     discovery_cmd_tx: mpsc::Sender<DiscoveryCommand>,
     chat_cmd_tx: mpsc::Sender<ChatCommand>,
     membership_query_tx: mpsc::Sender<MembershipQuery>,
@@ -44,16 +43,23 @@ pub struct MeshNode {
 
 impl MeshNode {
     /// Start a new mesh node with the given configuration.
-    pub async fn start(config: MeshConfig) -> Result<Self> {
+    pub async fn start(mut config: MeshConfig) -> Result<Self> {
+        use zeroize::{Zeroize, Zeroizing};
+
         // ── Identity ──────────────────────────────────────────────────
+        // Extract and zeroize `keypair_seed` immediately before cloning `config`
+        // into actors so zero actors retain a copy of the master seed.
         // The iroh secret key and the chat keypair are derived from the SAME
         // 32-byte seed, so the node's iroh NodeId equals its chat / invitation
         // public key (`id.as_bytes()`).
-        let secret_key = match config.keypair_seed {
+        let seed_buf = config.keypair_seed.take().map(Zeroizing::new);
+        let secret_key = match seed_buf {
             Some(seed) => SecretKey::from_bytes(&seed),
             None => SecretKey::generate(),
         };
-        let keypair = Keypair::from_seed(secret_key.to_bytes());
+        let mut raw_secret = Zeroizing::new(secret_key.to_bytes());
+        let keypair = Keypair::from_seed(*raw_secret);
+        raw_secret.zeroize();
         let id = NodeId(secret_key.public());
         let info = NodeInfo { id };
         info!("Starting mesh node {id}");
@@ -87,8 +93,13 @@ impl MeshNode {
         let mut actors = Vec::new();
 
         // ── Message router ───────────────────────────────────────────
-        let router = MessageRouter::new(membership_msg_tx, plumtree_msg_tx, topology_msg_tx);
-        router.spawn(incoming_rx);
+        let router = MessageRouter::new(
+            membership_msg_tx,
+            plumtree_msg_tx,
+            topology_msg_tx,
+            tcp.clone(),
+        );
+        actors.push(router.spawn(incoming_rx, shutdown.clone()));
 
         // ── Topology actor ───────────────────────────────────────────
         let topology_actor = TopologyActor::new(
@@ -156,6 +167,7 @@ impl MeshNode {
             event_tx.clone(),
             disconnect_tx,
             discovery_cmd_rx,
+            Some(membership_query_tx.clone()),
             discovery_ready_tx,
             departed,
             shutdown.clone(),
@@ -165,16 +177,30 @@ impl MeshNode {
         // Wait for the initial discovery pass to complete (seed dial + mDNS up).
         let _ = discovery_ready_rx.await;
 
-        // Wait until min_degree connections established or timeout elapses.
-        let _ = tokio::time::timeout(config.startup_readiness_timeout, async {
-            loop {
-                if tcp.peer_count().await >= config.min_degree {
-                    break;
+        // Wait for initial connectivity without stalling 1-seed or seedless startups.
+        if !config.seed_peers.is_empty() {
+            let target = config.min_degree.min(config.seed_peers.len());
+            let _ = tokio::time::timeout(config.startup_readiness_timeout, async {
+                loop {
+                    if tcp.peer_count().await >= target {
+                        break;
+                    }
+                    sleep(Duration::from_millis(50)).await;
                 }
-                sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await;
+            })
+            .await;
+        } else if config.enable_mdns {
+            let mdns_timeout = config.startup_readiness_timeout.min(Duration::from_secs(1));
+            let _ = tokio::time::timeout(mdns_timeout, async {
+                loop {
+                    if tcp.peer_count().await >= config.min_degree {
+                        break;
+                    }
+                    sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await;
+        }
 
         info!("Mesh node {id} started");
         Ok(Self {
@@ -323,7 +349,8 @@ impl MeshNode {
         Ok(())
     }
 
-    /// Invite a node (by pub_key) to join the mesh.
+    /// Invite a node (by pub_key) to join the mesh, and actively dial it so
+    /// LAN and WAN joiners connect immediately without waiting on backoff.
     pub async fn invite(&self, invitee_pub_key: [u8; 32]) -> Result<()> {
         let inv = invitation::create_invitation(&self.keypair, invitee_pub_key);
         let key = invitation::scuttlebutt_key(&invitee_pub_key);
@@ -341,6 +368,15 @@ impl MeshNode {
         reply_rx
             .await
             .map_err(|_| crate::error::MeshError::ActorStopped)?;
+
+        if let Ok(endpoint_id) = iroh::EndpointId::from_bytes(&invitee_pub_key) {
+            let peer = NodeId(endpoint_id);
+            if peer != self.id {
+                let _ = self
+                    .discovery_cmd_tx
+                    .try_send(DiscoveryCommand::DialPeer(peer));
+            }
+        }
         Ok(())
     }
 

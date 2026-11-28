@@ -57,6 +57,18 @@ pub struct RelaySettings {
 }
 
 impl RelaySettings {
+    /// Zeroize any secret `auth_token` held in memory.
+    ///
+    /// Note: `Drop` is deferred to Wave 2 (`Option<Zeroizing<String>>`) so
+    /// existing struct-update call sites (`..Default::default()`) stay compiling.
+    pub fn zeroize_secrets(&mut self) {
+        if let Some(ref mut token) = self.auth_token {
+            use zeroize::Zeroize;
+            token.zeroize();
+        }
+        self.auth_token = None;
+    }
+
     /// Build the iroh [`RelayMode`]. The token comes from `MESH_RELAY_TOKEN` when
     /// that is set and not blank, else from `auth_token`; both are trimmed.
     pub fn to_relay_mode(&self) -> Result<RelayMode> {
@@ -288,24 +300,48 @@ impl NetArgs {
 /// does not exist. A file of the wrong length is an error and is left untouched.
 pub fn load_or_create_identity(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
     use std::io::{Error, ErrorKind, Write};
+    use zeroize::Zeroize;
 
     match std::fs::read(path) {
-        Ok(bytes) => <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
-            Error::new(
-                ErrorKind::InvalidData,
-                format!(
-                    "identity file {} must be exactly 32 bytes, found {}",
-                    path.display(),
-                    bytes.len()
-                ),
-            )
-        }),
+        Ok(mut bytes) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(path) {
+                    let mode = meta.permissions().mode();
+                    if mode & 0o077 != 0 {
+                        tracing::warn!(
+                            "identity file {} has overly permissive permissions {:o}; expected 0600",
+                            path.display(),
+                            mode & 0o777
+                        );
+                    }
+                }
+            }
+            let result = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+                Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "identity file {} must be exactly 32 bytes, found {}",
+                        path.display(),
+                        bytes.len()
+                    ),
+                )
+            });
+            bytes.zeroize();
+            result
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => {
             if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                }
             }
-            let mut seed = [0u8; 32];
-            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut *seed);
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -314,9 +350,9 @@ pub fn load_or_create_identity(path: &std::path::Path) -> std::io::Result<[u8; 3
                 options.mode(0o600);
             }
             let mut file = options.open(path)?;
-            file.write_all(&seed)?;
+            file.write_all(&*seed)?;
             file.sync_all()?;
-            Ok(seed)
+            Ok(*seed)
         }
         Err(e) => Err(e),
     }

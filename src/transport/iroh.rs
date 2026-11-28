@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::sink::SinkExt;
 use futures::stream::StreamExt;
@@ -26,26 +26,66 @@ use crate::protocol::messages::Message;
 /// Both `connect()` and the accept-side [`Router`] must agree on this exact value.
 pub const MESH_ALPN: &[u8] = b"mesh-node/1";
 
+/// Maximum time to wait for a peer's outbound channel to accept a message before
+/// giving up so a single slow-reading peer cannot stall actors.
+const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum time an inbound/outbound link may remain unadmitted before being closed.
+const PENDING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum time to wait for a dialer to open the initial bidirectional stream.
+const ACCEPT_BI_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Expiration window for outbound dial markers (used to validate `ConnectAccept`).
+const OUTBOUND_DIAL_TTL: Duration = Duration::from_secs(60);
+
+/// Internal command queued to a peer's write loop.
+enum OutboundCmd {
+    Msg(Message),
+    /// Flush one final message (e.g. `ConnectReject`), finish the send stream,
+    /// wait briefly for peer close, then close the QUIC connection.
+    SendAndClose(Message),
+}
+
 /// A handle to send messages to a specific peer over its QUIC bi-stream.
 #[derive(Clone)]
 pub struct PeerSender {
-    tx: mpsc::Sender<Message>,
+    tx: mpsc::Sender<OutboundCmd>,
 }
 
 impl PeerSender {
-    pub async fn send(&self, msg: Message) -> std::result::Result<(), mpsc::error::SendError<Message>> {
-        self.tx.send(msg).await
+    pub async fn send(
+        &self,
+        msg: Message,
+    ) -> std::result::Result<(), mpsc::error::SendError<Message>> {
+        self.tx.send(OutboundCmd::Msg(msg)).await.map_err(|e| match e.0 {
+            OutboundCmd::Msg(m) | OutboundCmd::SendAndClose(m) => mpsc::error::SendError(m),
+        })
+    }
+
+    async fn send_and_close(
+        &self,
+        msg: Message,
+    ) -> std::result::Result<(), mpsc::error::SendError<Message>> {
+        self.tx
+            .send(OutboundCmd::SendAndClose(msg))
+            .await
+            .map_err(|e| match e.0 {
+                OutboundCmd::Msg(m) | OutboundCmd::SendAndClose(m) => mpsc::error::SendError(m),
+            })
     }
 }
 
 /// One registered link to a peer. `conn_id` is unique per registration so a
 /// stale peer loop can tell whether the map entry is still its own; `dialer` is
-/// the node that opened the connection (drives the duplicate tie-break).
+/// the node that opened the connection (drives the duplicate tie-break);
+/// `admitted` becomes true only after `TopologyActor` completes admission.
 struct PeerEntry {
     sender: PeerSender,
     conn_id: u64,
     dialer: NodeId,
     conn: Connection,
+    admitted: bool,
 }
 
 type Connections = Arc<Mutex<HashMap<NodeId, PeerEntry>>>;
@@ -57,6 +97,16 @@ static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(0);
 /// connection to the same peer won the duplicate tie-break. The receiving side
 /// must not treat this as the peer going away.
 const DUPLICATE_CONN: VarInt = VarInt::from_u32(1);
+
+/// Decrements `pending_accepts` when dropped so early returns or cancellations
+/// never leak connection-cap slots.
+struct PendingAcceptGuard(Arc<AtomicUsize>);
+
+impl Drop for PendingAcceptGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// The other-family address for a port-only bind: `other` itself if its port is
 /// free, else the same IP on port 0 (with a warning). The probe socket is closed
@@ -91,6 +141,8 @@ pub struct IrohTransport {
     /// auto-discovery is then unavailable, but seed-based bootstrap still works.
     mdns: Option<MdnsAddressLookup>,
     connections: Connections,
+    /// Peers we actively dialed outbound (used to reject unsolicited `ConnectAccept`).
+    outbound_dials: Arc<Mutex<HashMap<NodeId, Instant>>>,
     incoming_tx: mpsc::Sender<(NodeId, Message)>,
     connect_timeout: Duration,
     relay_disabled: bool,
@@ -208,13 +260,17 @@ impl IrohTransport {
         };
 
         let connections: Connections = Arc::new(Mutex::new(HashMap::new()));
+        let outbound_dials = Arc::new(Mutex::new(HashMap::new()));
         let closing = Arc::new(AtomicBool::new(false));
+        let max_connections = (config.max_degree.saturating_mul(4).saturating_add(16)).max(32);
 
         let proto = MeshProto {
             connections: connections.clone(),
             incoming_tx: incoming_tx.clone(),
             disconnect_tx,
             closing: closing.clone(),
+            max_connections,
+            pending_accepts: Arc::new(AtomicUsize::new(0)),
         };
         let router = Router::builder(endpoint.clone())
             .accept(MESH_ALPN, proto)
@@ -227,6 +283,7 @@ impl IrohTransport {
             router,
             mdns,
             connections,
+            outbound_dials,
             incoming_tx,
             connect_timeout,
             relay_disabled,
@@ -301,17 +358,42 @@ impl IrohTransport {
         if self.closing.load(Ordering::SeqCst) {
             return Err(MeshError::Transport("shutting down".into()));
         }
-        let conn = tokio::time::timeout(self.connect_timeout, self.endpoint.connect(addr, MESH_ALPN))
-            .await
-            .map_err(|_| MeshError::Transport("connect timed out".into()))?
-            .map_err(|e| MeshError::Transport(format!("connect failed: {e}")))?;
+        // Record our intent to dial BEFORE opening the QUIC connection so a
+        // fast ConnectAccept can never race ahead of the marker.
+        self.mark_outbound_dial(peer).await;
+        let conn = match tokio::time::timeout(
+            self.connect_timeout,
+            self.endpoint.connect(addr, MESH_ALPN),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(e)) => {
+                if !self.connections.lock().await.contains_key(&peer) {
+                    self.clear_outbound_dial(&peer).await;
+                }
+                return Err(MeshError::Transport(format!("connect failed: {e}")));
+            }
+            Err(_) => {
+                if !self.connections.lock().await.contains_key(&peer) {
+                    self.clear_outbound_dial(&peer).await;
+                }
+                return Err(MeshError::Transport("connect timed out".into()));
+            }
+        };
         // Open the single long-lived bi-stream. We must write before the peer's
         // accept_bi() resolves; the first ConnectRequest frame (sent by the caller
         // via the returned PeerSender) does that.
-        let (send, recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| MeshError::Transport(format!("open_bi failed: {e}")))?;
+        let (send, recv) = match conn.open_bi().await {
+            Ok(streams) => streams,
+            Err(e) => {
+                conn.close(VarInt::from_u32(0), b"open_bi failed");
+                if !self.connections.lock().await.contains_key(&peer) {
+                    self.clear_outbound_dial(&peer).await;
+                }
+                return Err(MeshError::Transport(format!("open_bi failed: {e}")));
+            }
+        };
         debug!("dialed {peer}");
         Ok(register_and_spawn(
             peer,
@@ -326,6 +408,41 @@ impl IrohTransport {
         .await)
     }
 
+    /// Mark a connected peer as admitted after topology handshake succeeds.
+    pub async fn admit_peer(&self, peer: &NodeId) {
+        if let Some(entry) = self.connections.lock().await.get_mut(peer) {
+            entry.admitted = true;
+        }
+    }
+
+    /// Whether `peer` currently has an admitted link.
+    pub async fn is_admitted(&self, peer: &NodeId) -> bool {
+        self.connections
+            .lock()
+            .await
+            .get(peer)
+            .is_some_and(|entry| entry.admitted)
+    }
+
+    /// Record that we initiated an outbound dial to `peer`.
+    pub async fn mark_outbound_dial(&self, peer: NodeId) {
+        let mut dials = self.outbound_dials.lock().await;
+        dials.retain(|_, at| at.elapsed() < OUTBOUND_DIAL_TTL);
+        dials.insert(peer, Instant::now());
+    }
+
+    /// Whether we recently initiated an outbound dial to `peer`.
+    pub async fn has_outbound_dial(&self, peer: &NodeId) -> bool {
+        let mut dials = self.outbound_dials.lock().await;
+        dials.retain(|_, at| at.elapsed() < OUTBOUND_DIAL_TTL);
+        dials.contains_key(peer)
+    }
+
+    /// Clear any outbound dial marker for `peer`.
+    pub async fn clear_outbound_dial(&self, peer: &NodeId) {
+        self.outbound_dials.lock().await.remove(peer);
+    }
+
     /// A clone of the mDNS handle, if LAN discovery is available. The discovery actor
     /// calls `.subscribe()` on it to learn which local peers exist so it can dial them
     /// (replacing the old UDP broadcast request/response).
@@ -334,33 +451,92 @@ impl IrohTransport {
     }
 
     pub async fn send_to(&self, peer: NodeId, msg: Message) -> Result<()> {
-        let conns = self.connections.lock().await;
-        if let Some(entry) = conns.get(&peer) {
-            entry.sender.send(msg).await.map_err(|_| MeshError::PeerNotFound)
-        } else {
-            Err(MeshError::PeerNotFound)
-        }
-    }
-
-    pub async fn broadcast_msg(&self, msg: Message) {
-        let conns = self.connections.lock().await;
-        for (id, entry) in conns.iter() {
-            if entry.sender.send(msg.clone()).await.is_err() {
-                warn!("Failed to send to {id}");
+        let sender = {
+            let conns = self.connections.lock().await;
+            conns.get(&peer).map(|entry| entry.sender.clone())
+        };
+        let Some(sender) = sender else {
+            return Err(MeshError::PeerNotFound);
+        };
+        match tokio::time::timeout(SEND_TIMEOUT, sender.send(msg)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(MeshError::PeerNotFound),
+            Err(_) => {
+                warn!("send_to({peer}) timed out after {SEND_TIMEOUT:?}; slow peer");
+                Err(MeshError::Transport(format!("send to {peer} timed out")))
             }
         }
     }
 
+    /// Broadcast a message to all **admitted** peers without holding the
+    /// connections mutex across `.await`.
+    pub async fn broadcast_msg(&self, msg: Message) {
+        let targets: Vec<(NodeId, PeerSender)> = {
+            let conns = self.connections.lock().await;
+            conns
+                .iter()
+                .filter(|(_, entry)| entry.admitted)
+                .map(|(id, entry)| (*id, entry.sender.clone()))
+                .collect()
+        };
+        let sends = targets.into_iter().map(|(id, sender)| {
+            let msg = msg.clone();
+            async move {
+                match tokio::time::timeout(SEND_TIMEOUT, sender.send(msg)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => warn!("Failed to send to {id}"),
+                    Err(_) => warn!("Broadcast send to {id} timed out after {SEND_TIMEOUT:?}"),
+                }
+            }
+        });
+        futures::future::join_all(sends).await;
+    }
+
+    /// Remove `peer` from connections and immediately close its QUIC connection.
     pub async fn disconnect(&self, peer: &NodeId) {
-        self.connections.lock().await.remove(peer);
+        let removed = self.connections.lock().await.remove(peer);
+        self.clear_outbound_dial(peer).await;
+        if let Some(entry) = removed {
+            entry.conn.close(VarInt::from_u32(0), b"disconnected");
+        }
     }
 
+    /// Remove `peer` from connections, flush one final frame (e.g. `ConnectReject`)
+    /// onto its stream, and close the QUIC connection cleanly.
+    pub async fn send_and_disconnect(&self, peer: NodeId, msg: Message) {
+        let removed = self.connections.lock().await.remove(&peer);
+        self.clear_outbound_dial(&peer).await;
+        if let Some(entry) = removed {
+            let queued = tokio::time::timeout(
+                Duration::from_millis(500),
+                entry.sender.send_and_close(msg),
+            )
+            .await;
+            if !matches!(queued, Ok(Ok(()))) {
+                entry.conn.close(VarInt::from_u32(0), b"rejected");
+            }
+        }
+    }
+
+    /// Returns only **admitted** connected peers.
     pub async fn connected_peers(&self) -> Vec<NodeId> {
-        self.connections.lock().await.keys().copied().collect()
+        self.connections
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, entry)| entry.admitted)
+            .map(|(id, _)| *id)
+            .collect()
     }
 
+    /// Returns the number of **admitted** connected peers.
     pub async fn peer_count(&self) -> usize {
-        self.connections.lock().await.len()
+        self.connections
+            .lock()
+            .await
+            .values()
+            .filter(|entry| entry.admitted)
+            .count()
     }
 
     /// Gracefully shut down the accept loop and endpoint, draining QUIC close
@@ -379,6 +555,8 @@ struct MeshProto {
     incoming_tx: mpsc::Sender<(NodeId, Message)>,
     disconnect_tx: mpsc::Sender<NodeId>,
     closing: Arc<AtomicBool>,
+    max_connections: usize,
+    pending_accepts: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for MeshProto {
@@ -396,8 +574,33 @@ impl ProtocolHandler for MeshProto {
             conn.close(VarInt::from_u32(0), b"shutting down");
             return Ok(());
         }
-        // accept_bi() resolves once the dialer writes its first frame.
-        let (send, recv) = conn.accept_bi().await?;
+
+        // Enforce hard concurrent connection cap before waiting on accept_bi().
+        let in_flight = self.pending_accepts.fetch_add(1, Ordering::AcqRel);
+        let _guard = PendingAcceptGuard(self.pending_accepts.clone());
+        {
+            let map = self.connections.lock().await;
+            if !map.contains_key(&peer) && map.len().saturating_add(in_flight) >= self.max_connections
+            {
+                warn!(
+                    "refusing connection from {peer}: connection cap ({}) reached",
+                    self.max_connections
+                );
+                conn.close(VarInt::from_u32(0), b"too many connections");
+                return Ok(());
+            }
+        }
+
+        // accept_bi() resolves once the dialer writes its first frame; bound wait time.
+        let (send, recv) = match tokio::time::timeout(ACCEPT_BI_TIMEOUT, conn.accept_bi()).await {
+            Ok(Ok(streams)) => streams,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                warn!("closing inbound connection from {peer}: accept_bi timed out");
+                conn.close(VarInt::from_u32(0), b"accept_bi timeout");
+                return Ok(());
+            }
+        };
         debug!("accepted connection from {peer}");
         register_and_spawn(
             peer,
@@ -451,7 +654,7 @@ async fn register_and_spawn(
         debug!("replacing connection to {peer} (new one dialed by {dialer})");
         existing.conn.close(DUPLICATE_CONN, b"duplicate connection");
     }
-    let (tx, rx) = mpsc::channel::<Message>(64);
+    let (tx, rx) = mpsc::channel::<OutboundCmd>(64);
     let sender = PeerSender { tx };
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     map.insert(
@@ -461,6 +664,7 @@ async fn register_and_spawn(
             conn_id,
             dialer,
             conn: conn.clone(),
+            admitted: false,
         },
     );
     drop(map);
@@ -479,8 +683,8 @@ async fn register_and_spawn(
 }
 
 /// The per-peer duplex loop: forward outbound `Message`s onto the QUIC stream and
-/// decode inbound frames to `incoming_tx`. Mirrors the old TCP `spawn_connection`
-/// loop, minus the "learn peer id from first message" step.
+/// decode inbound frames to `incoming_tx`. Enforces a pending handshake timeout
+/// so unadmitted connections cannot linger indefinitely.
 #[allow(clippy::too_many_arguments)]
 async fn run_peer_loop(
     peer: NodeId,
@@ -488,7 +692,7 @@ async fn run_peer_loop(
     conn: Connection,
     send: SendStream,
     recv: RecvStream,
-    mut write_rx: mpsc::Receiver<Message>,
+    mut write_rx: mpsc::Receiver<OutboundCmd>,
     connections: Connections,
     incoming_tx: mpsc::Sender<(NodeId, Message)>,
     disconnect_tx: mpsc::Sender<NodeId>,
@@ -496,14 +700,45 @@ async fn run_peer_loop(
     let mut framed_write = FramedWrite::new(send, MessageCodec);
     let mut framed_read = FramedRead::new(recv, MessageCodec);
 
+    let handshake_deadline = tokio::time::sleep(PENDING_HANDSHAKE_TIMEOUT);
+    tokio::pin!(handshake_deadline);
+    let mut handshake_checked = false;
+
     loop {
         tokio::select! {
-            maybe_msg = write_rx.recv() => {
-                match maybe_msg {
-                    Some(msg) => {
+            _ = &mut handshake_deadline, if !handshake_checked => {
+                handshake_checked = true;
+                let admitted = {
+                    let map = connections.lock().await;
+                    map.get(&peer)
+                        .is_some_and(|e| e.conn_id == conn_id && e.admitted)
+                };
+                if !admitted {
+                    warn!("Closing unadmitted connection from {peer} after handshake timeout");
+                    break;
+                }
+            }
+            maybe_cmd = write_rx.recv() => {
+                match maybe_cmd {
+                    Some(OutboundCmd::Msg(msg)) => {
                         if framed_write.send(msg).await.is_err() {
                             break;
                         }
+                    }
+                    Some(OutboundCmd::SendAndClose(msg)) => {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            framed_write.send(msg),
+                        )
+                        .await;
+                        let _ = framed_write.get_mut().finish();
+                        // Give peer a brief window to read ConnectReject before hard close.
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(100),
+                            conn.closed(),
+                        )
+                        .await;
+                        break;
                     }
                     // The PeerSender was dropped (e.g. disconnect requested).
                     None => break,
@@ -550,4 +785,116 @@ async fn run_peer_loop(
     }
     conn.close(VarInt::from_u32(0), b"closed");
     debug!("connection to {peer} closed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cfg() -> MeshConfig {
+        MeshConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            relay_mode: RelayMode::Disabled,
+            address_lookup: AddressLookupMode::None,
+            enable_mdns: false,
+            ..MeshConfig::default()
+        }
+    }
+
+    /// A stalled peer whose outbound channel is full must NOT hold the global
+    /// `connections` mutex or block sends/queries for healthy peers.
+    #[tokio::test]
+    async fn stalled_peer_does_not_deadlock_transport() {
+        let cfg = test_cfg();
+        let (in_tx_a, _in_rx_a) = mpsc::channel(16);
+        let (disc_tx_a, _disc_rx_a) = mpsc::channel(16);
+        let transport_a = Arc::new(
+            IrohTransport::new(SecretKey::generate(), &cfg, in_tx_a, disc_tx_a)
+                .await
+                .unwrap(),
+        );
+
+        let (in_tx_b, _in_rx_b) = mpsc::channel(16);
+        let (disc_tx_b, _disc_rx_b) = mpsc::channel(16);
+        let transport_b = Arc::new(
+            IrohTransport::new(SecretKey::generate(), &cfg, in_tx_b, disc_tx_b)
+                .await
+                .unwrap(),
+        );
+
+        let (disc_out_tx, _disc_out_rx) = mpsc::channel(16);
+        let _ = transport_a
+            .connect_addr(transport_b.endpoint_addr(), disc_out_tx)
+            .await
+            .unwrap();
+        let peer_b = transport_b.node_id();
+        transport_a.admit_peer(&peer_b).await;
+
+        // Replace peer_b's sender with a stalled capacity-1 channel that nobody drains.
+        let stalled_peer = NodeId::random();
+        let (stalled_tx, _stalled_rx) = mpsc::channel::<OutboundCmd>(1);
+        stalled_tx
+            .send(OutboundCmd::Msg(Message::Leave { id: stalled_peer }))
+            .await
+            .unwrap();
+        {
+            let mut map = transport_a.connections.lock().await;
+            let real_conn = map.get(&peer_b).unwrap().conn.clone();
+            map.insert(
+                stalled_peer,
+                PeerEntry {
+                    sender: PeerSender { tx: stalled_tx },
+                    conn_id: 999_999,
+                    dialer: stalled_peer,
+                    conn: real_conn,
+                    admitted: true,
+                },
+            );
+        }
+
+        // Start a send to the stalled peer in the background.
+        let t_send = transport_a.clone();
+        let stalled_task = tokio::spawn(async move {
+            t_send
+                .send_to(stalled_peer, Message::Leave { id: stalled_peer })
+                .await
+        });
+
+        // Give the background send a moment to enter its await.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Operations on the transport & healthy peer must succeed immediately without deadlock!
+        let healthy_res = tokio::time::timeout(
+            Duration::from_millis(500),
+            transport_a.send_to(peer_b, Message::Prune { from: transport_a.node_id() }),
+        )
+        .await;
+        assert!(
+            matches!(healthy_res, Ok(Ok(()))),
+            "healthy peer send blocked by stalled peer: {healthy_res:?}"
+        );
+
+        let count_res = tokio::time::timeout(Duration::from_millis(500), transport_a.peer_count()).await;
+        assert_eq!(count_res.unwrap(), 2);
+
+        // The stalled send must fail cleanly after SEND_TIMEOUT rather than hanging forever.
+        let stalled_res = tokio::time::timeout(Duration::from_secs(4), stalled_task)
+            .await
+            .expect("stalled send task hung")
+            .unwrap();
+        assert!(stalled_res.is_err());
+
+        // Broadcast must also complete cleanly within timeout without hanging.
+        let bcast = tokio::time::timeout(
+            Duration::from_secs(4),
+            transport_a.broadcast_msg(Message::Prune {
+                from: transport_a.node_id(),
+            }),
+        )
+        .await;
+        assert!(bcast.is_ok(), "broadcast_msg hung on stalled peer");
+
+        transport_a.shutdown().await;
+        transport_b.shutdown().await;
+    }
 }

@@ -46,7 +46,7 @@ pub enum ChatWireMessage {
 }
 
 impl ChatMessage {
-    pub fn to_plumtree_payload(&self) -> Vec<u8> {
+    pub fn to_plumtree_payload(&self) -> Result<Vec<u8>, bincode::Error> {
         encode_wire_payload(&ChatWireMessage::Chat(self.clone()))
     }
 
@@ -58,15 +58,23 @@ impl ChatMessage {
     }
 }
 
-pub fn encode_wire_payload(msg: &ChatWireMessage) -> Vec<u8> {
-    let mut data = vec![CHAT_MAGIC];
-    data.extend_from_slice(&bincode::serialize(msg).unwrap());
-    data
+pub fn encode_wire_payload(msg: &ChatWireMessage) -> Result<Vec<u8>, bincode::Error> {
+    let encoded = bincode::serialize(msg)?;
+    let mut data = Vec::with_capacity(1 + encoded.len());
+    data.push(CHAT_MAGIC);
+    data.extend_from_slice(&encoded);
+    Ok(data)
 }
 
 pub fn parse_wire_payload(data: &[u8]) -> Option<ChatWireMessage> {
     if data.first() != Some(&CHAT_MAGIC) {
         return None;
     }
-    bincode::deserialize(&data[1..]).ok()
+    use bincode::Options;
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes()
+        .with_limit(crate::protocol::codec::MAX_FRAME_LEN as u64)
+        .deserialize(&data[1..])
+        .ok()
 }

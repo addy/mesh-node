@@ -8,6 +8,9 @@ use crate::identity::NodeId;
 /// Entries older than this are pruned (no window asks for more).
 const MAX_AGE: Duration = Duration::from_secs(3600);
 
+/// Maximum number of tracked departed peers to bound memory usage.
+const MAX_ENTRIES: usize = 4_096;
+
 /// How long after a peer's graceful Leave topology keeps it out of its
 /// rebalance candidates. A few rebalance intervals, at least 10 s.
 pub fn leave_tombstone_ttl(config: &MeshConfig) -> Duration {
@@ -29,6 +32,15 @@ impl DepartedPeers {
     pub fn mark(&self, id: NodeId) {
         let mut map = self.0.lock().expect("departed peers lock");
         map.retain(|_, at| at.elapsed() < MAX_AGE);
+        if map.len() >= MAX_ENTRIES && !map.contains_key(&id) {
+            if let Some(oldest_id) = map
+                .iter()
+                .min_by_key(|(_, at)| *at)
+                .map(|(node_id, _)| *node_id)
+            {
+                map.remove(&oldest_id);
+            }
+        }
         map.insert(id, Instant::now());
     }
 
@@ -38,11 +50,9 @@ impl DepartedPeers {
 
     /// Whether `id` announced its Leave less than `within` ago.
     pub fn left_within(&self, id: &NodeId, within: Duration) -> bool {
-        self.0
-            .lock()
-            .expect("departed peers lock")
-            .get(id)
-            .is_some_and(|at| at.elapsed() < within)
+        let mut map = self.0.lock().expect("departed peers lock");
+        map.retain(|_, at| at.elapsed() < MAX_AGE);
+        map.get(id).is_some_and(|at| at.elapsed() < within)
     }
 }
 
@@ -60,5 +70,14 @@ mod tests {
         assert!(!d.left_within(&b, Duration::from_secs(5)));
         d.clear(&a);
         assert!(!d.left_within(&a, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn caps_at_max_entries() {
+        let d = DepartedPeers::default();
+        for _ in 0..(MAX_ENTRIES + 64) {
+            d.mark(NodeId::random());
+        }
+        assert!(d.0.lock().unwrap().len() <= MAX_ENTRIES);
     }
 }

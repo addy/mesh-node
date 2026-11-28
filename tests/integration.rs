@@ -843,11 +843,17 @@ async fn late_subscriber_learns_peers_joined_during_start() {
     let node_a = MeshNode::start(test_config()).await.unwrap();
     node_a.send_chat(b"sent before B started").await.unwrap();
 
-    // min_degree 2 with a single peer: start() blocks for the whole readiness
-    // timeout, and B's join of A happens inside it.
+    // min_degree 2 with 2 seeds (one reachable, one unreachable): start() blocks
+    // for the whole readiness timeout, and B's join of A happens inside it.
+    let unreachable_id = NodeId::random();
+    let unreachable_ticket = EndpointTicket::new(EndpointAddr::from_parts(
+        unreachable_id.0,
+        [TransportAddr::Ip("192.0.2.1:9999".parse().unwrap())],
+    ));
     let node_b = MeshNode::start(MeshConfig {
-        seed_peers: vec![seed_to(&node_a)],
+        seed_peers: vec![seed_to(&node_a), unreachable_ticket],
         min_degree: 2,
+        connect_timeout: Duration::from_millis(500),
         ..test_config()
     })
     .await
@@ -1069,5 +1075,205 @@ async fn young_leaver_does_not_return_via_stale_gossip() {
     assert!(!node_a.members().await.iter().any(|m| m.node_id == b_id), "A lists B again");
 
     node_c.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+}
+
+// ── Security & Admission Gate integration tests ─────────────────────
+
+/// Dial a MeshNode directly with a raw iroh QUIC endpoint and return
+/// `(endpoint, conn, framed_write, framed_read)` for adversarial wire tests.
+async fn raw_dial(
+    target: &MeshNode,
+) -> (
+    iroh::Endpoint,
+    iroh::endpoint::Connection,
+    tokio_util::codec::FramedWrite<iroh::endpoint::SendStream, mesh_node::protocol::codec::MessageCodec>,
+    tokio_util::codec::FramedRead<iroh::endpoint::RecvStream, mesh_node::protocol::codec::MessageCodec>,
+) {
+    use iroh::endpoint::presets;
+    use mesh_node::protocol::codec::MessageCodec;
+    use mesh_node::transport::iroh::MESH_ALPN;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    let ep = iroh::Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let conn = ep.connect(target.endpoint_addr(), MESH_ALPN).await.unwrap();
+    let (send, recv) = conn.open_bi().await.unwrap();
+    (
+        ep,
+        conn,
+        FramedWrite::new(send, MessageCodec),
+        FramedRead::new(recv, MessageCodec),
+    )
+}
+
+#[tokio::test]
+async fn unadmitted_peer_cannot_inject_gossip_or_scuttlebutt_and_unsolicited_accept_disconnects() {
+    use futures::sink::SinkExt;
+    use mesh_node::identity::NodeInfo;
+    use mesh_node::protocol::messages::{Message, MessageId};
+
+    let node_a = MeshNode::start(MeshConfig {
+        require_invitation: true,
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let mut events_a = node_a.subscribe();
+
+    // 1. Unadmitted peer tries sending ScuttlebuttDelta and Gossip directly.
+    let (ep1, conn1, mut write1, _read1) = raw_dial(&node_a).await;
+    let attacker1 = NodeId(ep1.id());
+    write1
+        .send(Message::ScuttlebuttDelta {
+            from: attacker1,
+            deltas: vec![(attacker1, "nick".into(), b"evil".to_vec(), 1)],
+        })
+        .await
+        .unwrap();
+    write1
+        .send(Message::Gossip {
+            message_id: MessageId::new(),
+            from: attacker1,
+            origin: attacker1,
+            payload: b"injected broadcast".to_vec(),
+        })
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(400)).await;
+
+    assert!(
+        node_a.members().await.is_empty(),
+        "unadmitted peer must not inject Scuttlebutt state"
+    );
+    while let Ok(ev) = events_a.try_recv() {
+        assert!(
+            !matches!(ev, MeshEvent::BroadcastReceived { .. }),
+            "unadmitted peer must not inject Plumtree gossip"
+        );
+    }
+
+    // 2. Unadmitted peer sends unsolicited ConnectAccept -> must be rejected & QUIC link closed.
+    write1
+        .send(Message::ConnectAccept {
+            from: NodeInfo { id: attacker1 },
+        })
+        .await
+        .unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(3), conn1.closed()).await;
+    assert!(
+        closed.is_ok(),
+        "unsolicited ConnectAccept must disconnect the peer's QUIC link"
+    );
+    assert!(
+        node_a.connections().await.is_empty(),
+        "attacker must not be added to A's connections"
+    );
+    ep1.close().await;
+
+    // 3. Uninvited peer sends ConnectRequest -> must receive ConnectReject AND have QUIC link closed.
+    let (ep2, conn2, mut write2, mut read2) = raw_dial(&node_a).await;
+    let attacker2 = NodeId(ep2.id());
+    write2
+        .send(Message::ConnectRequest {
+            from: NodeInfo { id: attacker2 },
+        })
+        .await
+        .unwrap();
+
+    use futures::stream::StreamExt;
+    let reply = tokio::time::timeout(Duration::from_secs(3), read2.next())
+        .await
+        .expect("timed out waiting for ConnectReject");
+    assert!(
+        matches!(reply, Some(Ok(Message::ConnectReject { .. }))),
+        "expected ConnectReject, got {reply:?}"
+    );
+    // Even if attacker ignores ConnectReject and keeps its socket open, A must close the QUIC link.
+    let closed2 = tokio::time::timeout(Duration::from_secs(3), conn2.closed()).await;
+    assert!(
+        closed2.is_ok(),
+        "ConnectReject must close the QUIC connection on the host side"
+    );
+    ep2.close().await;
+
+    node_a.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn history_sync_never_exfiltrates_direct_messages() {
+    let node_a = MeshNode::start(test_config()).await.unwrap();
+    let node_b = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    sleep(Duration::from_secs(2)).await;
+
+    // A sends one public broadcast and one private DM to B.
+    node_a.send_chat(b"public hello").await.unwrap();
+    node_a
+        .send_direct_chat(node_b.id(), b"private secret for B only")
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(500)).await;
+
+    // C joins and requests full history sync from A.
+    let node_c = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    sleep(Duration::from_secs(2)).await;
+
+    node_c.sync_chat_from(node_a.id(), 0).await.unwrap();
+    sleep(Duration::from_secs(2)).await;
+
+    let c_history = node_c.chat_history(0).await;
+    assert!(
+        c_history.iter().any(|m| m.plaintext == b"public hello"),
+        "C should sync public broadcast messages"
+    );
+    assert!(
+        !c_history
+            .iter()
+            .any(|m| m.plaintext == b"private secret for B only"),
+        "C must NEVER receive private DMs between A and B via SyncRequest!"
+    );
+
+    node_c.shutdown().await.unwrap();
+    node_b.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn single_seed_with_min_degree_two_does_not_stall_startup() {
+    let node_a = MeshNode::start(test_config()).await.unwrap();
+
+    let start = Instant::now();
+    let node_b = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        min_degree: 2,
+        startup_readiness_timeout: Duration::from_secs(8),
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "1-seed startup with min_degree=2 should return promptly once connected, took {elapsed:?}"
+    );
+    assert!(node_b.connections().await.contains(&node_a.id()));
+
+    node_b.shutdown().await.unwrap();
     node_a.shutdown().await.unwrap();
 }

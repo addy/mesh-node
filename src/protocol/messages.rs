@@ -94,7 +94,12 @@ impl Message {
     }
 
     pub fn decode(data: &[u8]) -> Result<Self, Box<bincode::ErrorKind>> {
-        bincode::deserialize(data)
+        use bincode::Options;
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .with_limit(crate::protocol::codec::MAX_FRAME_LEN as u64)
+            .deserialize(data)
     }
 }
 

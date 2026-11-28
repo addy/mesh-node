@@ -30,13 +30,9 @@ struct Args {
     #[arg(long)]
     require_invitation: bool,
 
-    /// Hex-encoded 32-byte seed for deterministic identity (64 hex chars)
-    #[arg(long)]
-    keypair_seed: Option<String>,
-
     /// File holding the 32-byte identity seed; created (random) if missing.
     /// Gives a stable NodeId / ticket across restarts (e.g. a bootstrap node).
-    #[arg(long, value_name = "PATH", conflicts_with = "keypair_seed")]
+    #[arg(long, value_name = "PATH")]
     identity_file: Option<PathBuf>,
 
     #[command(flatten)]
@@ -60,16 +56,6 @@ async fn main() -> anyhow::Result<()> {
         })?),
         None => None,
     };
-    let keypair_seed = keypair_seed.or(args.keypair_seed.map(|s| {
-        let bytes = crypto::from_hex(&s).expect("invalid hex keypair seed");
-        assert!(
-            bytes.len() == 32,
-            "keypair seed must be 32 bytes (64 hex chars)"
-        );
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&bytes);
-        seed
-    }));
 
     let mut seed_peers = Vec::new();
     for s in &args.seed {
@@ -144,8 +130,7 @@ async fn main() -> anyhow::Result<()> {
                         MeshEvent::ChatMessageReceived { sender_node_id, plaintext, .. } => {
                             let sender = sender_node_id
                                 .map_or_else(|| "unknown".to_string(), |id| format!("{id}"));
-                            let text = String::from_utf8_lossy(&plaintext);
-                            info!("[{node_id}] Chat from {sender}: {text}");
+                            info!("[{node_id}] Chat from {sender}: {} bytes", plaintext.len());
                         }
                         MeshEvent::MembershipChanged => info!("[{node_id}] Membership changed"),
                         MeshEvent::GraphRebalancing => info!("[{node_id}] Rebalancing..."),

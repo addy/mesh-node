@@ -166,11 +166,11 @@ impl MembershipActor {
 
     async fn handle_message(&mut self, sender: NodeId, msg: Message) {
         match msg {
-            Message::ScuttlebuttDigest { from, digests } => {
-                debug!("ScuttlebuttDigest from {from}");
+            Message::ScuttlebuttDigest { digests, .. } => {
+                debug!("ScuttlebuttDigest from {sender}");
 
                 // Track if this is a new node
-                let was_known = self.state.contains_node(&from);
+                let was_known = self.state.contains_node(&sender);
 
                 // Compute deltas for them (what we have that they don't)
                 let deltas_for_them = self.state.apply_digest(&digests);
@@ -181,7 +181,7 @@ impl MembershipActor {
                         from: self.our_id,
                         deltas: deltas_for_them,
                     };
-                    let _ = self.tcp.send_to(from, delta_msg).await;
+                    let _ = self.tcp.send_to(sender, delta_msg).await;
                 }
 
                 // Send our digest back so they can send us what we're missing,
@@ -193,17 +193,17 @@ impl MembershipActor {
                         from: self.our_id,
                         digests: self.state.build_digest(),
                     };
-                    let _ = self.tcp.send_to(from, digest_reply).await;
+                    let _ = self.tcp.send_to(sender, digest_reply).await;
                 }
 
                 if !was_known {
-                    let _ = self.event_tx.send(MeshEvent::NodeJoined(from));
+                    let _ = self.event_tx.send(MeshEvent::NodeJoined(sender));
                     let _ = self.event_tx.send(MeshEvent::MembershipChanged);
                 }
             }
 
-            Message::ScuttlebuttDelta { from, deltas } => {
-                debug!("ScuttlebuttDelta from {from} with {} entries", deltas.len());
+            Message::ScuttlebuttDelta { deltas, .. } => {
+                debug!("ScuttlebuttDelta from {sender} with {} entries", deltas.len());
 
                 // Phi samples a node only when its heartbeat version advances,
                 // whoever relayed it. Message arrival times say nothing about
@@ -318,12 +318,16 @@ impl MembershipActor {
                 let _ = reply.send(());
             }
             MembershipQuery::CheckInvitation { pub_key, reply } => {
+                use bincode::Options;
                 let key = invitation::scuttlebutt_key(&pub_key);
                 let mut found = false;
                 for node_id in self.state.known_nodes() {
                     if let Some((value, _)) = self.state.get(&node_id, &key) {
-                        if let Ok(inv) =
-                            bincode::deserialize::<invitation::Invitation>(value)
+                        if let Ok(inv) = bincode::DefaultOptions::new()
+                            .with_fixint_encoding()
+                            .reject_trailing_bytes()
+                            .with_limit(crate::protocol::codec::MAX_FRAME_LEN as u64)
+                            .deserialize::<invitation::Invitation>(value)
                         {
                             if invitation::verify_invitation(&inv)
                                 && inv.invitee_pub_key == pub_key
@@ -356,12 +360,16 @@ impl MembershipActor {
                 let _ = reply.send(pub_keys);
             }
             MembershipQuery::CheckRevocation { pub_key, reply } => {
+                use bincode::Options;
                 let key = invitation::scuttlebutt_revoke_key(&pub_key);
                 let mut found = false;
                 for node_id in self.state.known_nodes() {
                     if let Some((value, _)) = self.state.get(&node_id, &key) {
-                        if let Ok(rev) =
-                            bincode::deserialize::<invitation::Revocation>(value)
+                        if let Ok(rev) = bincode::DefaultOptions::new()
+                            .with_fixint_encoding()
+                            .reject_trailing_bytes()
+                            .with_limit(crate::protocol::codec::MAX_FRAME_LEN as u64)
+                            .deserialize::<invitation::Revocation>(value)
                         {
                             if invitation::verify_revocation(&rev)
                                 && rev.revoked_pub_key == pub_key

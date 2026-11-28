@@ -135,9 +135,15 @@ impl ChatActor {
         let all_pub_keys = self.get_all_pub_keys().await?;
 
         let mut envelopes = Vec::new();
-        for (_, pub_key) in &all_pub_keys {
-            let recipient_x25519 = crypto::pub_key_to_x25519(pub_key);
-            let ciphertext = crypto::encrypt_for(&recipient_x25519, &plaintext);
+        for (peer_id, pub_key) in &all_pub_keys {
+            let Ok(recipient_x25519) = crypto::pub_key_to_x25519(pub_key) else {
+                warn!("Skipping broadcast encryption for peer {peer_id}: invalid public key");
+                continue;
+            };
+            let Ok(ciphertext) = crypto::encrypt_for(&recipient_x25519, &plaintext) else {
+                warn!("Skipping broadcast encryption for peer {peer_id}: encryption failed");
+                continue;
+            };
             envelopes.push(EncryptedEnvelope {
                 recipient_pub_key: *pub_key,
                 ciphertext,
@@ -153,7 +159,7 @@ impl ChatActor {
             envelopes,
         };
 
-        let payload = chat_msg.to_plumtree_payload();
+        let payload = chat_msg.to_plumtree_payload().map_err(MeshError::Codec)?;
 
         let (plumtree_reply_tx, plumtree_reply_rx) = oneshot::channel();
         self.plumtree_cmd_tx
@@ -183,8 +189,10 @@ impl ChatActor {
             .await?
             .ok_or(MeshError::PeerNotFound)?;
 
-        let recipient_x25519 = crypto::pub_key_to_x25519(&pub_key);
-        let ciphertext = crypto::encrypt_for(&recipient_x25519, &plaintext);
+        let recipient_x25519 = crypto::pub_key_to_x25519(&pub_key)
+            .map_err(|_| MeshError::Transport("invalid recipient public key".into()))?;
+        let ciphertext = crypto::encrypt_for(&recipient_x25519, &plaintext)
+            .map_err(|_| MeshError::Transport("encryption failed".into()))?;
 
         let timestamp_ms = now_ms();
 
@@ -198,7 +206,8 @@ impl ChatActor {
             }],
         };
 
-        let payload = encode_wire_payload(&ChatWireMessage::Chat(chat_msg));
+        let payload =
+            encode_wire_payload(&ChatWireMessage::Chat(chat_msg)).map_err(MeshError::Codec)?;
 
         let (plumtree_reply_tx, plumtree_reply_rx) = oneshot::channel();
         self.plumtree_cmd_tx
@@ -230,7 +239,7 @@ impl ChatActor {
             requester_pub_key: self.our_pub_key,
             target_node_id: peer,
         };
-        let payload = encode_wire_payload(&wire_msg);
+        let payload = encode_wire_payload(&wire_msg).map_err(MeshError::Codec)?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
         self.plumtree_cmd_tx
@@ -248,7 +257,7 @@ impl ChatActor {
         Ok(())
     }
 
-    async fn handle_broadcast(&mut self, _origin: NodeId, payload: Vec<u8>) {
+    async fn handle_broadcast(&mut self, origin: NodeId, payload: Vec<u8>) {
         let Some(wire_msg) = parse_wire_payload(&payload) else {
             return;
         };
@@ -263,6 +272,12 @@ impl ChatActor {
                 target_node_id,
             } => {
                 if target_node_id == self.our_node_id {
+                    if origin.as_bytes() != &requester_pub_key {
+                        warn!(
+                            "Ignoring SyncRequest from {origin} with mismatched requester_pub_key"
+                        );
+                        return;
+                    }
                     self.handle_sync_request(after_ms, requester_pub_key).await;
                 }
             }
@@ -310,16 +325,38 @@ impl ChatActor {
     }
 
     async fn handle_sync_request(&mut self, after_ms: u64, requester_pub_key: [u8; 32]) {
-        let messages = self.history.after(after_ms);
+        // Verify requester is a known, non-revoked member before doing any crypto.
+        let Some(node_id) = self.resolve_node_id(&requester_pub_key).await else {
+            warn!("Ignoring SyncRequest from unknown requester");
+            return;
+        };
+        if self.is_revoked(requester_pub_key).await {
+            warn!("Ignoring SyncRequest from revoked member {node_id}");
+            return;
+        }
+        let Ok(recipient_x25519) = crypto::pub_key_to_x25519(&requester_pub_key) else {
+            warn!("Ignoring SyncRequest with invalid public key from {node_id}");
+            return;
+        };
+
+        // SEC-02 stopgap: strictly filter to Channel::Broadcast ONLY — NEVER
+        // re-encrypt or return private Channel::Direct messages.
+        let messages: Vec<_> = self
+            .history
+            .after(after_ms)
+            .into_iter()
+            .filter(|m| matches!(m.channel, Channel::Broadcast))
+            .collect();
         if messages.is_empty() {
             return;
         }
 
-        let recipient_x25519 = crypto::pub_key_to_x25519(&requester_pub_key);
-        let mut chat_messages = Vec::new();
-
+        let mut chat_messages = Vec::with_capacity(messages.len());
         for msg in messages {
-            let ciphertext = crypto::encrypt_for(&recipient_x25519, &msg.plaintext);
+            let Ok(ciphertext) = crypto::encrypt_for(&recipient_x25519, &msg.plaintext) else {
+                warn!("Failed to encrypt synced message for {node_id}");
+                return;
+            };
             chat_messages.push(ChatMessage {
                 sender_pub_key: msg.sender_pub_key,
                 channel: msg.channel.clone(),
@@ -334,19 +371,36 @@ impl ChatActor {
         let wire_msg = ChatWireMessage::SyncResponse {
             messages: chat_messages,
         };
-        let payload = encode_wire_payload(&wire_msg);
+        let Ok(payload) = encode_wire_payload(&wire_msg) else {
+            warn!("Failed to encode SyncResponse for {node_id}");
+            return;
+        };
 
-        if let Some(node_id) = self.resolve_node_id(&requester_pub_key).await {
-            let (reply_tx, _) = oneshot::channel();
-            let _ = self
-                .plumtree_cmd_tx
-                .send(PlumtreeCommand::Send {
-                    target: node_id,
-                    payload,
-                    reply: reply_tx,
-                })
-                .await;
+        let (reply_tx, _) = oneshot::channel();
+        let _ = self
+            .plumtree_cmd_tx
+            .send(PlumtreeCommand::Send {
+                target: node_id,
+                payload,
+                reply: reply_tx,
+            })
+            .await;
+    }
+
+    async fn is_revoked(&self, pub_key: [u8; 32]) -> bool {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .membership_query_tx
+            .send(MembershipQuery::CheckRevocation {
+                pub_key,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return false;
         }
+        reply_rx.await.unwrap_or(false)
     }
 
     async fn resolve_node_id(&self, pub_key: &[u8; 32]) -> Option<NodeId> {
@@ -390,4 +444,109 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn handle_sync_request_excludes_direct_messages_and_handles_invalid_keys() {
+        let our_kp = Keypair::generate();
+        let our_id = NodeId(iroh::SecretKey::from_bytes(&[1u8; 32]).public());
+        let requester_kp = Keypair::generate();
+        let requester_pub = requester_kp.pub_key_bytes();
+        let requester_id = NodeId(
+            iroh::EndpointId::from_bytes(&requester_pub).expect("valid ed25519 pubkey"),
+        );
+        let third_party = NodeId::random();
+
+        let (plumtree_tx, mut plumtree_rx) = mpsc::channel::<PlumtreeCommand>(16);
+        let (membership_tx, mut membership_rx) = mpsc::channel::<MembershipQuery>(16);
+        let (event_tx, _) = broadcast::channel(16);
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let shutdown = CancellationToken::new();
+
+        // Mock MembershipActor answering GetAllPubKeys and CheckRevocation.
+        let mock_req_id = requester_id;
+        let mock_req_pub = requester_pub;
+        let membership_task = tokio::spawn(async move {
+            while let Some(q) = membership_rx.recv().await {
+                match q {
+                    MembershipQuery::GetAllPubKeys { reply } => {
+                        let _ = reply.send(vec![(mock_req_id, mock_req_pub)]);
+                    }
+                    MembershipQuery::CheckRevocation { reply, .. } => {
+                        let _ = reply.send(false);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut actor = ChatActor::new(
+            our_id,
+            &our_kp,
+            plumtree_tx,
+            membership_tx,
+            event_tx,
+            cmd_rx,
+            shutdown,
+        );
+
+        // Seed history with 1 public broadcast and 2 private DMs.
+        actor.history.append(DecryptedChatMessage {
+            sender_pub_key: our_kp.pub_key_bytes(),
+            sender_node_id: Some(our_id),
+            channel: Channel::Broadcast,
+            timestamp_ms: 100,
+            plaintext: b"public broadcast".to_vec(),
+        });
+        actor.history.append(DecryptedChatMessage {
+            sender_pub_key: our_kp.pub_key_bytes(),
+            sender_node_id: Some(our_id),
+            channel: Channel::Direct(third_party),
+            timestamp_ms: 200,
+            plaintext: b"top secret DM to third party".to_vec(),
+        });
+        actor.history.append(DecryptedChatMessage {
+            sender_pub_key: *third_party.as_bytes(),
+            sender_node_id: Some(third_party),
+            channel: Channel::Direct(our_id),
+            timestamp_ms: 300,
+            plaintext: b"private DM from third party".to_vec(),
+        });
+
+        // 1. Invalid key ([0xFF; 32]) must return cleanly without panicking or sending.
+        actor.handle_sync_request(0, [0xFF; 32]).await;
+        assert!(plumtree_rx.try_recv().is_err());
+
+        // 2. Valid member sync request must ONLY return the Channel::Broadcast message.
+        actor.handle_sync_request(0, requester_pub).await;
+        let cmd = plumtree_rx.recv().await.expect("expected SyncResponse send");
+        let payload = match cmd {
+            PlumtreeCommand::Send { target, payload, .. } => {
+                assert_eq!(target, requester_id);
+                payload
+            }
+            _ => panic!("expected PlumtreeCommand::Send"),
+        };
+
+        let wire = parse_wire_payload(&payload).expect("valid wire payload");
+        let messages = match wire {
+            ChatWireMessage::SyncResponse { messages } => messages,
+            _ => panic!("expected SyncResponse"),
+        };
+        assert_eq!(messages.len(), 1, "DM messages must never be returned in SyncResponse");
+        assert_eq!(messages[0].channel, Channel::Broadcast);
+        let decrypted = crypto::decrypt_for(
+            &requester_kp.x25519_secret(),
+            &messages[0].envelopes[0].ciphertext,
+        )
+        .unwrap();
+        assert_eq!(decrypted, b"public broadcast");
+
+        drop(actor);
+        let _ = membership_task.await;
+    }
 }
