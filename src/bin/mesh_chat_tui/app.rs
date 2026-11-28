@@ -1,20 +1,23 @@
+use std::cell::Cell;
+use std::io::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
 use futures::StreamExt;
+use iroh::RelayMode;
 use mesh_node::chat::message::Channel;
 use mesh_node::crypto;
 use mesh_node::event::MeshEvent;
 use mesh_node::identity::NodeId;
 use mesh_node::membership::actor::MemberInfo;
 use mesh_node::netcfg::{self, describe_home_relay, parse_seed, RelayChoice, RelaySettings};
-use iroh::RelayMode;
 use mesh_node::{MeshConfig, MeshNode};
 use ratatui::DefaultTerminal;
 use tokio::sync::broadcast;
 
 use crate::config::{self, ChatConfig};
 use crate::ui;
+use crate::ui::input::TextInput;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Screen {
@@ -29,6 +32,7 @@ pub enum Popup {
     Help,
     Identity,
     Confirm(String),
+    ConfirmRevoke { pub_key: [u8; 32], display: String },
     Error(String),
 }
 
@@ -38,17 +42,21 @@ pub struct ChatMsg {
     pub sender_pub_key: [u8; 32],
     pub is_self: bool,
     pub is_dm: bool,
+    pub dm_target_nick: Option<String>,
     pub is_system: bool,
     pub text: String,
     pub timestamp_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     SendBroadcast(String),
-    SendDM(NodeId, String),
+    SendDM(NodeId, String, String),
     Invite([u8; 32]),
     Revoke([u8; 32]),
+    SetNick(String),
     RefreshMembers,
+    FinalizeJoin(NodeId),
     SyncHistory(NodeId),
 }
 
@@ -56,26 +64,29 @@ pub struct App {
     pub should_quit: bool,
     pub screen: Screen,
     pub setup_step: u8,
-    pub setup_input: String,
+    pub setup_input: TextInput,
     /// Validation error shown under the current setup step.
     pub setup_error: Option<String>,
 
     pub keypair_seed: [u8; 32],
     pub our_pub_key: [u8; 32],
     pub our_nick: String,
+    pub our_ticket: Option<String>,
 
     pub node: Option<MeshNode>,
 
     pub messages: Vec<ChatMsg>,
-    pub input: String,
-    pub cursor_pos: usize,
+    pub input: TextInput,
     pub scroll_offset: usize,
     pub auto_scroll: bool,
+    pub unread_while_scrolled: usize,
+    pub last_max_scroll: Cell<Option<usize>>,
+    pub last_msg_inner_width: Cell<u16>,
 
     pub members: Vec<MemberInfo>,
 
     pub popup: Option<Popup>,
-    pub popup_input: String,
+    pub popup_input: TextInput,
 
     pub status: Option<(String, Instant)>,
     pub connection_count: usize,
@@ -86,6 +97,7 @@ pub struct App {
     pub config: ChatConfig,
     pub pending_actions: Vec<Action>,
 
+    pending_join_logs: Vec<(NodeId, Instant)>,
     seen_nodes: std::collections::HashSet<NodeId>,
     has_synced_history: bool,
 }
@@ -96,26 +108,30 @@ impl App {
             should_quit: false,
             screen: Screen::Setup,
             setup_step: 0,
-            setup_input: String::new(),
+            setup_input: TextInput::new(),
             setup_error: None,
             keypair_seed: [0u8; 32],
             our_pub_key: [0u8; 32],
             our_nick: String::new(),
+            our_ticket: None,
             node: None,
             messages: Vec::new(),
-            input: String::new(),
-            cursor_pos: 0,
+            input: TextInput::new(),
             scroll_offset: 0,
             auto_scroll: true,
+            unread_while_scrolled: 0,
+            last_max_scroll: Cell::new(None),
+            last_msg_inner_width: Cell::new(0),
             members: Vec::new(),
             popup: None,
-            popup_input: String::new(),
+            popup_input: TextInput::new(),
             status: None,
             connection_count: 0,
             relay_label: "starting…".into(),
             relay_mode: None,
             config: ChatConfig::default(),
             pending_actions: Vec::new(),
+            pending_join_logs: Vec::new(),
             seen_nodes: std::collections::HashSet::new(),
             has_synced_history: false,
         }
@@ -126,7 +142,9 @@ impl App {
         // file we can't use: exit with the error instead (main restores the
         // terminal first).
         self.keypair_seed = config::load_or_create_identity().map_err(|e| {
-            color_eyre::eyre::eyre!("{e}\nidentity.key was not changed; fix or move it, then restart.")
+            color_eyre::eyre::eyre!(
+                "{e}\nidentity.key was not changed; fix or move it, then restart."
+            )
         })?;
         let kp = crypto::Keypair::from_seed(self.keypair_seed);
         self.our_pub_key = kp.pub_key_bytes();
@@ -155,12 +173,13 @@ impl App {
         // Load persisted chat history from disk
         for stored in config::load_history() {
             self.messages.push(ChatMsg {
-                sender_nick: stored.sender_nick,
+                sender_nick: sanitize_text(&stored.sender_nick),
                 sender_pub_key: stored.sender_pub_key,
                 is_self: stored.is_self,
                 is_dm: stored.is_dm,
+                dm_target_nick: stored.dm_target_nick.map(|s| sanitize_text(&s)),
                 is_system: stored.is_system,
-                text: stored.text,
+                text: sanitize_text(&stored.text),
                 timestamp_ms: stored.timestamp_ms,
             });
         }
@@ -202,7 +221,7 @@ impl App {
 
                 mesh_event = recv_mesh(&mut mesh_rx) => {
                     if let Ok(ev) = mesh_event {
-                        self.handle_mesh_event(ev).await;
+                        self.handle_mesh_event(ev);
                     }
                 }
             }
@@ -243,6 +262,7 @@ impl App {
                 seed_peers.push(ticket);
             }
         }
+        let seed_count = seed_peers.len();
 
         let base = if self.config.wan_mode {
             MeshConfig::wan_default()
@@ -266,8 +286,9 @@ impl App {
             recovery_base_delay: base_delay,
             ..base
         };
-        netcfg::apply_settings(&mut config, &self.config.relay, &self.config.discovery)
-            .map_err(|e| color_eyre::eyre::eyre!("{e} (check [relay] / [discovery] in config.toml)"))?;
+        netcfg::apply_settings(&mut config, &self.config.relay, &self.config.discovery).map_err(
+            |e| color_eyre::eyre::eyre!("{e} (check [relay] / [discovery] in config.toml)"),
+        )?;
         let relay_mode = config.relay_mode.clone();
         self.relay_label = describe_home_relay(None, &relay_mode);
 
@@ -302,13 +323,16 @@ impl App {
             let _ = node.load_chat_history(persisted).await;
         }
 
+        self.our_ticket = Some(node.ticket().to_string());
         self.relay_label = describe_home_relay(node.home_relay().as_ref(), &relay_mode);
         self.relay_mode = Some(relay_mode);
+        self.connection_count = node.connections().await.len();
         // Subscribe, then snapshot: peers that joined while start() was blocked
         // on its readiness wait emitted their NodeJoined before we subscribed.
         let (rx, members) = node.subscribe_with_members().await;
         self.node = Some(node);
         self.members = members;
+        self.sort_members();
         let joined: Vec<NodeId> = self.members.iter().map(|m| m.node_id).collect();
         for id in joined {
             if self.mark_joined(id) {
@@ -316,64 +340,142 @@ impl App {
                 self.push_system_msg(format!("{nick} joined"));
             }
         }
-        self.set_status("Connected to mesh".into());
+        let status = if self.connection_count > 0 {
+            format!("Connected ({} links)", self.connection_count)
+        } else if seed_count > 0 {
+            format!("Connecting to {seed_count} seed(s)...")
+        } else {
+            "Listening (no peers yet)".into()
+        };
+        self.set_status(status);
         Ok(rx)
+    }
+
+    fn sort_members(&mut self) {
+        self.members.sort_by(|a, b| {
+            let na = a.nick.as_deref().unwrap_or("").to_lowercase();
+            let nb = b.nick.as_deref().unwrap_or("").to_lowercase();
+            na.cmp(&nb).then_with(|| a.pub_key.cmp(&b.pub_key))
+        });
     }
 
     async fn execute_action(&mut self, action: Action) {
         match action {
             Action::SendBroadcast(text) => {
-                if let Some(node) = &self.node {
-                    if let Err(e) = node.send_chat(text.as_bytes()).await {
-                        self.set_status(format!("Send failed: {e}"));
-                    } else {
-                        self.push_own_msg(&text, false);
-                    }
+                let res = match &self.node {
+                    Some(node) => Some(node.send_chat(text.as_bytes()).await),
+                    None => None,
+                };
+                match res {
+                    Some(Ok(())) => self.push_own_msg(&text, false, None),
+                    Some(Err(e)) => self.set_status(format!("Send failed: {e}")),
+                    None => self.set_status("Not connected to mesh".into()),
                 }
             }
-            Action::SendDM(target, text) => {
-                if let Some(node) = &self.node {
-                    if let Err(e) = node.send_direct_chat(target, text.as_bytes()).await {
-                        self.set_status(format!("DM failed: {e}"));
-                    } else {
-                        self.push_own_msg(&text, true);
-                    }
+            Action::SendDM(target, target_nick, text) => {
+                let res = match &self.node {
+                    Some(node) => Some(node.send_direct_chat(target, text.as_bytes()).await),
+                    None => None,
+                };
+                match res {
+                    Some(Ok(())) => self.push_own_msg(&text, true, Some(target_nick)),
+                    Some(Err(e)) => self.set_status(format!("DM failed: {e}")),
+                    None => self.set_status("Not connected to mesh".into()),
                 }
             }
             Action::Invite(pub_key) => {
-                if let Some(node) = &self.node {
-                    match node.invite(pub_key).await {
-                        Ok(()) => {
-                            let short = crypto::to_hex(&pub_key[..4]);
-                            self.popup = Some(Popup::Confirm(format!("Invited [{short}]")));
-                        }
-                        Err(e) => self.popup = Some(Popup::Error(format!("Invite failed: {e}"))),
+                let res = match &self.node {
+                    Some(node) => Some(node.invite(pub_key).await),
+                    None => None,
+                };
+                match res {
+                    Some(Ok(())) => {
+                        let short = crypto::to_hex(&pub_key[..4]);
+                        self.popup = Some(Popup::Confirm(format!("Invited [{short}]")));
+                    }
+                    Some(Err(e)) => {
+                        self.popup = Some(Popup::Error(format!("Invite failed: {e}")));
+                    }
+                    None => {
+                        self.popup = Some(Popup::Error("Not connected to mesh".into()));
                     }
                 }
             }
             Action::Revoke(pub_key) => {
-                if let Some(node) = &self.node {
-                    match node.revoke(pub_key).await {
-                        Ok(()) => {
-                            let short = crypto::to_hex(&pub_key[..4]);
-                            self.set_status(format!("Revoked [{short}]"));
-                        }
-                        Err(e) => self.set_status(format!("Revoke failed: {e}")),
+                let res = match &self.node {
+                    Some(node) => Some(node.revoke(pub_key).await),
+                    None => None,
+                };
+                match res {
+                    Some(Ok(())) => {
+                        let short = crypto::to_hex(&pub_key[..4]);
+                        self.set_status(format!("Revoked [{short}]"));
                     }
+                    Some(Err(e)) => self.set_status(format!("Revoke failed: {e}")),
+                    None => self.set_status("Not connected to mesh".into()),
+                }
+            }
+            Action::SetNick(new_nick) => {
+                let res = match &self.node {
+                    Some(node) => Some(node.set_nick(&new_nick).await),
+                    None => None,
+                };
+                match res {
+                    Some(Ok(())) => {
+                        self.our_nick = new_nick.clone();
+                        self.config.nick = new_nick.clone();
+                        if let Err(e) = config::save_config(&self.config) {
+                            self.set_status(format!(
+                                "Nick set to {new_nick} (config save failed: {e})"
+                            ));
+                        } else {
+                            self.set_status(format!("Nickname changed to {new_nick}"));
+                        }
+                    }
+                    Some(Err(e)) => self.set_status(format!("Nick change failed: {e}")),
+                    None => self.set_status("Not connected to mesh".into()),
                 }
             }
             Action::RefreshMembers => {
-                if let Some(node) = &self.node {
-                    self.members = node.members().await;
-                    self.connection_count = node.connections().await.len();
+                let snapshot = match &self.node {
+                    Some(node) => {
+                        let members = node.members().await;
+                        let conn_count = node.connections().await.len();
+                        let ticket = node.ticket().to_string();
+                        let home_relay = node.home_relay();
+                        Some((members, conn_count, ticket, home_relay))
+                    }
+                    None => None,
+                };
+                if let Some((members, conn_count, ticket, home_relay)) = snapshot {
+                    self.members = members;
+                    self.sort_members();
+                    self.connection_count = conn_count;
+                    self.our_ticket = Some(ticket);
                     if let Some(mode) = &self.relay_mode {
-                        self.relay_label = describe_home_relay(node.home_relay().as_ref(), mode);
+                        self.relay_label = describe_home_relay(home_relay.as_ref(), mode);
                     }
                 }
             }
+            Action::FinalizeJoin(id) => {
+                let snapshot = match &self.node {
+                    Some(node) => Some((node.members().await, node.connections().await.len())),
+                    None => None,
+                };
+                if let Some((members, conn_count)) = snapshot {
+                    self.members = members;
+                    self.sort_members();
+                    self.connection_count = conn_count;
+                }
+                if self.mark_joined(id) {
+                    let nick = self.nick_for_node(id);
+                    self.push_system_msg(format!("{nick} joined"));
+                }
+            }
             Action::SyncHistory(peer_id) => {
+                let after_ms = self.last_non_system_timestamp_ms();
                 let result = if let Some(node) = &self.node {
-                    node.sync_chat_from(peer_id, 0).await
+                    node.sync_chat_from(peer_id, after_ms).await
                 } else {
                     return;
                 };
@@ -385,7 +487,16 @@ impl App {
         }
     }
 
-    async fn handle_mesh_event(&mut self, event: MeshEvent) {
+    pub fn last_non_system_timestamp_ms(&self) -> u64 {
+        self.messages
+            .iter()
+            .filter(|m| !m.is_system)
+            .map(|m| m.timestamp_ms)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn handle_mesh_event(&mut self, event: MeshEvent) {
         match event {
             MeshEvent::ChatMessageReceived {
                 sender_pub_key,
@@ -397,15 +508,17 @@ impl App {
                 if sender_pub_key == self.our_pub_key {
                     return;
                 }
-                let nick = self.resolve_nick(&sender_pub_key, sender_node_id);
+                let nick = sanitize_text(&self.resolve_nick(&sender_pub_key, sender_node_id));
                 let is_dm = matches!(channel, Channel::Direct(_));
+                let text = sanitize_text(&String::from_utf8_lossy(&plaintext));
                 self.push_msg(ChatMsg {
                     sender_nick: nick,
                     sender_pub_key,
                     is_self: false,
                     is_dm,
+                    dm_target_nick: None,
                     is_system: false,
-                    text: String::from_utf8_lossy(&plaintext).to_string(),
+                    text,
                     timestamp_ms,
                 });
                 if self.auto_scroll {
@@ -413,20 +526,15 @@ impl App {
                 }
             }
             MeshEvent::NodeJoined(id) => {
-                if !self.seen_nodes.contains(&id) {
+                if !self.seen_nodes.contains(&id)
+                    && !self.pending_join_logs.iter().any(|(nid, _)| *nid == id)
+                {
                     self.pending_actions.push(Action::RefreshMembers);
-                    // Delay nick resolution to let gossip propagate
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    if let Some(node) = &self.node {
-                        self.members = node.members().await;
-                    }
-                    if self.mark_joined(id) {
-                        let nick = self.nick_for_node(id);
-                        self.push_system_msg(format!("{nick} joined"));
-                    }
+                    self.pending_join_logs.push((id, Instant::now()));
                 }
             }
             MeshEvent::NodeLeft(id) | MeshEvent::NodeDied(id) => {
+                self.pending_join_logs.retain(|(nid, _)| *nid != id);
                 if self.seen_nodes.remove(&id) {
                     let nick = self.nick_for_node(id);
                     self.pending_actions.push(Action::RefreshMembers);
@@ -451,7 +559,6 @@ impl App {
                     &self.our_pub_key,
                     self.setup_step,
                     &self.setup_input,
-                    self.setup_input.chars().count(),
                     self.setup_error.as_deref(),
                 );
             }
@@ -465,31 +572,48 @@ impl App {
     }
 
     fn handle_crossterm_event(&mut self, event: Event) {
-        let Event::Key(key) = event else { return };
-        // Only handle key press, not release/repeat
-        if key.kind != crossterm::event::KeyEventKind::Press {
-            return;
-        }
+        match event {
+            Event::Paste(s) => {
+                match self.screen {
+                    Screen::Setup => self.setup_input.insert_str(&s),
+                    Screen::Chat => match self.popup {
+                        Some(Popup::Invite) => self.popup_input.insert_str(&s),
+                        None => self.input.insert_str(&s),
+                        _ => {}
+                    },
+                }
+                return;
+            }
+            Event::Key(key) => {
+                // Only handle key press, not release/repeat
+                if key.kind != crossterm::event::KeyEventKind::Press {
+                    return;
+                }
 
-        // Global: Ctrl+C
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.should_quit = true;
-            return;
-        }
+                // Global: Ctrl+C
+                if key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    self.should_quit = true;
+                    return;
+                }
 
-        match &self.screen {
-            Screen::Setup => self.handle_setup_key(key),
-            Screen::Chat => {
-                if self.popup.is_some() {
-                    self.handle_popup_key(key);
-                } else {
-                    self.handle_chat_key(key);
+                match &self.screen {
+                    Screen::Setup => self.handle_setup_key(key),
+                    Screen::Chat => {
+                        if self.popup.is_some() {
+                            self.handle_popup_key(key);
+                        } else {
+                            self.handle_chat_key(key);
+                        }
+                    }
                 }
             }
+            _ => {}
         }
     }
 
-/// Apply one submitted setup line. Returns `true` when setup is complete.
+    /// Apply one submitted setup line. Returns `true` when setup is complete.
     /// Steps: 0 nick, 1 seed peer, 2 relay URL (empty = n0 relays), 3 relay token.
     fn setup_submit(&mut self, val: String) -> bool {
         self.setup_error = None;
@@ -504,6 +628,12 @@ impl App {
             }
             1 => {
                 if !val.is_empty() {
+                    if parse_seed(&val).is_none() {
+                        self.setup_error = Some(
+                            "Invalid seed: paste a node ticket (endpoint…) or NodeId".into(),
+                        );
+                        return false;
+                    }
                     self.config.seed_peers.push(val);
                 }
                 self.setup_step = 2;
@@ -538,7 +668,7 @@ impl App {
     fn handle_setup_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Enter => {
-                let val = self.setup_input.trim().to_string();
+                let val = self.setup_input.as_str().trim().to_string();
                 let step = self.setup_step;
                 let done = self.setup_submit(val);
                 if self.setup_step != step || done {
@@ -548,147 +678,315 @@ impl App {
                     self.config.nick = self.our_nick.clone();
                     match config::save_config(&self.config) {
                         Ok(()) => self.setup_step = 255, // signal transition
-                        Err(e) => self.setup_error = Some(format!("Could not save config: {e}")),
+                        Err(e) => {
+                            self.setup_error = Some(format!("Could not save config: {e}"))
+                        }
                     }
                 }
             }
-            KeyCode::Backspace => {
-                self.setup_input.pop();
+            KeyCode::Esc => {
+                if self.setup_step > 0 && self.setup_step < 255 {
+                    self.setup_step -= 1;
+                    self.setup_error = None;
+                    self.setup_input.clear();
+                    if self.setup_step == 1 {
+                        self.config.seed_peers.clear();
+                    } else if self.setup_step == 2 {
+                        self.config.relay = RelaySettings::default();
+                    }
+                }
             }
-            KeyCode::Char(c) => {
-                self.setup_input.push(c);
+            _ => {
+                self.setup_input.handle_key(key);
             }
-            _ => {}
         }
+    }
+
+    fn scroll_up(&mut self, lines: usize) {
+        self.auto_scroll = false;
+        let next = self.scroll_offset.saturating_add(lines);
+        if let Some(max_scroll) = self.last_max_scroll.get() {
+            if max_scroll == 0 {
+                self.scroll_offset = 0;
+                self.auto_scroll = true;
+                self.unread_while_scrolled = 0;
+            } else {
+                self.scroll_offset = next.min(max_scroll);
+            }
+        } else {
+            self.scroll_offset = next;
+        }
+    }
+
+    fn scroll_down(&mut self, lines: usize) {
+        if self.scroll_offset > lines {
+            self.scroll_offset -= lines;
+        } else {
+            self.jump_to_bottom();
+        }
+    }
+
+    fn jump_to_bottom(&mut self) {
+        self.scroll_offset = 0;
+        self.auto_scroll = true;
+        self.unread_while_scrolled = 0;
     }
 
     fn handle_chat_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Enter => self.submit_input(),
-            KeyCode::Backspace => {
-                if self.cursor_pos > 0 {
-                    self.input.remove(self.cursor_pos - 1);
-                    self.cursor_pos -= 1;
-                }
-            }
-            KeyCode::Left => {
-                self.cursor_pos = self.cursor_pos.saturating_sub(1);
-            }
-            KeyCode::Right => {
-                self.cursor_pos = (self.cursor_pos + 1).min(self.input.len());
-            }
-            KeyCode::Home => {
-                self.cursor_pos = 0;
-            }
-            KeyCode::End => {
-                self.cursor_pos = self.input.len();
-            }
-            KeyCode::PageUp => {
+            KeyCode::PageUp => self.scroll_up(10),
+            KeyCode::PageDown => self.scroll_down(10),
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => self.scroll_up(1),
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => self.scroll_down(1),
+            KeyCode::Home if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.auto_scroll = false;
-                self.scroll_offset += 10;
+                self.scroll_offset = self.last_max_scroll.get().unwrap_or(usize::MAX);
             }
-            KeyCode::PageDown => {
-                if self.scroll_offset > 10 {
-                    self.scroll_offset -= 10;
-                } else {
-                    self.scroll_offset = 0;
-                    self.auto_scroll = true;
-                }
+            KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.jump_to_bottom();
+            }
+            KeyCode::End if self.input.is_empty() => {
+                self.jump_to_bottom();
             }
             KeyCode::Esc => {
                 self.input.clear();
-                self.cursor_pos = 0;
             }
-            KeyCode::Char('i') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::F(1) => {
+                self.popup = Some(Popup::Help);
+            }
+            KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.popup = Some(Popup::Help);
+            }
+            KeyCode::F(2) => {
+                self.popup = Some(Popup::Members);
+            }
+            KeyCode::Char('m') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.popup = Some(Popup::Members);
+            }
+            KeyCode::F(3) => {
+                self.popup = Some(Popup::Identity);
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.popup = Some(Popup::Identity);
+            }
+            KeyCode::F(4) => {
                 self.popup_input.clear();
                 self.popup = Some(Popup::Invite);
             }
-            KeyCode::Char('m') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.popup = Some(Popup::Members);
+            KeyCode::Char('i') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.popup_input.clear();
+                self.popup = Some(Popup::Invite);
             }
-            KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.popup = Some(Popup::Help);
+            _ => {
+                self.input.handle_key(key);
             }
-            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.popup = Some(Popup::Identity);
-            }
-            KeyCode::Char(c) => {
-                self.input.insert(self.cursor_pos, c);
-                self.cursor_pos += 1;
-            }
-            _ => {}
         }
     }
 
     fn handle_popup_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc => {
-                self.popup = None;
-                self.popup_input.clear();
+        match &self.popup {
+            Some(Popup::Invite) => match key.code {
+                KeyCode::Esc => {
+                    self.popup = None;
+                    self.popup_input.clear();
+                }
+                KeyCode::Enter => {
+                    let hex = self.popup_input.as_str().trim().to_string();
+                    self.popup = None;
+                    self.popup_input.clear();
+                    self.do_invite(&hex);
+                }
+                _ => {
+                    self.popup_input.handle_key(key);
+                }
+            },
+            Some(Popup::ConfirmRevoke { pub_key, .. }) => {
+                let pub_key = *pub_key;
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        self.popup = None;
+                        self.pending_actions.push(Action::Revoke(pub_key));
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        self.popup = None;
+                        self.set_status("Revoke cancelled".into());
+                    }
+                    _ => {}
+                }
             }
-            _ => {
-                // Only Invite popup has text input
-                if matches!(self.popup, Some(Popup::Invite)) {
-                    match key.code {
-                        KeyCode::Enter => {
-                            let hex = self.popup_input.trim().to_string();
-                            self.popup = None;
-                            self.do_invite(&hex);
-                            self.popup_input.clear();
-                        }
-                        KeyCode::Backspace => {
-                            self.popup_input.pop();
-                        }
-                        KeyCode::Char(c) => {
-                            self.popup_input.push(c);
-                        }
-                        _ => {}
+            Some(Popup::Identity) => match key.code {
+                KeyCode::Char('t') | KeyCode::Char('T') => {
+                    if let Some(ticket) = self.our_ticket.clone() {
+                        copy_to_clipboard_osc52(&ticket);
+                        self.set_status("Copied ticket to clipboard".into());
+                    } else {
+                        self.set_status("No ticket available yet".into());
                     }
                 }
+                KeyCode::Char('k') | KeyCode::Char('K') => {
+                    let hex = crypto::to_hex(&self.our_pub_key);
+                    copy_to_clipboard_osc52(&hex);
+                    self.set_status("Copied pub key to clipboard".into());
+                }
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') => {
+                    self.popup = None;
+                }
+                _ => {}
+            },
+            Some(Popup::Confirm(_))
+            | Some(Popup::Error(_))
+            | Some(Popup::Help)
+            | Some(Popup::Members) => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') => {
+                    self.popup = None;
+                }
+                _ => {}
+            },
+            None => {}
+        }
+    }
+
+    fn resolve_member_target(&self, target: &str) -> Result<&MemberInfo, String> {
+        let lower = target.to_lowercase();
+        let is_hex_prefix =
+            target.len() >= 4 && target.chars().all(|c| c.is_ascii_hexdigit());
+
+        let matches: Vec<&MemberInfo> = self
+            .members
+            .iter()
+            .filter(|m| {
+                let nick_match = m
+                    .nick
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(target));
+                let hex_match = is_hex_prefix
+                    && crypto::to_hex(&m.pub_key).starts_with(&lower);
+                nick_match || hex_match
+            })
+            .collect();
+
+        match matches.len() {
+            0 => Err(format!("Unknown member: {target}")),
+            1 => Ok(matches[0]),
+            _ => {
+                let choices: Vec<String> = matches
+                    .iter()
+                    .map(|m| {
+                        let nick = m.nick.as_deref().unwrap_or("?");
+                        let short = crypto::to_hex(&m.pub_key[..2]);
+                        format!("{nick} [{short}]")
+                    })
+                    .collect();
+                Err(format!(
+                    "Ambiguous target '{target}': {}",
+                    choices.join(", ")
+                ))
             }
         }
     }
 
     fn submit_input(&mut self) {
-        let text = self.input.trim().to_string();
+        let text = self.input.take();
+        let text = text.trim().to_string();
         if text.is_empty() {
             return;
         }
-        self.input.clear();
-        self.cursor_pos = 0;
-        self.auto_scroll = true;
-        self.scroll_offset = 0;
+        self.jump_to_bottom();
 
-        if let Some(rest) = text.strip_prefix("/dm ") {
-            let parts: Vec<&str> = rest.splitn(2, ' ').collect();
-            if parts.len() < 2 {
-                self.set_status("Usage: /dm <nick> <message>".into());
-                return;
+        if let Some(literal) = text.strip_prefix("//") {
+            self.pending_actions
+                .push(Action::SendBroadcast(format!("/{literal}")));
+            return;
+        }
+
+        if text.starts_with('/') {
+            let (cmd, rest) = match text.split_once(char::is_whitespace) {
+                Some((c, r)) => (c, r.trim()),
+                None => (text.as_str(), ""),
+            };
+
+            match cmd {
+                "/dm" => {
+                    let Some((target, msg)) = rest.split_once(char::is_whitespace) else {
+                        self.set_status("Usage: /dm <nick|hex> <message>".into());
+                        return;
+                    };
+                    let msg = msg.trim();
+                    if msg.is_empty() {
+                        self.set_status("Usage: /dm <nick|hex> <message>".into());
+                        return;
+                    }
+                    match self.resolve_member_target(target) {
+                        Ok(m) => {
+                            let target_nick = m
+                                .nick
+                                .as_deref()
+                                .map(sanitize_text)
+                                .unwrap_or_else(|| crypto::to_hex(&m.pub_key[..4]));
+                            self.pending_actions.push(Action::SendDM(
+                                m.node_id,
+                                target_nick,
+                                msg.to_string(),
+                            ));
+                        }
+                        Err(err) => self.set_status(err),
+                    }
+                }
+                "/invite" => {
+                    if rest.is_empty() {
+                        self.popup_input.clear();
+                        self.popup = Some(Popup::Invite);
+                    } else {
+                        self.do_invite(rest);
+                    }
+                }
+                "/revoke" => {
+                    if rest.is_empty() {
+                        self.set_status("Usage: /revoke <nick|hex>".into());
+                    } else {
+                        self.do_revoke(rest);
+                    }
+                }
+                "/nick" => {
+                    if rest.is_empty() {
+                        self.set_status("Usage: /nick <new_nick>".into());
+                    } else {
+                        self.pending_actions
+                            .push(Action::SetNick(rest.to_string()));
+                    }
+                }
+                "/members" => {
+                    self.popup = Some(Popup::Members);
+                }
+                "/me" => {
+                    self.popup = Some(Popup::Identity);
+                }
+                "/ticket" => {
+                    if let Some(ticket) = self.our_ticket.clone() {
+                        copy_to_clipboard_osc52(&ticket);
+                        self.set_status("Copied ticket to clipboard".into());
+                        self.popup = Some(Popup::Confirm(format!(
+                            "Copied ticket to clipboard:\n{ticket}"
+                        )));
+                    } else {
+                        self.set_status("No ticket available yet".into());
+                    }
+                }
+                "/clear" => {
+                    self.messages.clear();
+                    self.jump_to_bottom();
+                }
+                "/help" => {
+                    self.popup = Some(Popup::Help);
+                }
+                "/quit" => {
+                    self.should_quit = true;
+                }
+                _ => {
+                    self.set_status(format!("Unknown command '{cmd}'. Type /help"));
+                }
             }
-            let target_nick = parts[0];
-            let msg = parts[1].to_string();
-            if let Some(m) = self
-                .members
-                .iter()
-                .find(|m| m.nick.as_deref() == Some(target_nick))
-            {
-                self.pending_actions
-                    .push(Action::SendDM(m.node_id, msg));
-            } else {
-                self.set_status(format!("Unknown member: {target_nick}"));
-            }
-        } else if let Some(hex) = text.strip_prefix("/invite ") {
-            self.do_invite(hex.trim());
-        } else if let Some(hex) = text.strip_prefix("/revoke ") {
-            self.do_revoke(hex.trim());
-        } else if text == "/members" {
-            self.popup = Some(Popup::Members);
-        } else if text == "/me" {
-            self.popup = Some(Popup::Identity);
-        } else if text == "/help" {
-            self.popup = Some(Popup::Help);
-        } else if text == "/quit" {
-            self.should_quit = true;
         } else {
             self.pending_actions.push(Action::SendBroadcast(text));
         }
@@ -711,24 +1009,65 @@ impl App {
         self.pending_actions.push(Action::Invite(pub_key));
     }
 
-    fn do_revoke(&mut self, hex: &str) {
-        let Some(bytes) = crypto::from_hex(hex) else {
-            self.set_status("Invalid hex for revoke".into());
-            return;
-        };
-        if bytes.len() != 32 {
-            self.set_status(format!(
-                "Need 32 bytes (64 hex), got {}",
-                bytes.len()
-            ));
-            return;
+    fn do_revoke(&mut self, target: &str) {
+        // First check if it's a full 64-char hex pub key
+        if target.len() == 64 {
+            if let Some(bytes) = crypto::from_hex(target) {
+                if bytes.len() == 32 {
+                    let mut pub_key = [0u8; 32];
+                    pub_key.copy_from_slice(&bytes);
+                    let short = crypto::to_hex(&pub_key[..4]);
+                    let display = self
+                        .members
+                        .iter()
+                        .find(|m| m.pub_key == pub_key)
+                        .and_then(|m| m.nick.as_deref())
+                        .map(|n| format!("{} [{short}]", sanitize_text(n)))
+                        .unwrap_or_else(|| format!("[{short}]"));
+                    self.popup = Some(Popup::ConfirmRevoke { pub_key, display });
+                    return;
+                }
+            }
         }
-        let mut pub_key = [0u8; 32];
-        pub_key.copy_from_slice(&bytes);
-        self.pending_actions.push(Action::Revoke(pub_key));
+
+        // Otherwise resolve by nick or unique >=4-char hex prefix
+        match self.resolve_member_target(target) {
+            Ok(m) => {
+                let pub_key = m.pub_key;
+                let short = crypto::to_hex(&pub_key[..4]);
+                let display = m
+                    .nick
+                    .as_deref()
+                    .map(|n| format!("{} [{short}]", sanitize_text(n)))
+                    .unwrap_or_else(|| format!("[{short}]"));
+                self.popup = Some(Popup::ConfirmRevoke { pub_key, display });
+            }
+            Err(err) => self.set_status(err),
+        }
     }
 
     fn push_msg(&mut self, msg: ChatMsg) {
+        // Deduplicate non-system messages by (sender_pub_key, timestamp_ms, text)
+        if !msg.is_system
+            && self.messages.iter().any(|existing| {
+                !existing.is_system
+                    && existing.sender_pub_key == msg.sender_pub_key
+                    && existing.timestamp_ms == msg.timestamp_ms
+                    && existing.text == msg.text
+            })
+        {
+            return;
+        }
+
+        if !self.auto_scroll {
+            let added_rows =
+                ui::chat::msg_wrapped_rows(&msg, self.last_msg_inner_width.get());
+            self.scroll_offset = self.scroll_offset.saturating_add(added_rows);
+            if !msg.is_system {
+                self.unread_while_scrolled = self.unread_while_scrolled.saturating_add(1);
+            }
+        }
+
         config::append_history(&config::StoredMsg {
             sender_nick: msg.sender_nick.clone(),
             sender_pub_key: msg.sender_pub_key,
@@ -737,16 +1076,18 @@ impl App {
             is_system: msg.is_system,
             text: msg.text.clone(),
             timestamp_ms: msg.timestamp_ms,
+            dm_target_nick: msg.dm_target_nick.clone(),
         });
         self.messages.push(msg);
     }
 
-    fn push_own_msg(&mut self, text: &str, is_dm: bool) {
+    fn push_own_msg(&mut self, text: &str, is_dm: bool, dm_target_nick: Option<String>) {
         self.push_msg(ChatMsg {
             sender_nick: self.our_nick.clone(),
             sender_pub_key: self.our_pub_key,
             is_self: true,
             is_dm,
+            dm_target_nick,
             is_system: false,
             text: text.to_string(),
             timestamp_ms: now_ms(),
@@ -759,6 +1100,7 @@ impl App {
             sender_pub_key: [0u8; 32],
             is_self: false,
             is_dm: false,
+            dm_target_nick: None,
             is_system: true,
             text,
             timestamp_ms: now_ms(),
@@ -790,16 +1132,33 @@ impl App {
                 self.status = None;
             }
         }
-        // Auto-dismiss confirm/error popups after 3 seconds
-        // (only for non-interactive popups)
-        // We don't track popup time here, so just leave them for Esc dismissal
+
+        // Drain deferred join logs once 500ms elapses or nick has propagated
+        if !self.pending_join_logs.is_empty() {
+            let mut ready = Vec::new();
+            let members = &self.members;
+            self.pending_join_logs.retain(|(id, when)| {
+                let has_nick = members
+                    .iter()
+                    .any(|m| m.node_id == *id && m.nick.is_some());
+                if has_nick || when.elapsed() >= Duration::from_millis(500) {
+                    ready.push(*id);
+                    false
+                } else {
+                    true
+                }
+            });
+            for id in ready {
+                self.pending_actions.push(Action::FinalizeJoin(id));
+            }
+        }
     }
 
     fn resolve_nick(&self, pub_key: &[u8; 32], node_id: Option<NodeId>) -> String {
         if let Some(id) = node_id {
             if let Some(m) = self.members.iter().find(|m| m.node_id == id) {
                 if let Some(ref nick) = m.nick {
-                    return nick.clone();
+                    return sanitize_text(nick);
                 }
             }
         }
@@ -810,9 +1169,93 @@ impl App {
         self.members
             .iter()
             .find(|m| m.node_id == id)
-            .and_then(|m| m.nick.clone())
+            .and_then(|m| m.nick.as_deref().map(sanitize_text))
             .unwrap_or_else(|| format!("{id}"))
     }
+}
+
+/// Strip ANSI escape sequences and C0/C1 control characters from untrusted peer strings.
+pub fn sanitize_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    // CSI sequence: ESC [ ... final byte 0x40..=0x7E
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    // OSC sequence: ESC ] ... BEL or ST (ESC \)
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    // Two-byte escape sequence
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if c == '\t' {
+            out.push(' ');
+            continue;
+        }
+        let code = c as u32;
+        if code <= 0x1F || code == 0x7F || (0x80..=0x9F).contains(&code) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Pure-Rust standard RFC 4648 base64 encoder (used for OSC 52 clipboard copy).
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Emit an OSC 52 terminal escape sequence to copy `text` to the system clipboard.
+pub fn copy_to_clipboard_osc52(text: &str) {
+    let encoded = encode_base64(text.as_bytes());
+    let mut stdout = std::io::stdout();
+    let _ = write!(stdout, "\x1b]52;c;{encoded}\x07");
+    let _ = stdout.flush();
 }
 
 async fn recv_mesh(
@@ -842,6 +1285,10 @@ mod tests {
             done = app.setup_submit(line.to_string());
         }
         done
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
     }
 
     #[test]
@@ -876,20 +1323,27 @@ mod tests {
     #[test]
     fn setup_with_relay_and_token() {
         let mut app = App::new();
+        let valid_seed = crypto::to_hex(&crypto::Keypair::from_seed([9u8; 32]).pub_key_bytes());
         assert!(submit_all(
             &mut app,
-            &["alice", "endpointseed", "https://relay.example.com", "tok"]
+            &["alice", &valid_seed, "https://relay.example.com", "tok"]
         ));
-        assert_eq!(app.config.seed_peers, vec!["endpointseed".to_string()]);
+        assert_eq!(app.config.seed_peers, vec![valid_seed]);
         assert_eq!(app.config.relay.mode, RelayChoice::Custom);
-        assert_eq!(app.config.relay.urls, vec!["https://relay.example.com".to_string()]);
+        assert_eq!(
+            app.config.relay.urls,
+            vec!["https://relay.example.com".to_string()]
+        );
         assert_eq!(app.config.relay.auth_token.as_deref(), Some("tok"));
     }
 
     #[test]
     fn setup_with_relay_and_no_token() {
         let mut app = App::new();
-        assert!(submit_all(&mut app, &["alice", "", "https://relay.example.com", ""]));
+        assert!(submit_all(
+            &mut app,
+            &["alice", "", "https://relay.example.com", ""]
+        ));
         assert_eq!(app.config.relay.mode, RelayChoice::Custom);
         assert_eq!(app.config.relay.auth_token, None);
     }
@@ -908,9 +1362,135 @@ mod tests {
     }
 
     #[test]
+    fn setup_rejects_invalid_seed_and_esc_goes_back() {
+        let mut app = App::new();
+        assert!(!app.setup_submit("alice".into()));
+        assert_eq!(app.setup_step, 1);
+
+        // Invalid seed is rejected and keeps user on step 1
+        assert!(!app.setup_submit("not-a-valid-seed".into()));
+        assert_eq!(app.setup_step, 1);
+        assert!(app.setup_error.is_some());
+        assert!(app.config.seed_peers.is_empty());
+
+        // Pressing Esc on step 1 goes back to step 0 and clears error
+        app.handle_setup_key(key(KeyCode::Esc));
+        assert_eq!(app.setup_step, 0);
+        assert!(app.setup_error.is_none());
+    }
+
+    #[test]
     fn setup_requires_nick() {
         let mut app = App::new();
         assert!(!app.setup_submit("  ".trim().to_string()));
         assert_eq!(app.setup_step, 0);
+    }
+
+    #[test]
+    fn unknown_slash_command_never_broadcasts_and_double_slash_sends_literal() {
+        let mut app = App::new();
+        app.input.set("/nonexistent foo");
+        app.submit_input();
+        assert!(
+            app.pending_actions.is_empty(),
+            "unknown slash command must not emit SendBroadcast"
+        );
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|(s, _)| s.contains("Unknown command")),
+            "expected unknown command status"
+        );
+
+        app.input.set("//literal message");
+        app.submit_input();
+        assert_eq!(
+            app.pending_actions,
+            vec![Action::SendBroadcast("/literal message".into())]
+        );
+    }
+
+    #[test]
+    fn history_deduplicates_and_tracks_last_timestamp() {
+        let mut app = App::new();
+        let msg = ChatMsg {
+            sender_nick: "bob".into(),
+            sender_pub_key: [7u8; 32],
+            is_self: false,
+            is_dm: false,
+            dm_target_nick: None,
+            is_system: false,
+            text: "hello".into(),
+            timestamp_ms: 42_000,
+        };
+        app.push_msg(msg.clone());
+        app.push_msg(msg);
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.last_non_system_timestamp_ms(), 42_000);
+    }
+
+    #[test]
+    fn sanitize_strips_ansi_and_control_chars() {
+        let dirty = "\x1b[31mred\x1b[0m\x1b]52;c;evil\x07\x00hi\x07\u{0085}🔥";
+        assert_eq!(sanitize_text(dirty), "redhi🔥");
+    }
+
+    #[test]
+    fn dm_and_revoke_resolve_nick_hex_prefix_and_disambiguate() {
+        let mut app = App::new();
+        let n1 = NodeId::random();
+        let n2 = NodeId::random();
+        let mut pk1 = [0u8; 32];
+        pk1[0] = 0xaa;
+        pk1[1] = 0x11;
+        let mut pk2 = [0u8; 32];
+        pk2[0] = 0xbb;
+        pk2[1] = 0x22;
+        app.members = vec![
+            MemberInfo {
+                node_id: n1,
+                pub_key: pk1,
+                nick: Some("Alice".into()),
+            },
+            MemberInfo {
+                node_id: n2,
+                pub_key: pk2,
+                nick: Some("alice".into()),
+            },
+        ];
+
+        // Ambiguous nick must be refused with short IDs
+        app.input.set("/dm alice hi");
+        app.submit_input();
+        assert!(app.pending_actions.is_empty());
+        let status = &app.status.as_ref().unwrap().0;
+        assert!(status.contains("aa11") && status.contains("bb22"), "{status}");
+
+        // Unique >=4-char hex prefix succeeds
+        app.input.set("/dm aa11 hello there");
+        app.submit_input();
+        assert_eq!(
+            app.pending_actions,
+            vec![Action::SendDM(n1, "Alice".into(), "hello there".into())]
+        );
+
+        // /revoke opens confirmation popup rather than revoking immediately
+        app.pending_actions.clear();
+        app.input.set("/revoke bb22");
+        app.submit_input();
+        assert!(app.pending_actions.is_empty());
+        assert!(matches!(
+            app.popup,
+            Some(Popup::ConfirmRevoke { pub_key, .. }) if pub_key == pk2
+        ));
+    }
+
+    #[test]
+    fn base64_encodes_rfc4648_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
     }
 }

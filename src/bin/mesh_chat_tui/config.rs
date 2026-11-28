@@ -26,12 +26,25 @@ pub fn config_dir() -> PathBuf {
         .join("mesh-chat")
 }
 
+/// Create `dir` (and parents) and harden its permissions to `0700` on Unix.
+pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// Load `identity.key`, creating a random one (`0600` on Unix) only if the
 /// file does not exist. Any other read error, or a file that is not exactly 32
 /// bytes, is an error and the file is left untouched: replacing it would
 /// silently lose the user's identity.
 pub fn load_or_create_identity() -> Result<[u8; 32], String> {
-    load_or_create_identity_at(&config_dir().join("identity.key"))
+    let dir = config_dir();
+    let _ = ensure_private_dir(&dir);
+    load_or_create_identity_at(&dir.join("identity.key"))
 }
 
 fn load_or_create_identity_at(path: &Path) -> Result<[u8; 32], String> {
@@ -43,19 +56,41 @@ fn load_or_create_identity_at(path: &Path) -> Result<[u8; 32], String> {
 }
 
 /// Parse config.toml. The error is "line N: message" and never echoes the
-/// source text (which could be the `auth_token` line).
+/// source text (which could be the `auth_token` line or a multiline token).
 pub fn parse_config(data: &str) -> Result<ChatConfig, String> {
     toml::from_str(data).map_err(|e: toml::de::Error| {
         let Some(span) = e.span() else {
+            if data.contains("auth_token") {
+                return "invalid configuration (details redacted)".to_string();
+            }
             return e.message().to_string();
         };
         let start = span.start.min(data.len());
         let line_no = data[..start].matches('\n').count() + 1;
-        let line_start = data[..start].rfind('\n').map_or(0, |i| i + 1);
-        let line_end = data[start..].find('\n').map_or(data.len(), |i| start + i);
-        // toml's messages can quote the offending value; never risk the token.
-        if data[line_start..line_end].contains("auth_token") {
+
+        // Track whether the error falls inside `[relay]` or on/after an
+        // `auth_token` line before the next `[table]` header. Never risk
+        // echoing any part of a single-line or multiline auth_token.
+        let mut in_relay = false;
+        let mut after_auth_token = false;
+        for (idx, line) in data.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+                in_relay = trimmed == "[relay]";
+                after_auth_token = false;
+            }
+            if trimmed.contains("auth_token") {
+                after_auth_token = true;
+            }
+            if idx + 1 >= line_no {
+                break;
+            }
+        }
+
+        if after_auth_token {
             format!("line {line_no}: invalid auth_token value")
+        } else if in_relay {
+            format!("line {line_no}: invalid [relay] configuration")
         } else {
             format!("line {line_no}: {}", e.message().trim())
         }
@@ -82,24 +117,24 @@ pub fn save_config(config: &ChatConfig) -> std::io::Result<()> {
 
 fn save_config_to(path: &Path, config: &ChatConfig) -> io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
+        ensure_private_dir(dir)?;
     }
     let data = toml::to_string_pretty(config).map_err(io::Error::other)?;
     write_private_replace(path, data.as_bytes())
 }
 
 /// Replace `path` with `data` without a window where it is world-readable or
-/// truncated: write a sibling temp file created `0600` on Unix (it may hold the
-/// relay token), then rename it over `path`. On error `path` is untouched.
+/// truncated: write a sibling temp file with a random suffix created `0600` on
+/// Unix (it may hold the relay token), then rename it over `path`. On error
+/// `path` is untouched.
 fn write_private_replace(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".{:016x}.tmp", rand::random::<u64>()));
     let tmp = path.with_file_name(tmp_name);
-    // A leftover from an interrupted save (create_new below needs it gone).
-    match std::fs::remove_file(&tmp) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
+    write_private_replace_with_tmp(path, &tmp, data)
+}
+
+fn write_private_replace_with_tmp(path: &Path, tmp: &Path, data: &[u8]) -> io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -107,21 +142,33 @@ fn write_private_replace(path: &Path, data: &[u8]) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let result = options.open(&tmp).and_then(|mut file| {
+    let result = options.open(tmp).and_then(|mut file| {
         file.write_all(data)?;
         file.sync_all()
     });
-    let result = result.and_then(|()| std::fs::rename(&tmp, path));
+    let result = result.and_then(|()| std::fs::rename(tmp, path));
     if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp);
     }
     result
 }
 
 // ── Chat history persistence ───────────────────────────────────────
 
+/// Legacy on-disk format (v1, before `dm_target_nick` was added).
+#[derive(Deserialize)]
+struct StoredMsgV1 {
+    sender_nick: String,
+    sender_pub_key: [u8; 32],
+    is_self: bool,
+    is_dm: bool,
+    is_system: bool,
+    text: String,
+    timestamp_ms: u64,
+}
+
 /// On-disk message format (append-only, length-prefixed bincode records).
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredMsg {
     pub sender_nick: String,
     pub sender_pub_key: [u8; 32],
@@ -130,6 +177,8 @@ pub struct StoredMsg {
     pub is_system: bool,
     pub text: String,
     pub timestamp_ms: u64,
+    #[serde(default)]
+    pub dm_target_nick: Option<String>,
 }
 
 fn history_path() -> PathBuf {
@@ -137,7 +186,11 @@ fn history_path() -> PathBuf {
 }
 
 pub fn load_history() -> Vec<StoredMsg> {
-    let Ok(data) = std::fs::read(history_path()) else {
+    load_history_from(&history_path())
+}
+
+fn load_history_from(path: &Path) -> Vec<StoredMsg> {
+    let Ok(data) = std::fs::read(path) else {
         return Vec::new();
     };
     let mut msgs = Vec::new();
@@ -148,8 +201,20 @@ pub fn load_history() -> Vec<StoredMsg> {
         if cursor.len() < len {
             break;
         }
-        if let Ok(msg) = bincode::deserialize::<StoredMsg>(&cursor[..len]) {
+        let record = &cursor[..len];
+        if let Ok(msg) = bincode::deserialize::<StoredMsg>(record) {
             msgs.push(msg);
+        } else if let Ok(v1) = bincode::deserialize::<StoredMsgV1>(record) {
+            msgs.push(StoredMsg {
+                sender_nick: v1.sender_nick,
+                sender_pub_key: v1.sender_pub_key,
+                is_self: v1.is_self,
+                is_dm: v1.is_dm,
+                is_system: v1.is_system,
+                text: v1.text,
+                timestamp_ms: v1.timestamp_ms,
+                dm_target_nick: None,
+            });
         }
         cursor = &cursor[len..];
     }
@@ -157,18 +222,25 @@ pub fn load_history() -> Vec<StoredMsg> {
 }
 
 pub fn append_history(msg: &StoredMsg) {
+    append_history_to(&history_path(), msg);
+}
+
+fn append_history_to(path: &Path, msg: &StoredMsg) {
     let Ok(data) = bincode::serialize(msg) else {
         return;
     };
     let len = (data.len() as u32).to_be_bytes();
-    let path = history_path();
-    let dir = config_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let _ = ensure_private_dir(dir);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(path) {
         let _ = f.write_all(&len);
         let _ = f.write_all(&data);
     }
@@ -264,6 +336,8 @@ mod tests {
         save_config_to(&path, &token_config("bob")).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "{mode:o}");
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "{dir_mode:o}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -273,10 +347,10 @@ mod tests {
         let path = dir.join("config.toml");
         save_config_to(&path, &token_config("bob")).unwrap();
         let before = std::fs::read(&path).unwrap();
-        // Block the temp file the save writes first: the save must fail
-        // without touching config.toml.
-        std::fs::create_dir_all(dir.join("config.toml.tmp")).unwrap();
-        assert!(save_config_to(&path, &token_config("carol")).is_err());
+        // Block the temp file: the save must fail without touching config.toml.
+        let blocked_tmp = dir.join("blocked.tmp");
+        std::fs::create_dir_all(&blocked_tmp).unwrap();
+        assert!(write_private_replace_with_tmp(&path, &blocked_tmp, b"nick = \"carol\"\n").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -351,5 +425,71 @@ mdns = false
 
         let err = parse_config("nick = \"a\"\n[relay]\nmode = \"bogus\"\n").unwrap_err();
         assert!(err.contains("line 3"), "{err}");
+    }
+
+    #[test]
+    fn multiline_auth_token_error_is_redacted() {
+        let bad_toml = "nick = \"a\"\n[relay]\nauth_token = \"\"\"\nline-one-s3cret\nline-two-s3cret\n\"\"\"\nmode = 999\n";
+        let err = parse_config(bad_toml).unwrap_err();
+        assert!(!err.contains("s3cret"), "{err}");
+        assert!(!err.contains("999"), "{err}");
+
+        // Multiline unterminated string after auth_token
+        let bad_multiline = "nick = \"a\"\n[relay]\nauth_token = \"\"\"\nmy-super-secret-value\nunterminated";
+        let err = parse_config(bad_multiline).unwrap_err();
+        assert!(!err.contains("super-secret"), "{err}");
+    }
+
+    #[test]
+    fn history_reads_both_v1_and_v2_records() {
+        #[derive(Serialize)]
+        struct LegacyMsg {
+            sender_nick: String,
+            sender_pub_key: [u8; 32],
+            is_self: bool,
+            is_dm: bool,
+            is_system: bool,
+            text: String,
+            timestamp_ms: u64,
+        }
+
+        let dir = temp_dir("hist");
+        let path = dir.join("history.bin");
+        let legacy = LegacyMsg {
+            sender_nick: "alice".into(),
+            sender_pub_key: [1u8; 32],
+            is_self: false,
+            is_dm: false,
+            is_system: false,
+            text: "old".into(),
+            timestamp_ms: 100,
+        };
+        let v1_bytes = bincode::serialize(&legacy).unwrap();
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&(v1_bytes.len() as u32).to_be_bytes()).unwrap();
+        f.write_all(&v1_bytes).unwrap();
+        drop(f);
+
+        append_history_to(
+            &path,
+            &StoredMsg {
+                sender_nick: "alice".into(),
+                sender_pub_key: [1u8; 32],
+                is_self: true,
+                is_dm: true,
+                is_system: false,
+                text: "new dm".into(),
+                timestamp_ms: 200,
+                dm_target_nick: Some("bob".into()),
+            },
+        );
+
+        let loaded = load_history_from(&path);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].text, "old");
+        assert_eq!(loaded[0].dm_target_nick, None);
+        assert_eq!(loaded[1].text, "new dm");
+        assert_eq!(loaded[1].dm_target_nick.as_deref(), Some("bob"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

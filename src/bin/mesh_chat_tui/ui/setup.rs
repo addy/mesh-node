@@ -2,9 +2,11 @@ use mesh_node::crypto;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
+use super::input::TextInput;
 use super::theme;
 
 /// What the input line shows: the relay token step is masked.
+#[allow(dead_code)]
 pub fn display_input(step: u8, input: &str) -> String {
     if step == 3 {
         "•".repeat(input.chars().count())
@@ -17,28 +19,40 @@ pub fn render(
     frame: &mut Frame,
     pub_key: &[u8; 32],
     step: u8,
-    input: &str,
-    cursor: usize,
+    input: &TextInput,
     error: Option<&str>,
 ) {
-    let shown = display_input(step, input);
-    let input = shown.as_str();
     // Dim background
     frame.render_widget(
         Paragraph::new("").style(Style::new().bg(theme::BG)),
         frame.area(),
     );
 
-    let w = 52u16.min(frame.area().width.saturating_sub(4));
+    let w = 64u16.min(frame.area().width.saturating_sub(4));
     let h = 16u16.min(frame.area().height.saturating_sub(2));
     let area = super::centered_rect(w, h, frame.area());
 
     frame.render_widget(Clear, area);
 
+    let block = Block::bordered()
+        .title(" mesh-chat ")
+        .title_alignment(Alignment::Center)
+        .border_style(theme::border_style());
+
+    let inner = block.inner(area);
+    // Account for " > " prefix (3 cols) plus 1 col right margin
+    let viewport_w = inner.width.saturating_sub(4) as usize;
+    let (visible_text, cursor_col) = if step == 3 {
+        input.visible_window_masked(viewport_w, '•')
+    } else {
+        let (s, c) = input.visible_window(viewport_w);
+        (s.to_string(), c)
+    };
+
     let hex = crypto::to_hex(pub_key);
     let short = &hex[..16];
 
-    let text = if step == 0 {
+    let mut text = if step == 0 {
         vec![
             Line::from(""),
             Line::from(Span::styled(
@@ -57,7 +71,7 @@ pub fn render(
             )),
             Line::from(vec![
                 Span::styled(" > ", theme::accent()),
-                Span::raw(input),
+                Span::raw(visible_text),
             ]),
             Line::from(""),
             Line::from(Span::styled(
@@ -85,11 +99,11 @@ pub fn render(
             Line::from(""),
             Line::from(vec![
                 Span::styled(" > ", theme::accent()),
-                Span::raw(input),
+                Span::raw(visible_text),
             ]),
             Line::from(""),
             Line::from(Span::styled(
-                " [Enter] to continue",
+                " [Enter] continue  [Esc] back",
                 Style::new().fg(theme::DIM),
             )),
         ]
@@ -108,26 +122,23 @@ pub fn render(
             Line::from(""),
             Line::from(vec![
                 Span::styled(" > ", theme::accent()),
-                Span::raw(input),
+                Span::raw(visible_text),
             ]),
             Line::from(""),
             Line::from(Span::styled(
-                " [Enter] to continue",
+                " [Enter] continue  [Esc] back",
                 Style::new().fg(theme::DIM),
             )),
         ]
     };
 
-    let mut text = text;
     if let Some(err) = error {
         text.push(Line::from(""));
-        text.push(Line::from(Span::styled(format!(" {err}"), Style::new().fg(theme::ERROR))));
+        text.push(Line::from(Span::styled(
+            format!(" {err}"),
+            Style::new().fg(theme::ERROR),
+        )));
     }
-
-    let block = Block::bordered()
-        .title(" mesh-chat ")
-        .title_alignment(Alignment::Center)
-        .border_style(theme::border_style());
 
     let paragraph = Paragraph::new(text)
         .block(block)
@@ -137,8 +148,8 @@ pub fn render(
 
     // Cursor
     let cursor_y = area.y + if step == 0 { 7 } else { 6 };
-    let cursor_x = area.x + 4 + cursor as u16;
-    if cursor_x < area.right() && cursor_y < area.bottom() {
+    let cursor_x = inner.x + 3 + cursor_col;
+    if cursor_x < inner.right() && cursor_y < inner.bottom() {
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
     }
 }
@@ -146,13 +157,16 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::{display_input, render};
+    use crate::ui::input::TextInput;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
-    fn draw(step: u8, input: &str, error: Option<&str>) -> String {
+    fn draw(step: u8, input_str: &str, error: Option<&str>) -> String {
+        let mut input = TextInput::new();
+        input.set(input_str);
         let mut terminal = Terminal::new(TestBackend::new(70, 24)).unwrap();
         terminal
-            .draw(|f| render(f, &[1u8; 32], step, input, input.chars().count(), error))
+            .draw(|f| render(f, &[1u8; 32], step, &input, error))
             .unwrap();
         let buf = terminal.backend().buffer();
         buf.content().iter().map(|c| c.symbol()).collect()
@@ -161,7 +175,10 @@ mod tests {
     #[test]
     fn relay_steps_render_prompts_and_mask_token() {
         let screen = draw(2, "https://relay.example.com", Some("Config error: bad"));
-        assert!(screen.contains("Relay URL (Enter = n0 public relays)"), "{screen}");
+        assert!(
+            screen.contains("Relay URL (Enter = n0 public relays)"),
+            "{screen}"
+        );
         assert!(screen.contains("https://relay.example.com"));
         assert!(screen.contains("Config error: bad"));
 
@@ -174,6 +191,9 @@ mod tests {
     #[test]
     fn token_step_is_masked() {
         assert_eq!(display_input(3, "s3cret"), "••••••");
-        assert_eq!(display_input(2, "https://r.example.com"), "https://r.example.com");
+        assert_eq!(
+            display_input(2, "https://r.example.com"),
+            "https://r.example.com"
+        );
     }
 }

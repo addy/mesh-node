@@ -1,7 +1,7 @@
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation, Wrap};
+use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation, Wrap};
 
-use crate::app::{App, ChatMsg};
+use crate::app::{sanitize_text, App, ChatMsg};
 
 use super::theme;
 
@@ -21,6 +21,14 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_status(frame, app, status_bar);
 }
 
+/// Compute the wrapped visual row count for a single message at `inner_width`.
+pub fn msg_wrapped_rows(msg: &ChatMsg, inner_width: u16) -> usize {
+    if inner_width == 0 {
+        return 1;
+    }
+    super::wrapped_line_count(&[msg_to_line(msg)], inner_width).max(1)
+}
+
 fn render_messages(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::bordered()
         .title(" mesh-chat ")
@@ -31,25 +39,26 @@ fn render_messages(frame: &mut Frame, app: &App, area: Rect) {
     let visible_height = inner.height as usize;
 
     let lines: Vec<Line> = app.messages.iter().map(msg_to_line).collect();
-    let total = lines.len();
+    let total_rows = super::wrapped_line_count(&lines, inner.width);
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
 
+    let max_scroll = total_rows.saturating_sub(visible_height);
+    app.last_msg_inner_width.set(inner.width);
+    app.last_max_scroll.set(Some(max_scroll));
+
+    let clamped_offset = app.scroll_offset.min(max_scroll);
     let scroll = if app.auto_scroll {
-        total.saturating_sub(visible_height)
+        max_scroll
     } else {
-        total
-            .saturating_sub(visible_height)
-            .saturating_sub(app.scroll_offset)
+        max_scroll.saturating_sub(clamped_offset)
     };
+    let scroll_u16 = scroll.min(u16::MAX as usize) as u16;
 
-    let paragraph = Paragraph::new(lines)
-        .block(block)
-        .wrap(Wrap { trim: false })
-        .scroll((scroll as u16, 0));
-
+    let paragraph = paragraph.block(block).scroll((scroll_u16, 0));
     frame.render_widget(paragraph, area);
 
-    if total > visible_height {
-        let mut scrollbar_state = ratatui::widgets::ScrollbarState::new(total)
+    if total_rows > visible_height {
+        let mut scrollbar_state = ratatui::widgets::ScrollbarState::new(total_rows)
             .position(scroll)
             .viewport_content_length(visible_height);
         frame.render_stateful_widget(
@@ -58,21 +67,48 @@ fn render_messages(frame: &mut Frame, app: &App, area: Rect) {
             &mut scrollbar_state,
         );
     }
+
+    // Subtle bottom-right unread badge when scrolled up
+    if !app.auto_scroll && app.unread_while_scrolled > 0 && inner.height > 0 && inner.width > 4 {
+        let label = format!(" ↓ {} new (End) ", app.unread_while_scrolled);
+        let badge_w = (Span::raw(&label).width() as u16).min(inner.width);
+        let badge_area = Rect::new(
+            inner.right().saturating_sub(badge_w),
+            inner.bottom().saturating_sub(1),
+            badge_w,
+            1,
+        );
+        frame.render_widget(Clear, badge_area);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                label,
+                Style::new()
+                    .fg(theme::BG)
+                    .bg(theme::ACCENT)
+                    .bold(),
+            )),
+            badge_area,
+        );
+    }
 }
 
 fn render_input(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::bordered().border_style(theme::border_style());
     let inner = block.inner(area);
 
+    // Reserve 2 cols for "> "
+    let viewport_w = inner.width.saturating_sub(2) as usize;
+    let (visible, cursor_col) = app.input.visible_window(viewport_w);
+
     let prompt = Span::styled("> ", theme::accent());
-    let text = Span::raw(&app.input);
+    let text = Span::raw(visible);
     let paragraph = Paragraph::new(Line::from(vec![prompt, text])).block(block);
 
     frame.render_widget(paragraph, area);
 
     // Show cursor
-    let cursor_x = inner.x + 2 + app.cursor_pos as u16;
-    if cursor_x < inner.right() {
+    let cursor_x = inner.x + 2 + cursor_col;
+    if cursor_x < inner.right() && inner.height > 0 {
         frame.set_cursor_position(Position::new(cursor_x, inner.y));
     }
 }
@@ -89,7 +125,11 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     ]))];
 
     for m in &app.members {
-        let nick = m.nick.as_deref().unwrap_or("?");
+        let nick = m
+            .nick
+            .as_deref()
+            .map(sanitize_text)
+            .unwrap_or_else(|| "?".into());
         let color = theme::nick_color(&m.pub_key);
         items.push(ListItem::new(Line::from(vec![
             Span::styled("  ", Style::default()),
@@ -107,14 +147,20 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
             format!(" {} online", app.members.len() + 1),
             Style::new().fg(theme::ACCENT),
         ),
+        Span::styled(
+            format!(" | links: {}", app.connection_count),
+            Style::new().fg(theme::FG),
+        ),
         Span::styled(" | ", theme::dim()),
-        Span::styled("^I", Style::new().fg(theme::FG).bold()),
-        Span::styled(" invite ", theme::dim()),
-        Span::styled("^M", Style::new().fg(theme::FG).bold()),
-        Span::styled(" members ", theme::dim()),
-        Span::styled("^H", Style::new().fg(theme::FG).bold()),
+        Span::styled("F1", Style::new().fg(theme::FG).bold()),
         Span::styled(" help ", theme::dim()),
-        Span::styled(" | relay: ", theme::dim()),
+        Span::styled("F2", Style::new().fg(theme::FG).bold()),
+        Span::styled(" members ", theme::dim()),
+        Span::styled("F3", Style::new().fg(theme::FG).bold()),
+        Span::styled(" me ", theme::dim()),
+        Span::styled("F4", Style::new().fg(theme::FG).bold()),
+        Span::styled(" invite ", theme::dim()),
+        Span::styled("| relay: ", theme::dim()),
         Span::styled(&app.relay_label, Style::new().fg(theme::FG)),
     ];
 
@@ -141,7 +187,11 @@ fn msg_to_line(msg: &ChatMsg) -> Line<'_> {
             Style::new().fg(theme::SYSTEM_MSG).italic(),
         ));
     } else if msg.is_dm {
-        spans.push(Span::styled("[DM] ", Style::new().fg(theme::DM_COLOR).bold()));
+        let dm_tag = match &msg.dm_target_nick {
+            Some(target) => format!("[DM -> {target}] "),
+            None => "[DM] ".to_string(),
+        };
+        spans.push(Span::styled(dm_tag, Style::new().fg(theme::DM_COLOR).bold()));
         let color = if msg.is_self {
             theme::SELF_MSG
         } else {
@@ -177,12 +227,13 @@ fn format_time(timestamp_ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::app::{App, Popup};
+    use crate::app::{App, ChatMsg, Popup};
+    use mesh_node::crypto;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
-    fn screen(app: &App, width: u16) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+    fn screen_with_size(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|f| {
                 super::render(f, app);
@@ -191,16 +242,96 @@ mod tests {
                 }
             })
             .unwrap();
-        terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    fn screen(app: &App, width: u16) -> String {
+        screen_with_size(app, width, 30)
     }
 
     #[test]
-    fn status_bar_and_identity_show_relay() {
+    fn status_bar_and_identity_show_relay_and_links() {
         let mut app = App::new();
+        app.connection_count = 3;
         app.relay_label = "https://relay.example.com/".into();
-        assert!(screen(&app, 160).contains("relay: https://relay.example.com/"));
+        let s = screen(&app, 160);
+        assert!(s.contains("links: 3"), "{s}");
+        assert!(s.contains("relay: https://relay.example.com/"), "{s}");
         app.popup = Some(Popup::Identity);
         assert!(screen(&app, 160).contains("Relay:   https://relay.example.com/"));
+    }
+
+    #[test]
+    fn identity_popup_displays_ticket_and_unbroken_pubkey() {
+        let mut app = App::new();
+        app.our_nick = "alice".into();
+        app.our_pub_key = [0xab; 32];
+        app.our_ticket = Some("endpoint_sample_ticket_1234567890".into());
+        app.popup = Some(Popup::Identity);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|f| {
+                super::render(f, &app);
+                if let Some(ref popup) = app.popup {
+                    super::super::popup::render(f, popup, &app);
+                }
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..30)
+            .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        let full = rows.join("\n");
+        let expected_hex = crypto::to_hex(&app.our_pub_key);
+        assert!(
+            rows.iter().any(|r| r.contains(&expected_hex)),
+            "64-char pubkey must appear unbroken on a single line:\n{full}"
+        );
+        assert!(
+            full.contains("endpoint_sample_ticket_1234567890"),
+            "ticket must be displayed:\n{full}"
+        );
+    }
+
+    #[test]
+    fn wrapped_line_scroll_keeps_newest_message_visible() {
+        let mut app = App::new();
+        // Add several long messages that wrap onto multiple rows in a small terminal
+        for i in 0..8 {
+            app.messages.push(ChatMsg {
+                sender_nick: "alice".into(),
+                sender_pub_key: [1u8; 32],
+                is_self: false,
+                is_dm: false,
+                dm_target_nick: None,
+                is_system: false,
+                text: format!("msg {i}: {}", "longword ".repeat(15)),
+                timestamp_ms: 1000 * i as u64,
+            });
+        }
+        app.messages.push(ChatMsg {
+            sender_nick: "bob".into(),
+            sender_pub_key: [2u8; 32],
+            is_self: false,
+            is_dm: false,
+            dm_target_nick: None,
+            is_system: false,
+            text: "NEWEST_TAIL_MARKER".into(),
+            timestamp_ms: 9000,
+        });
+
+        let text = screen_with_size(&app, 60, 14);
+        assert!(
+            text.contains("NEWEST_TAIL_MARKER"),
+            "newest wrapped message must be visible at bottom:\n{text}"
+        );
     }
 
     #[test]
@@ -209,6 +340,9 @@ mod tests {
         let msg = "Invalid config (line 3: invalid auth_token value). The file was not changed; fix it and restart. END";
         app.popup = Some(Popup::Error(msg.into()));
         let text = screen(&app, 60);
-        assert!(text.contains("END"), "the end of a long error must be visible");
+        assert!(
+            text.contains("END"),
+            "the end of a long error must be visible"
+        );
     }
 }
