@@ -8,9 +8,8 @@ use crate::identity::NodeId;
 /// Entries older than this are pruned (no window asks for more).
 const MAX_AGE: Duration = Duration::from_secs(3600);
 
-/// How long after a peer's graceful Leave we keep it out of the mesh view:
-/// topology won't redial it from membership and membership rejects its old
-/// state from third-party gossip. A few rebalance intervals, at least 10 s.
+/// How long after a peer's graceful Leave topology keeps it out of its
+/// rebalance candidates. A few rebalance intervals, at least 10 s.
 pub fn leave_tombstone_ttl(config: &MeshConfig) -> Duration {
     (config.rebalance_interval * 3).max(Duration::from_secs(10))
 }

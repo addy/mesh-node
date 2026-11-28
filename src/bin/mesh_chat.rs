@@ -138,6 +138,10 @@ async fn main() -> anyhow::Result<()> {
 
     // Track seen nodes to avoid join spam
     let mut seen_nodes = std::collections::HashSet::new();
+    // Nick at join time: membership forgets a node once it leaves, so the
+    // "left" line can't look it up then.
+    let mut nicks: std::collections::HashMap<mesh_node::NodeId, String> =
+        std::collections::HashMap::new();
     let mut has_synced_history = false;
 
     // Members already present count as joined (same path as NodeJoined, minus
@@ -146,6 +150,7 @@ async fn main() -> anyhow::Result<()> {
         if seen_nodes.insert(m.node_id) {
             let nick = m.nick.clone().unwrap_or_else(|| format!("{}", m.node_id));
             eprintln!("* {nick} joined");
+            nicks.insert(m.node_id, nick);
             if !has_synced_history {
                 has_synced_history = true;
                 if let Err(e) = node.sync_chat_from(m.node_id, 0).await {
@@ -263,6 +268,7 @@ async fn main() -> anyhow::Result<()> {
                                 .and_then(|m| m.nick.clone())
                                 .unwrap_or_else(|| format!("{id}"));
                             eprintln!("* {nick} joined");
+                            nicks.insert(id, nick);
 
                             // Auto-sync chat history from the first peer
                             if !has_synced_history {
@@ -275,11 +281,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Ok(MeshEvent::NodeLeft(id) | MeshEvent::NodeDied(id)) => {
                         if seen_nodes.remove(&id) {
-                            let members = node.members().await;
-                            let nick = members.iter()
-                                .find(|m| m.node_id == id)
-                                .and_then(|m| m.nick.clone())
-                                .unwrap_or_else(|| format!("{id}"));
+                            let nick = nicks.remove(&id).unwrap_or_else(|| format!("{id}"));
                             eprintln!("* {nick} left");
                         }
                     }

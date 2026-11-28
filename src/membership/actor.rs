@@ -17,7 +17,6 @@ use crate::membership::state::{generation_of, wall_clock_generation, Forget, Scu
 use crate::protocol::messages::Message;
 use crate::router::InboundMessage;
 use crate::topology::actor::AliveQuery;
-use crate::topology::departed::leave_tombstone_ttl;
 use crate::transport::iroh::IrohTransport;
 
 /// Info about a mesh member, resolved from Scuttlebutt state.
@@ -53,6 +52,14 @@ pub enum MembershipQuery {
         reply: oneshot::Sender<bool>,
     },
 }
+
+/// How long membership rejects stale state about a node it forgot (left or
+/// died). Long on purpose: a peer that knew the node only briefly (fewer
+/// heartbeats than phi needs for a verdict) never declares it dead and keeps
+/// gossiping its old state, which would re-add a ghost as soon as the
+/// tombstone lapsed. Generation / version floors still let a restarted or
+/// falsely suspected node straight back in.
+const FORGET_TOMBSTONE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
 pub struct MembershipActor {
     our_id: NodeId,
@@ -246,7 +253,7 @@ impl MembershipActor {
                 // still gets in. Drop the phi history too, so a restart starts
                 // a fresh window instead of being judged against the old one.
                 let was_known = self.state.contains_node(&id);
-                let until = std::time::Instant::now() + leave_tombstone_ttl(&self.config);
+                let until = std::time::Instant::now() + FORGET_TOMBSTONE_TTL;
                 self.state.forget(&id, Forget::Left, until);
                 self.phi.remove(&id);
                 if was_known {
@@ -295,7 +302,7 @@ impl MembershipActor {
             if self.phi.is_dead(&node_id, now_ms) {
                 let phi_val = self.phi.phi(&node_id, now_ms).unwrap_or(0.0);
                 info!("Node {node_id} declared dead (phi={phi_val:.1})");
-                let until = std::time::Instant::now() + leave_tombstone_ttl(&self.config);
+                let until = std::time::Instant::now() + FORGET_TOMBSTONE_TTL;
                 self.state.forget(&node_id, Forget::Died, until);
                 self.phi.remove(&node_id);
                 let _ = self.event_tx.send(MeshEvent::NodeDied(node_id));

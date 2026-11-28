@@ -1034,3 +1034,40 @@ async fn restarted_seedless_peer_is_redialled() {
     )
     .await;
 }
+
+/// A leaver that a non-neighbour knew only briefly (too few heartbeats for
+/// phi to ever declare it dead there) must not come back to the leaver's
+/// neighbour through that non-neighbour's gossip once a short tombstone
+/// would have run out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn young_leaver_does_not_return_via_stale_gossip() {
+    let node_a = MeshNode::start(test_config()).await.unwrap();
+    let node_b = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let node_c = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let b_id = node_b.id();
+    // Short warm-up: C learns B but has far fewer than MIN_SAMPLES for it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !node_c.members().await.iter().any(|m| m.node_id == b_id) {
+        assert!(Instant::now() < deadline, "C never learned B");
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let mut events_a = node_a.subscribe();
+    node_b.shutdown().await.unwrap();
+    let seen_a = events_about(&mut events_a, b_id, Duration::from_secs(16)).await;
+    assert!(!seen_a.iter().any(|e| e == "NodeJoined"), "A's events about B: {seen_a:?}");
+    assert!(!node_a.members().await.iter().any(|m| m.node_id == b_id), "A lists B again");
+
+    node_c.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+}

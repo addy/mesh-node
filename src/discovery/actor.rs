@@ -174,6 +174,8 @@ impl DiscoveryActor {
             }
             let peer = NodeId(addr.id);
             if self.tcp.connected_peers().await.contains(&peer) {
+                // Still linked since the last attempt: it took us.
+                self.backoff.remove(&peer);
                 connected += 1;
                 continue;
             }
@@ -192,6 +194,22 @@ impl DiscoveryActor {
             let connect_msg = Message::ConnectRequest {
                 from: self.our_info.clone(),
             };
+            // Back off on every attempt, successful or not: a seed can take
+            // the dial and then reject us (no invitation, revoked, at max
+            // degree). The backoff is cleared once a later pass finds the
+            // seed still connected.
+            let retrying = self.backoff.contains_key(&peer);
+            let delay = self
+                .backoff
+                .get(&peer)
+                .map_or(self.config.recovery_base_delay, |b| (b.delay * 2).min(max_delay));
+            self.backoff.insert(
+                peer,
+                SeedBackoff {
+                    next_attempt: Instant::now() + delay,
+                    delay,
+                },
+            );
             match self
                 .tcp
                 .connect_addr(addr, self.disconnect_tx.clone())
@@ -199,29 +217,11 @@ impl DiscoveryActor {
             {
                 Ok(sender) if sender.send(connect_msg).await.is_ok() => {
                     info!("Connected to seed peer {peer}");
-                    self.backoff.remove(&peer);
                     connected += 1;
                 }
-                outcome => {
-                    let delay = self
-                        .backoff
-                        .get(&peer)
-                        .map_or(self.config.recovery_base_delay, |b| (b.delay * 2).min(max_delay));
-                    match outcome {
-                        Err(e) if !self.backoff.contains_key(&peer) => {
-                            warn!("Failed to connect to seed {peer}: {e}")
-                        }
-                        Err(e) => debug!("Seed {peer} still unreachable: {e}"),
-                        Ok(_) => debug!("Seed {peer} link closed before ConnectRequest"),
-                    }
-                    self.backoff.insert(
-                        peer,
-                        SeedBackoff {
-                            next_attempt: Instant::now() + delay,
-                            delay,
-                        },
-                    );
-                }
+                Ok(_) => debug!("Seed {peer} link closed before ConnectRequest"),
+                Err(e) if !retrying => warn!("Failed to connect to seed {peer}: {e}"),
+                Err(e) => debug!("Seed {peer} still unreachable: {e}"),
             }
         }
 
