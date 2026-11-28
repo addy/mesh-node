@@ -1,8 +1,10 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Parser;
 use mesh_node::crypto;
-use mesh_node::netcfg::parse_seed;
+use mesh_node::netcfg::{describe_home_relay, load_or_create_identity, parse_seed, NetArgs};
 use mesh_node::{MeshConfig, MeshEvent, MeshNode};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -30,6 +32,14 @@ struct Args {
     /// Hex-encoded 32-byte seed for deterministic identity (64 hex chars)
     #[arg(long)]
     keypair_seed: Option<String>,
+
+    /// File holding the 32-byte identity seed; created (random) if missing.
+    /// Gives a stable NodeId / ticket across restarts (e.g. a bootstrap node).
+    #[arg(long, value_name = "PATH", conflicts_with = "keypair_seed")]
+    identity_file: Option<PathBuf>,
+
+    #[command(flatten)]
+    net: NetArgs,
 }
 
 #[tokio::main]
@@ -43,7 +53,13 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let bind_addr: Option<SocketAddr> = args.port.map(|p| SocketAddr::from(([0, 0, 0, 0], p)));
 
-    let keypair_seed = args.keypair_seed.map(|s| {
+    let keypair_seed = match &args.identity_file {
+        Some(path) => Some(load_or_create_identity(path).map_err(|e| {
+            anyhow::anyhow!("identity file {}: {e}", path.display())
+        })?),
+        None => None,
+    };
+    let keypair_seed = keypair_seed.or(args.keypair_seed.map(|s| {
         let bytes = crypto::from_hex(&s).expect("invalid hex keypair seed");
         assert!(
             bytes.len() == 32,
@@ -52,7 +68,7 @@ async fn main() -> anyhow::Result<()> {
         let mut seed = [0u8; 32];
         seed.copy_from_slice(&bytes);
         seed
-    });
+    }));
 
     let mut seed_peers = Vec::new();
     for s in &args.seed {
@@ -67,20 +83,24 @@ async fn main() -> anyhow::Result<()> {
     } else {
         MeshConfig::default()
     };
-    let config = MeshConfig {
+    let mut config = MeshConfig {
         bind_addr,
         seed_peers,
         keypair_seed,
         require_invitation: args.require_invitation,
         ..base
     };
+    args.net.apply(&mut config)?;
+    let relay_mode = config.relay_mode.clone();
 
     let node = MeshNode::start(config).await?;
+    let home_relay = node.wait_home_relay(Duration::from_secs(5)).await;
     info!(
         "Node {} running (pub_key: {})",
         node.id(),
         crypto::to_hex(&node.pub_key()[..8])
     );
+    info!("Home relay: {}", describe_home_relay(home_relay.as_ref(), &relay_mode));
     info!("Share this ticket so peers can connect: {}", node.ticket());
 
     let mut events = node.subscribe();

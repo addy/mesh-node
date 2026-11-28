@@ -197,6 +197,117 @@ pub fn apply_settings(
     Ok(())
 }
 
+/// Relay / discovery command-line flags, shared by `mesh-node` and `mesh-chat`
+/// (`#[command(flatten)]`). The relay token is deliberately not a flag: it is
+/// read only from `MESH_RELAY_TOKEN`, since argv is visible to other users.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct NetArgs {
+    /// Relay server URL, e.g. https://relay.example.com (repeatable; implies a
+    /// custom relay set). Token: env MESH_RELAY_TOKEN.
+    #[arg(long = "relay", value_name = "URL", conflicts_with = "no_relay")]
+    pub relay: Vec<String>,
+    /// Disable relays (LAN / direct connections only).
+    #[arg(long)]
+    pub no_relay: bool,
+    /// UDP port of the custom relays' QUIC address discovery (default 7842).
+    #[arg(long, value_name = "PORT", requires = "relay")]
+    pub relay_quic_port: Option<u16>,
+    /// Address lookup: n0 public DNS, a custom iroh-dns-server, or none.
+    #[arg(long, value_enum, value_name = "MODE", default_value_t = DiscoveryChoice::N0)]
+    pub discovery: DiscoveryChoice,
+    /// Pkarr relay URL for --discovery custom, e.g. https://dns.example.com/pkarr
+    #[arg(long, value_name = "URL")]
+    pub pkarr_relay: Option<String>,
+    /// DNS origin domain for --discovery custom (optional; needs NS delegation).
+    #[arg(long, value_name = "DOMAIN")]
+    pub dns_origin: Option<String>,
+    /// Disable mDNS LAN discovery.
+    #[arg(long)]
+    pub no_mdns: bool,
+}
+
+impl NetArgs {
+    /// The relay settings these flags describe (token left to `MESH_RELAY_TOKEN`).
+    pub fn relay_settings(&self) -> RelaySettings {
+        let mode = if self.no_relay {
+            RelayChoice::Disabled
+        } else if !self.relay.is_empty() {
+            RelayChoice::Custom
+        } else {
+            RelayChoice::Default
+        };
+        RelaySettings {
+            mode,
+            urls: self.relay.clone(),
+            auth_token: None,
+            quic_port: self.relay_quic_port,
+        }
+    }
+
+    /// The discovery settings these flags describe.
+    pub fn discovery_settings(&self) -> DiscoverySettings {
+        DiscoverySettings {
+            mode: self.discovery,
+            pkarr_relay: self.pkarr_relay.clone(),
+            dns_origin: self.dns_origin.clone(),
+            mdns: !self.no_mdns,
+        }
+    }
+
+    /// Validate the flags and apply them to `config`.
+    pub fn apply(&self, config: &mut MeshConfig) -> Result<()> {
+        apply_settings(config, &self.relay_settings(), &self.discovery_settings())
+    }
+}
+
+/// Read a 32-byte identity seed from `path`, or create one (random) if the file
+/// does not exist. A file of the wrong length is an error and is left untouched.
+pub fn load_or_create_identity(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
+    use std::io::{Error, ErrorKind, Write};
+
+    match std::fs::read(path) {
+        Ok(bytes) => <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "identity file {} must be exactly 32 bytes, found {}",
+                    path.display(),
+                    bytes.len()
+                ),
+            )
+        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(path)?;
+            file.write_all(&seed)?;
+            file.sync_all()?;
+            Ok(seed)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// What to show as "home relay": the connected relay's URL, else a description
+/// of the configured mode ("n0 default", "disabled", "custom: … (not connected)").
+pub fn describe_home_relay(home: Option<&RelayUrl>, mode: &RelayMode) -> String {
+    match (home, mode) {
+        (Some(url), _) => url.to_string(),
+        (None, RelayMode::Custom(_)) => format!("{} (not connected)", describe_relay_mode(mode)),
+        (None, _) => describe_relay_mode(mode),
+    }
+}
+
 /// A short human-readable description of a relay mode (never includes tokens).
 pub fn describe_relay_mode(mode: &RelayMode) -> String {
     match mode {
@@ -434,6 +545,19 @@ mod tests {
     }
 
     #[test]
+    fn describe_home_relay_prefers_connected_url() {
+        let url: RelayUrl = "https://relay.example.com".parse().unwrap();
+        let custom_mode = custom(&["https://relay.example.com"])
+            .to_relay_mode_with_env_token(Some("tok"))
+            .unwrap();
+        assert!(describe_home_relay(Some(&url), &custom_mode).starts_with("https://relay.example.com"));
+        assert_eq!(describe_home_relay(None, &RelayMode::Default), "n0 default");
+        assert_eq!(describe_home_relay(None, &RelayMode::Disabled), "disabled");
+        let text = describe_home_relay(None, &custom_mode);
+        assert!(text.contains("relay.example.com") && text.contains("not connected"), "{text}");
+    }
+
+    #[test]
     fn mesh_config_debug_redacts_relay_token() {
         let config = MeshConfig {
             relay_mode: RelaySettings {
@@ -447,6 +571,131 @@ mod tests {
         let dbg = format!("{config:?} {config:#?}");
         assert!(!dbg.contains("super-secret-token"), "{dbg}");
         assert!(dbg.contains("relay.example.com"), "{dbg}");
+    }
+
+    mod cli {
+        use super::super::*;
+        use clap::Parser;
+
+        #[derive(Parser, Debug)]
+        struct Cli {
+            #[command(flatten)]
+            net: NetArgs,
+        }
+
+        fn parse(args: &[&str]) -> std::result::Result<NetArgs, clap::Error> {
+            let mut argv = vec!["test"];
+            argv.extend_from_slice(args);
+            Cli::try_parse_from(argv).map(|c| c.net)
+        }
+
+        #[test]
+        fn no_flags_mean_n0_defaults() {
+            let net = parse(&[]).unwrap();
+            assert_eq!(net.relay_settings(), RelaySettings::default());
+            assert_eq!(net.discovery_settings(), DiscoverySettings::default());
+        }
+
+        #[test]
+        fn relay_flags_imply_custom() {
+            let net = parse(&[
+                "--relay",
+                "https://a.example.com",
+                "--relay",
+                "https://b.example.com",
+                "--relay-quic-port",
+                "9000",
+            ])
+            .unwrap();
+            assert_eq!(
+                net.relay_settings(),
+                RelaySettings {
+                    mode: RelayChoice::Custom,
+                    urls: vec!["https://a.example.com".into(), "https://b.example.com".into()],
+                    auth_token: None,
+                    quic_port: Some(9000),
+                }
+            );
+        }
+
+        #[test]
+        fn no_relay_disables_and_conflicts_with_relay() {
+            let net = parse(&["--no-relay"]).unwrap();
+            assert_eq!(net.relay_settings().mode, RelayChoice::Disabled);
+            assert!(parse(&["--no-relay", "--relay", "https://a.example.com"]).is_err());
+        }
+
+        #[test]
+        fn quic_port_requires_relay() {
+            assert!(parse(&["--relay-quic-port", "9000"]).is_err());
+        }
+
+        #[test]
+        fn token_is_not_a_flag() {
+            assert!(parse(&["--relay-token", "x"]).is_err());
+            assert!(parse(&["--auth-token", "x"]).is_err());
+        }
+
+        #[test]
+        fn discovery_flags() {
+            let net = parse(&[
+                "--discovery",
+                "custom",
+                "--pkarr-relay",
+                "https://dns.example.com/pkarr",
+                "--dns-origin",
+                "dns.example.com",
+                "--no-mdns",
+            ])
+            .unwrap();
+            assert_eq!(
+                net.discovery_settings(),
+                DiscoverySettings {
+                    mode: DiscoveryChoice::Custom,
+                    pkarr_relay: Some("https://dns.example.com/pkarr".into()),
+                    dns_origin: Some("dns.example.com".into()),
+                    mdns: false,
+                }
+            );
+            assert_eq!(parse(&["--discovery", "none"]).unwrap().discovery_settings().mode, DiscoveryChoice::None);
+            assert!(parse(&["--discovery", "bogus"]).is_err());
+            // Validation happens on apply.
+            let net = parse(&["--discovery", "custom"]).unwrap();
+            assert!(net.apply(&mut MeshConfig::default()).is_err());
+        }
+    }
+
+    mod identity_file {
+        use super::super::*;
+
+        fn temp_path(name: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "mesh-node-test-{}-{name}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            dir.join("sub").join("identity.key")
+        }
+
+        #[test]
+        fn creates_missing_file_then_reloads_same_seed() {
+            let path = temp_path("create");
+            let seed = load_or_create_identity(&path).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), seed.to_vec());
+            assert_eq!(load_or_create_identity(&path).unwrap(), seed);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+        }
+
+        #[test]
+        fn wrong_length_is_error_and_untouched() {
+            let path = temp_path("bad");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"short").unwrap();
+            let err = load_or_create_identity(&path).unwrap_err();
+            assert!(err.to_string().contains("32"), "{err}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"short");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+        }
     }
 
     #[test]

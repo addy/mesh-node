@@ -1,8 +1,9 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use clap::Parser;
 use mesh_node::crypto;
-use mesh_node::netcfg::parse_seed;
+use mesh_node::netcfg::{describe_home_relay, parse_seed, NetArgs};
 use mesh_node::{MeshConfig, MeshEvent, MeshNode};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -33,6 +34,9 @@ struct Args {
     /// Require invitation for incoming connections (invite-only mode)
     #[arg(long)]
     invite_only: bool,
+
+    #[command(flatten)]
+    net: NetArgs,
 }
 
 fn short_id(pub_key: &[u8; 32]) -> String {
@@ -83,22 +87,26 @@ async fn main() -> anyhow::Result<()> {
     } else {
         MeshConfig::default()
     };
-    let config = MeshConfig {
+    let mut config = MeshConfig {
         bind_addr,
         seed_peers,
         keypair_seed,
         require_invitation: args.invite_only,
         ..base
     };
+    args.net.apply(&mut config)?;
+    let relay_mode = config.relay_mode.clone();
 
     let resolved_seeds = config.seed_peers.clone();
 
     eprintln!("Starting mesh-chat...");
     let node = MeshNode::start(config).await?;
     node.set_nick(&args.nick).await?;
+    let home_relay = node.wait_home_relay(Duration::from_secs(5)).await;
 
     let pk = node.pub_key();
     eprintln!("You are: {} [{}]", args.nick, short_id(&pk));
+    eprintln!("Home relay: {}", describe_home_relay(home_relay.as_ref(), &relay_mode));
     eprintln!("Your node ticket (share to let peers connect):");
     eprintln!("  {}", node.ticket());
     if !args.seed.is_empty() {
