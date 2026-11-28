@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::config::MeshConfig;
@@ -37,6 +38,7 @@ pub struct PlumtreeActor {
     cmd_rx: mpsc::Receiver<PlumtreeCommand>,
     mut_event_rx: broadcast::Receiver<MeshEvent>,
     epoch: Instant,
+    shutdown: CancellationToken,
 }
 
 impl PlumtreeActor {
@@ -47,6 +49,7 @@ impl PlumtreeActor {
         event_tx: broadcast::Sender<MeshEvent>,
         msg_rx: mpsc::Receiver<InboundMessage>,
         cmd_rx: mpsc::Receiver<PlumtreeCommand>,
+        shutdown: CancellationToken,
     ) -> Self {
         let mut_event_rx = event_tx.subscribe();
         let state = PlumtreeState::new(config.max_cached_messages);
@@ -61,6 +64,7 @@ impl PlumtreeActor {
             cmd_rx,
             mut_event_rx,
             epoch: Instant::now(),
+            shutdown,
         }
     }
 
@@ -75,6 +79,8 @@ impl PlumtreeActor {
 
         loop {
             tokio::select! {
+                _ = self.shutdown.cancelled() => break,
+
                 Some((_, msg)) = self.msg_rx.recv() => {
                     self.handle_message(msg).await;
                 }

@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, Duration};
-use tracing::info;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
 
 use crate::chat::actor::{ChatActor, ChatCommand};
 use crate::chat::message::DecryptedChatMessage;
@@ -18,6 +20,7 @@ use crate::plumtree::actor::{PlumtreeActor, PlumtreeCommand};
 use crate::protocol::messages::Message;
 use crate::router::MessageRouter;
 use crate::topology::actor::{TopologyActor, TopologyCommand};
+use crate::topology::departed::DepartedPeers;
 use crate::transport::iroh::IrohTransport;
 use iroh::SecretKey;
 
@@ -34,6 +37,9 @@ pub struct MeshNode {
     discovery_cmd_tx: mpsc::Sender<DiscoveryCommand>,
     chat_cmd_tx: mpsc::Sender<ChatCommand>,
     membership_query_tx: mpsc::Sender<MembershipQuery>,
+    /// Stops the actors on shutdown.
+    shutdown: CancellationToken,
+    actors: Vec<JoinHandle<()>>,
 }
 
 impl MeshNode {
@@ -76,6 +82,10 @@ impl MeshNode {
         let (alive_query_tx, alive_query_rx) = mpsc::channel(16);
         let (membership_query_tx, membership_query_rx) = mpsc::channel(32);
 
+        let shutdown = CancellationToken::new();
+        let departed = DepartedPeers::default();
+        let mut actors = Vec::new();
+
         // ── Message router ───────────────────────────────────────────
         let router = MessageRouter::new(membership_msg_tx, plumtree_msg_tx, topology_msg_tx);
         router.spawn(incoming_rx);
@@ -94,8 +104,10 @@ impl MeshNode {
             alive_query_tx,
             Some(membership_query_tx.clone()),
             config.require_invitation,
+            departed.clone(),
+            shutdown.clone(),
         );
-        tokio::spawn(topology_actor.run());
+        actors.push(tokio::spawn(topology_actor.run()));
 
         // ── Membership actor ─────────────────────────────────────────
         let membership_actor = MembershipActor::new(
@@ -107,8 +119,9 @@ impl MeshNode {
             membership_msg_rx,
             alive_query_rx,
             membership_query_rx,
+            shutdown.clone(),
         );
-        tokio::spawn(membership_actor.run());
+        actors.push(tokio::spawn(membership_actor.run()));
 
         // ── Plumtree actor ───────────────────────────────────────────
         let plumtree_actor = PlumtreeActor::new(
@@ -118,8 +131,9 @@ impl MeshNode {
             event_tx.clone(),
             plumtree_msg_rx,
             plumtree_cmd_rx,
+            shutdown.clone(),
         );
-        tokio::spawn(plumtree_actor.run());
+        actors.push(tokio::spawn(plumtree_actor.run()));
 
         // ── Chat actor ───────────────────────────────────────────────
         let chat_actor = ChatActor::new(
@@ -129,8 +143,9 @@ impl MeshNode {
             membership_query_tx.clone(),
             event_tx.clone(),
             chat_cmd_rx,
+            shutdown.clone(),
         );
-        tokio::spawn(chat_actor.run());
+        actors.push(tokio::spawn(chat_actor.run()));
 
         // ── Discovery actor ──────────────────────────────────────────
         let (discovery_ready_tx, discovery_ready_rx) = oneshot::channel();
@@ -142,8 +157,10 @@ impl MeshNode {
             disconnect_tx,
             discovery_cmd_rx,
             discovery_ready_tx,
+            departed,
+            shutdown.clone(),
         );
-        tokio::spawn(discovery_actor.run());
+        actors.push(tokio::spawn(discovery_actor.run()));
 
         // Wait for the initial discovery pass to complete (seed dial + mDNS up).
         let _ = discovery_ready_rx.await;
@@ -171,6 +188,8 @@ impl MeshNode {
             discovery_cmd_tx,
             chat_cmd_tx,
             membership_query_tx,
+            shutdown,
+            actors,
         })
     }
 
@@ -442,6 +461,12 @@ impl MeshNode {
     pub async fn shutdown(self) -> Result<()> {
         info!("Shutting down mesh node {}", self.id);
 
+        // Stop dialling and accepting, and stop the actors, *before* the Leave:
+        // otherwise peers dropping our links trigger our own rebalance /
+        // reseed, which redials them and re-joins us for a moment.
+        self.tcp.begin_close();
+        self.shutdown.cancel();
+
         // Notify peers
         let leave = Message::Leave { id: self.id };
         self.tcp.broadcast_msg(leave).await;
@@ -453,12 +478,15 @@ impl MeshNode {
         // see a clean leave instead of a sudden failure that trips phi-accrual).
         self.tcp.shutdown().await;
 
-        // Drop command channels which will cause actors to wind down
-        drop(self.topology_cmd_tx);
-        drop(self.plumtree_cmd_tx);
-        drop(self.discovery_cmd_tx);
-        drop(self.chat_cmd_tx);
-        drop(self.membership_query_tx);
+        // Wait for the actors to exit so they drop their endpoint handles: the
+        // UDP sockets close only once every handle is gone (lets a restart in
+        // the same process rebind the port). An actor stuck mid-await (e.g. a
+        // dial) ends when the closed endpoint fails it; don't wait forever.
+        for actor in self.actors {
+            if tokio::time::timeout(Duration::from_secs(5), actor).await.is_err() {
+                warn!("an actor did not stop within 5 s of shutdown");
+            }
+        }
 
         info!("Mesh node {} shut down", self.id);
         Ok(())

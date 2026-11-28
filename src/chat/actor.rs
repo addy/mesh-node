@@ -1,6 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::chat::history::ChatHistory;
@@ -48,6 +49,7 @@ pub struct ChatActor {
     mut_event_rx: broadcast::Receiver<MeshEvent>,
     history: ChatHistory,
     cmd_rx: mpsc::Receiver<ChatCommand>,
+    shutdown: CancellationToken,
 }
 
 impl ChatActor {
@@ -58,6 +60,7 @@ impl ChatActor {
         membership_query_tx: mpsc::Sender<MembershipQuery>,
         event_tx: broadcast::Sender<MeshEvent>,
         cmd_rx: mpsc::Receiver<ChatCommand>,
+        shutdown: CancellationToken,
     ) -> Self {
         let mut_event_rx = event_tx.subscribe();
         let our_pub_key = keypair.pub_key_bytes();
@@ -73,12 +76,15 @@ impl ChatActor {
             mut_event_rx,
             history: ChatHistory::new(10_000),
             cmd_rx,
+            shutdown,
         }
     }
 
     pub async fn run(mut self) {
         loop {
             tokio::select! {
+                _ = self.shutdown.cancelled() => break,
+
                 Some(cmd) = self.cmd_rx.recv() => {
                     self.handle_command(cmd).await;
                 }

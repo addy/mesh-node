@@ -3,6 +3,7 @@ use std::sync::Arc;
 use rand::seq::SliceRandom;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use tokio::sync::oneshot;
@@ -12,10 +13,11 @@ use crate::event::MeshEvent;
 use crate::identity::{NodeId, NodeInfo};
 use crate::invitation;
 use crate::membership::phi::PhiAccrualDetector;
-use crate::membership::state::{generation_of, wall_clock_generation, ScuttlebuttState};
+use crate::membership::state::{generation_of, wall_clock_generation, Forget, ScuttlebuttState};
 use crate::protocol::messages::Message;
 use crate::router::InboundMessage;
 use crate::topology::actor::AliveQuery;
+use crate::topology::departed::leave_tombstone_ttl;
 use crate::transport::iroh::IrohTransport;
 
 /// Info about a mesh member, resolved from Scuttlebutt state.
@@ -66,6 +68,7 @@ pub struct MembershipActor {
     membership_query_rx: mpsc::Receiver<MembershipQuery>,
     /// Monotonic start instant, used to compute elapsed ms.
     epoch: Instant,
+    shutdown: CancellationToken,
 }
 
 impl MembershipActor {
@@ -79,6 +82,7 @@ impl MembershipActor {
         msg_rx: mpsc::Receiver<InboundMessage>,
         alive_query_rx: mpsc::Receiver<AliveQuery>,
         membership_query_rx: mpsc::Receiver<MembershipQuery>,
+        shutdown: CancellationToken,
     ) -> Self {
         // Versions carry our startup time as a generation, so a restart with
         // the same id supersedes what peers remember of our previous run.
@@ -103,6 +107,7 @@ impl MembershipActor {
             alive_query_rx,
             membership_query_rx,
             epoch: Instant::now(),
+            shutdown,
         }
     }
 
@@ -122,6 +127,8 @@ impl MembershipActor {
 
         loop {
             tokio::select! {
+                _ = self.shutdown.cancelled() => break,
+
                 Some((from, msg)) = self.msg_rx.recv() => {
                     self.handle_message(from, msg).await;
                 }
@@ -233,10 +240,19 @@ impl MembershipActor {
 
             // Only the node itself can announce its leave.
             Message::Leave { id } if id == sender => {
-                // Its heartbeats stop now. Drop the phi history so a quick
-                // restart (same id, fresh heartbeats) starts a new window
-                // instead of being judged against the old one.
+                // Forget the leaver, and keep its old state from coming back
+                // through peers that missed the Leave (which would re-add it
+                // and get it redialled); a restart, i.e. a newer generation,
+                // still gets in. Drop the phi history too, so a restart starts
+                // a fresh window instead of being judged against the old one.
+                let was_known = self.state.contains_node(&id);
+                let until = std::time::Instant::now() + leave_tombstone_ttl(&self.config);
+                self.state.forget(&id, Forget::Left, until);
                 self.phi.remove(&id);
+                if was_known {
+                    info!("Node {id} left; forgetting it");
+                    let _ = self.event_tx.send(MeshEvent::MembershipChanged);
+                }
             }
 
             _ => {}
@@ -266,6 +282,7 @@ impl MembershipActor {
     }
 
     fn check_failures(&mut self) {
+        self.state.expire_tombstones(std::time::Instant::now());
         let now_ms = self.now_ms();
         let known: Vec<NodeId> = self
             .state
@@ -278,7 +295,8 @@ impl MembershipActor {
             if self.phi.is_dead(&node_id, now_ms) {
                 let phi_val = self.phi.phi(&node_id, now_ms).unwrap_or(0.0);
                 info!("Node {node_id} declared dead (phi={phi_val:.1})");
-                self.state.remove_node(&node_id);
+                let until = std::time::Instant::now() + leave_tombstone_ttl(&self.config);
+                self.state.forget(&node_id, Forget::Died, until);
                 self.phi.remove(&node_id);
                 let _ = self.event_tx.send(MeshEvent::NodeDied(node_id));
                 let _ = self.event_tx.send(MeshEvent::MembershipChanged);

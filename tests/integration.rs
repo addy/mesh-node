@@ -943,3 +943,94 @@ async fn restarted_peer_is_not_declared_dead() {
     )
     .await;
 }
+
+/// Collect A's events about `id` for `window`.
+async fn events_about(
+    events: &mut tokio::sync::broadcast::Receiver<MeshEvent>,
+    id: NodeId,
+    window: Duration,
+) -> Vec<String> {
+    let deadline = Instant::now() + window;
+    let mut seen = Vec::new();
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match tokio::time::timeout(left, events.recv()).await {
+            Err(_) => break,
+            Ok(Ok(ev)) => {
+                let about = match &ev {
+                    MeshEvent::NodeJoined(n)
+                    | MeshEvent::NodeLeft(n)
+                    | MeshEvent::NodeDied(n)
+                    | MeshEvent::ConnectionEstablished(n) => *n == id,
+                    _ => false,
+                };
+                if about {
+                    seen.push(format!("{ev:?}").split('(').next().unwrap().to_string());
+                }
+            }
+            Ok(Err(_)) => {}
+        }
+    }
+    seen
+}
+
+/// A graceful leave must not churn: the leaver's neighbour reports it left
+/// once and never re-joins / redials it, and a non-neighbour that only knows
+/// the leaver through gossip doesn't re-learn it either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graceful_leave_has_no_rejoin_churn() {
+    let node_a = MeshNode::start(test_config()).await.unwrap();
+    // B and C both seed to A; with min_degree 1 they stay A's leaves, so C
+    // is not B's neighbour and only knows B via A's gossip.
+    let node_b = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let node_c = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let b_id = node_b.id();
+    sleep(Duration::from_secs(3)).await;
+    assert!(node_c.members().await.iter().any(|m| m.node_id == b_id), "C should know B");
+    assert!(!node_c.connections().await.contains(&b_id), "C must not be B's neighbour");
+
+    let mut events_a = node_a.subscribe();
+    let mut events_c = node_c.subscribe();
+    node_b.shutdown().await.unwrap();
+
+    let (seen_a, seen_c) = tokio::join!(
+        events_about(&mut events_a, b_id, Duration::from_secs(10)),
+        events_about(&mut events_c, b_id, Duration::from_secs(10)),
+    );
+    assert_eq!(seen_a, vec!["NodeLeft".to_string()], "A's events about B");
+    assert!(
+        !seen_c.iter().any(|e| e == "NodeJoined" || e == "ConnectionEstablished"),
+        "C's events about B: {seen_c:?}"
+    );
+    assert!(!node_a.members().await.iter().any(|m| m.node_id == b_id), "A still lists B");
+    assert!(!node_a.connections().await.contains(&b_id));
+
+    node_c.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+}
+
+/// Like the live bootstrap: the restarted node has no seeds and comes back on
+/// the same address, so the observer must redial it after its Leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restarted_seedless_peer_is_redialled() {
+    let seed: [u8; 32] = rand::random();
+    let port = free_udp_port();
+    restart_scenario(
+        || MeshConfig {
+            bind_addr: Some(format!("127.0.0.1:{port}").parse().unwrap()),
+            keypair_seed: Some(seed),
+            ..test_config()
+        },
+        false,
+    )
+    .await;
+}

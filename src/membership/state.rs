@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Instant;
 
 use crate::identity::NodeId;
 
@@ -27,6 +28,27 @@ pub struct ScuttlebuttState {
     local_id: NodeId,
     /// Version our own keys count up from: `generation << GENERATION_SHIFT`.
     version_base: u64,
+    /// Nodes we dropped (left / died): state about them is only accepted at
+    /// versions above the floor, until the tombstone expires.
+    tombstones: HashMap<NodeId, Tombstone>,
+}
+
+struct Tombstone {
+    /// Highest version still rejected.
+    floor: u64,
+    until: Instant,
+}
+
+/// Why a node is being forgotten; decides what state brings it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forget {
+    /// It announced a graceful Leave: that incarnation is gone, so only a
+    /// later generation (a restart) brings it back. Older state relayed by
+    /// peers that haven't heard of the Leave is ignored.
+    Left,
+    /// Phi declared it dead: anything newer than what we held brings it back
+    /// (a falsely suspected node's next heartbeat does).
+    Died,
 }
 
 /// Bits of a version below the generation: 2^20 writes per key per
@@ -64,6 +86,7 @@ impl ScuttlebuttState {
             entries,
             local_id,
             version_base: generation << GENERATION_SHIFT,
+            tombstones: HashMap::new(),
         }
     }
 
@@ -136,11 +159,12 @@ impl ScuttlebuttState {
             .iter()
             .filter(|(node, _)| *node != self.local_id)
             .any(|(node, kvs)| match self.entries.get(node) {
-                // An unknown node only matters if it has entries we could pull.
-                None => !kvs.is_empty(),
-                Some(ours) => kvs
-                    .iter()
-                    .any(|(key, ver)| ours.get(key).is_none_or(|(_, v)| *ver > *v)),
+                // An unknown node only matters if it has entries we could pull
+                // (and would accept: not tombstoned stale state).
+                None => kvs.iter().any(|(_, ver)| self.accepts(node, *ver)),
+                Some(ours) => kvs.iter().any(|(key, ver)| {
+                    self.accepts(node, *ver) && ours.get(key).is_none_or(|(_, v)| *ver > *v)
+                }),
             })
     }
 
@@ -151,11 +175,20 @@ impl ScuttlebuttState {
         deltas: &[(NodeId, String, Vec<u8>, u64)],
     ) -> Vec<NodeId> {
         let mut changed = Vec::new();
+        let mut revived = Vec::new();
 
         for (node, key, value, version) in deltas {
             // Never overwrite our own namespace from external deltas
             if *node == self.local_id {
                 continue;
+            }
+            // Stale state about a node we forgot (e.g. gossip from a peer that
+            // missed its Leave) must not resurrect it.
+            if !self.accepts(node, *version) {
+                continue;
+            }
+            if self.tombstones.contains_key(node) && !revived.contains(node) {
+                revived.push(*node);
             }
 
             let ns = self.entries.entry(*node).or_default();
@@ -167,8 +200,41 @@ impl ScuttlebuttState {
                 }
             }
         }
+        // Checked against the tombstone for the whole batch, then lifted.
+        for node in revived {
+            self.tombstones.remove(&node);
+        }
 
         changed
+    }
+
+    /// Whether a delta / digest entry about `node` at `version` may be taken.
+    fn accepts(&self, node: &NodeId, version: u64) -> bool {
+        self.tombstones.get(node).is_none_or(|t| version > t.floor)
+    }
+
+    /// Drop everything held for `node` and, until `until`, reject state about
+    /// it that doesn't supersede what was dropped (see [`Forget`]).
+    pub fn forget(&mut self, node: &NodeId, reason: Forget, until: Instant) {
+        if *node == self.local_id {
+            return;
+        }
+        let Some(kvs) = self.entries.remove(node) else {
+            return;
+        };
+        let Some(max) = kvs.values().map(|(_, v)| *v).max() else {
+            return;
+        };
+        let floor = match reason {
+            Forget::Left => ((generation_of(max) + 1) << GENERATION_SHIFT) - 1,
+            Forget::Died => max,
+        };
+        self.tombstones.insert(*node, Tombstone { floor, until });
+    }
+
+    /// Lift tombstones whose time is up.
+    pub fn expire_tombstones(&mut self, now: Instant) {
+        self.tombstones.retain(|_, t| t.until > now);
     }
 
     /// Get all known node IDs (including self).
@@ -470,6 +536,94 @@ mod tests {
         assert_eq!(a.get(&id_b, "nick").unwrap().0, b"bob2");
         assert_eq!(generation_of(a.get(&id_b, "heartbeat").unwrap().1), 1_001);
         assert!(!a.is_behind(&b_new.build_digest()));
+    }
+
+    fn later() -> Instant {
+        Instant::now() + std::time::Duration::from_secs(60)
+    }
+
+    #[test]
+    fn forget_left_ignores_stale_gossip_until_new_generation() {
+        let (id_a, id_b, id_c) = (nid(), nid(), nid());
+        let mut a = ScuttlebuttState::new(id_a);
+        let mut c = ScuttlebuttState::new(id_c);
+        let mut b = ScuttlebuttState::with_generation(id_b, 5);
+        b.bump_heartbeat();
+        a.apply_deltas(&b.apply_digest(&a.build_digest()));
+        // C missed B's last heartbeats... and then B's Leave.
+        b.bump_heartbeat();
+        c.apply_deltas(&b.apply_digest(&c.build_digest()));
+
+        a.forget(&id_b, Forget::Left, later());
+        assert!(!a.contains_node(&id_b));
+        // C's (newer, same-generation) state about B is not taken, and C's
+        // digest doesn't make A ask for it.
+        assert!(!a.is_behind(&c.build_digest()));
+        assert!(a.apply_deltas(&c.apply_digest(&a.build_digest())).is_empty());
+        assert!(!a.contains_node(&id_b));
+
+        // B restarts: a later generation is accepted and lifts the tombstone.
+        let mut b2 = ScuttlebuttState::with_generation(id_b, 6);
+        b2.bump_heartbeat();
+        assert!(a.is_behind(&b2.build_digest()));
+        assert_eq!(a.apply_deltas(&b2.apply_digest(&a.build_digest())), vec![id_b]);
+        assert!(a.contains_node(&id_b));
+    }
+
+    #[test]
+    fn forget_died_takes_back_a_newer_heartbeat() {
+        let (id_a, id_b) = (nid(), nid());
+        let mut a = ScuttlebuttState::new(id_a);
+        let mut b = ScuttlebuttState::with_generation(id_b, 5);
+        b.bump_heartbeat();
+        a.apply_deltas(&b.apply_digest(&a.build_digest()));
+        let held = a.get(&id_b, "heartbeat").unwrap().1;
+
+        a.forget(&id_b, Forget::Died, later());
+        assert!(a.apply_deltas(&[(id_b, "heartbeat".into(), Vec::new(), held)]).is_empty());
+        assert_eq!(
+            a.apply_deltas(&[(id_b, "heartbeat".into(), Vec::new(), held + 1)]),
+            vec![id_b]
+        );
+    }
+
+    #[test]
+    fn tombstones_expire() {
+        let (id_a, id_b) = (nid(), nid());
+        let mut a = ScuttlebuttState::new(id_a);
+        a.apply_deltas(&[(id_b, "heartbeat".into(), Vec::new(), 3)]);
+        let now = Instant::now();
+        a.forget(&id_b, Forget::Left, now + std::time::Duration::from_secs(1));
+        a.expire_tombstones(now);
+        assert!(a.apply_deltas(&[(id_b, "heartbeat".into(), Vec::new(), 3)]).is_empty());
+        a.expire_tombstones(now + std::time::Duration::from_secs(2));
+        assert_eq!(a.apply_deltas(&[(id_b, "heartbeat".into(), Vec::new(), 3)]), vec![id_b]);
+    }
+
+    #[test]
+    fn digest_exchange_stays_bounded_with_tombstones() {
+        // A forgot B; C still gossips B. Rounds either way stay at one digest.
+        let (id_a, id_b, id_c) = (nid(), nid(), nid());
+        let mut a = ScuttlebuttState::new(id_a);
+        let mut c = ScuttlebuttState::new(id_c);
+        a.bump_heartbeat();
+        c.bump_heartbeat();
+        let b_delta = [(id_b, "heartbeat".to_string(), Vec::new(), 7)];
+        a.apply_deltas(&b_delta);
+        c.apply_deltas(&b_delta);
+        assert!(digests_in_one_round(&mut a, &mut c) <= 2);
+
+        a.forget(&id_b, Forget::Left, later());
+        for _ in 0..5 {
+            a.bump_heartbeat();
+            c.bump_heartbeat();
+            assert!(digests_in_one_round(&mut a, &mut c) <= 2);
+            assert!(digests_in_one_round(&mut c, &mut a) <= 2);
+            assert!(!a.contains_node(&id_b));
+        }
+        // In sync apart from the tombstoned node: a single digest, no reply.
+        assert_eq!(digests_in_one_round(&mut a, &mut c), 1);
+        assert_eq!(digests_in_one_round(&mut c, &mut a), 1);
     }
 
     #[test]

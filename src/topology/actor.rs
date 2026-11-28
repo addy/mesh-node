@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
+use std::time::Duration;
+
 use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::config::MeshConfig;
@@ -9,6 +12,7 @@ use crate::identity::{NodeId, NodeInfo};
 use crate::membership::actor::MembershipQuery;
 use crate::protocol::messages::Message;
 use crate::router::InboundMessage;
+use crate::topology::departed::{leave_tombstone_ttl, DepartedPeers};
 use crate::topology::graph::TopologyGraph;
 use crate::transport::iroh::IrohTransport;
 
@@ -38,10 +42,13 @@ pub struct TopologyActor {
     mut_event_rx: broadcast::Receiver<MeshEvent>,
     membership_query_tx: Option<mpsc::Sender<MembershipQuery>>,
     require_invitation: bool,
+    /// Peers that announced Leave: not redialled while their tombstone lasts.
+    departed: DepartedPeers,
+    leave_ttl: Duration,
+    shutdown: CancellationToken,
 }
 
 impl TopologyActor {
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         our_id: NodeId,
@@ -56,10 +63,13 @@ impl TopologyActor {
         alive_query_tx: mpsc::Sender<AliveQuery>,
         membership_query_tx: Option<mpsc::Sender<MembershipQuery>>,
         require_invitation: bool,
+        departed: DepartedPeers,
+        shutdown: CancellationToken,
     ) -> Self {
         let mut_event_rx = event_tx.subscribe();
         let mut graph = TopologyGraph::new(config.min_degree, config.max_degree);
         graph.add_node(our_id);
+        let leave_ttl = leave_tombstone_ttl(&config);
 
         Self {
             our_id,
@@ -76,6 +86,9 @@ impl TopologyActor {
             mut_event_rx,
             membership_query_tx,
             require_invitation,
+            departed,
+            leave_ttl,
+            shutdown,
         }
     }
 
@@ -86,8 +99,10 @@ impl TopologyActor {
 
         loop {
             tokio::select! {
-                Some((_, msg)) = self.msg_rx.recv() => {
-                    self.handle_message(msg).await;
+                _ = self.shutdown.cancelled() => break,
+
+                Some((from, msg)) = self.msg_rx.recv() => {
+                    self.handle_message(from, msg).await;
                 }
 
                 Some(cmd) = self.cmd_rx.recv() => {
@@ -111,7 +126,7 @@ impl TopologyActor {
         }
     }
 
-    async fn handle_message(&mut self, msg: Message) {
+    async fn handle_message(&mut self, sender: NodeId, msg: Message) {
         match msg {
             Message::ConnectRequest { from } => {
                 debug!("ConnectRequest from {}", from.id);
@@ -146,6 +161,8 @@ impl TopologyActor {
 
                     self.graph.add_node(from.id);
                     self.graph.add_edge(self.our_id, from.id);
+                    // It dialled us, so it's back (e.g. restarted).
+                    self.departed.clear(&from.id);
 
                     info!("Accepted connection from {}", from.id);
                     let _ = self.event_tx.send(MeshEvent::NodeJoined(from.id));
@@ -162,6 +179,7 @@ impl TopologyActor {
 
             Message::ConnectAccept { from } => {
                 debug!("ConnectAccept from {}", from.id);
+                self.departed.clear(&from.id);
                 self.graph.add_node(from.id);
                 self.graph.add_edge(self.our_id, from.id);
                 let _ = self.event_tx.send(MeshEvent::NodeJoined(from.id));
@@ -173,8 +191,11 @@ impl TopologyActor {
                 self.tcp.disconnect(&from).await;
             }
 
-            Message::Leave { id } => {
+            // Only the node itself can announce its leave.
+            Message::Leave { id } if id == sender => {
                 info!("Node {id} is leaving");
+                // Mark it first: the rebalance below must not redial it.
+                self.departed.mark(id);
                 self.graph.remove_node(&id);
                 self.tcp.disconnect(&id).await;
                 let _ = self.event_tx.send(MeshEvent::NodeLeft(id));
@@ -284,6 +305,7 @@ impl TopologyActor {
             let mut candidates: Vec<NodeInfo> = alive_members
                 .into_iter()
                 .filter(|m| m.id != self.our_id && !self.graph.has_edge(&self.our_id, &m.id))
+                .filter(|m| !self.departed.left_within(&m.id, self.leave_ttl))
                 .collect();
 
             // Prioritize under-connected peers

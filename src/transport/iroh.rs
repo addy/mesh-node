@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -94,6 +94,8 @@ pub struct IrohTransport {
     incoming_tx: mpsc::Sender<(NodeId, Message)>,
     connect_timeout: Duration,
     relay_disabled: bool,
+    /// Set by [`begin_close`](Self::begin_close): no new dials or accepts.
+    closing: Arc<AtomicBool>,
 }
 
 impl IrohTransport {
@@ -206,11 +208,13 @@ impl IrohTransport {
         };
 
         let connections: Connections = Arc::new(Mutex::new(HashMap::new()));
+        let closing = Arc::new(AtomicBool::new(false));
 
         let proto = MeshProto {
             connections: connections.clone(),
             incoming_tx: incoming_tx.clone(),
             disconnect_tx,
+            closing: closing.clone(),
         };
         let router = Router::builder(endpoint.clone())
             .accept(MESH_ALPN, proto)
@@ -226,7 +230,15 @@ impl IrohTransport {
             incoming_tx,
             connect_timeout,
             relay_disabled,
+            closing,
         })
+    }
+
+    /// Stop making and accepting connections (existing links stay up). The
+    /// first step of a graceful shutdown, before Leave is sent, so a leaving
+    /// node neither redials peers nor takes their redials.
+    pub fn begin_close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
     }
 
     /// This node's id (its iroh `EndpointId` / ed25519 public key).
@@ -286,6 +298,9 @@ impl IrohTransport {
         disconnect_tx: mpsc::Sender<NodeId>,
     ) -> Result<PeerSender> {
         let peer = NodeId(addr.id);
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(MeshError::Transport("shutting down".into()));
+        }
         let conn = tokio::time::timeout(self.connect_timeout, self.endpoint.connect(addr, MESH_ALPN))
             .await
             .map_err(|_| MeshError::Transport("connect timed out".into()))?
@@ -363,6 +378,7 @@ struct MeshProto {
     connections: Connections,
     incoming_tx: mpsc::Sender<(NodeId, Message)>,
     disconnect_tx: mpsc::Sender<NodeId>,
+    closing: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for MeshProto {
@@ -375,6 +391,11 @@ impl ProtocolHandler for MeshProto {
     async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
         // The remote id is authenticated by the QUIC/TLS handshake.
         let peer = NodeId(conn.remote_id());
+        if self.closing.load(Ordering::SeqCst) {
+            debug!("refusing connection from {peer}: shutting down");
+            conn.close(VarInt::from_u32(0), b"shutting down");
+            return Ok(());
+        }
         // accept_bi() resolves once the dialer writes its first frame.
         let (send, recv) = conn.accept_bi().await?;
         debug!("accepted connection from {peer}");
