@@ -757,9 +757,14 @@ async fn port_only_bind_uses_port_on_both_families() {
 /// A free UDP port on both 0.0.0.0 and [::] (None if this host has no IPv6).
 fn free_dual_port() -> Option<u16> {
     for _ in 0..20 {
-        let v4 = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        let port = v4.local_addr().unwrap().port();
-        if std::net::UdpSocket::bind(("::", port)).is_ok() {
+        // Release the v4 probe before trying v6: a std v6 socket is dual-stack
+        // on Linux and would collide with it.
+        let port = {
+            let v4 = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            v4.local_addr().unwrap().port()
+        };
+        let v4_free = std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok();
+        if v4_free && std::net::UdpSocket::bind(("::", port)).is_ok() {
             return Some(port);
         }
     }
