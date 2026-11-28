@@ -388,8 +388,30 @@ impl MeshNode {
     }
 
     /// Subscribe to mesh events.
+    ///
+    /// Events emitted before the call are not replayed. In particular,
+    /// [`start`](Self::start) can block for `startup_readiness_timeout`, and peers
+    /// that join meanwhile emit their `NodeJoined` with no subscriber. Use
+    /// [`subscribe_with_members`](Self::subscribe_with_members) to also learn
+    /// about them.
     pub fn subscribe(&self) -> broadcast::Receiver<MeshEvent> {
         self.event_tx.subscribe()
+    }
+
+    /// Subscribe to mesh events, then snapshot the current members.
+    ///
+    /// Subscribing first closes the gap: a member either is in the snapshot or
+    /// joins later and shows up on the receiver (possibly both, so callers
+    /// should dedupe). Callers treat each snapshot member as joined.
+    pub async fn subscribe_with_members(
+        &self,
+    ) -> (
+        broadcast::Receiver<MeshEvent>,
+        Vec<crate::membership::actor::MemberInfo>,
+    ) {
+        let rx = self.event_tx.subscribe();
+        let members = self.members().await;
+        (rx, members)
     }
 
     /// Get list of directly connected peer IDs.

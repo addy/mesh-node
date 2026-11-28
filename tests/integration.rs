@@ -833,3 +833,45 @@ async fn port_only_v6_bind_keeps_ipv4_ephemeral_when_v4_port_taken() {
     node.shutdown().await.unwrap();
     drop(holder);
 }
+
+/// Peers that join while `start()` is still blocked on its readiness wait emit
+/// their NodeJoined before any caller can subscribe. `subscribe_with_members`
+/// subscribes first and then snapshots the members, so nothing falls in the gap,
+/// and the first member can drive the usual join-time history sync.
+#[tokio::test]
+async fn late_subscriber_learns_peers_joined_during_start() {
+    let node_a = MeshNode::start(test_config()).await.unwrap();
+    node_a.send_chat(b"sent before B started").await.unwrap();
+
+    // min_degree 2 with a single peer: start() blocks for the whole readiness
+    // timeout, and B's join of A happens inside it.
+    let node_b = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        min_degree: 2,
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let a_id = node_a.id();
+
+    let (_events, members) = node_b.subscribe_with_members().await;
+    let ids: Vec<NodeId> = members.iter().map(|m| m.node_id).collect();
+    assert_eq!(ids, vec![a_id], "snapshot must list the peer that joined during start");
+
+    // First join -> history sync, as the bins do.
+    node_b.sync_chat_from(ids[0], 0).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut history = Vec::new();
+    while Instant::now() < deadline {
+        history = node_b.chat_history(0).await;
+        if !history.is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(history.len(), 1, "B should have synced A's history");
+    assert_eq!(history[0].plaintext, b"sent before B started");
+
+    node_b.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+}

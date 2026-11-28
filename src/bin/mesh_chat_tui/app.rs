@@ -304,8 +304,18 @@ impl App {
 
         self.relay_label = describe_home_relay(node.home_relay().as_ref(), &relay_mode);
         self.relay_mode = Some(relay_mode);
-        let rx = node.subscribe();
+        // Subscribe, then snapshot: peers that joined while start() was blocked
+        // on its readiness wait emitted their NodeJoined before we subscribed.
+        let (rx, members) = node.subscribe_with_members().await;
         self.node = Some(node);
+        self.members = members;
+        let joined: Vec<NodeId> = self.members.iter().map(|m| m.node_id).collect();
+        for id in joined {
+            if self.mark_joined(id) {
+                let nick = self.nick_for_node(id);
+                self.push_system_msg(format!("{nick} joined"));
+            }
+        }
         self.set_status("Connected to mesh".into());
         Ok(rx)
     }
@@ -403,20 +413,16 @@ impl App {
                 }
             }
             MeshEvent::NodeJoined(id) => {
-                if self.seen_nodes.insert(id) {
+                if !self.seen_nodes.contains(&id) {
                     self.pending_actions.push(Action::RefreshMembers);
                     // Delay nick resolution to let gossip propagate
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     if let Some(node) = &self.node {
                         self.members = node.members().await;
                     }
-                    let nick = self.nick_for_node(id);
-                    self.push_system_msg(format!("{nick} joined"));
-
-                    // Auto-sync history from the first peer we see
-                    if !self.has_synced_history {
-                        self.has_synced_history = true;
-                        self.pending_actions.push(Action::SyncHistory(id));
+                    if self.mark_joined(id) {
+                        let nick = self.nick_for_node(id);
+                        self.push_system_msg(format!("{nick} joined"));
                     }
                 }
             }
@@ -759,6 +765,20 @@ impl App {
         });
     }
 
+    /// Record `id` as joined; `false` if it was already seen. The first member
+    /// ever seen (from the startup snapshot or a NodeJoined) queues the
+    /// auto history sync.
+    fn mark_joined(&mut self, id: NodeId) -> bool {
+        if !self.seen_nodes.insert(id) {
+            return false;
+        }
+        if !self.has_synced_history {
+            self.has_synced_history = true;
+            self.pending_actions.push(Action::SyncHistory(id));
+        }
+        true
+    }
+
     fn set_status(&mut self, msg: String) {
         self.status = Some((msg, Instant::now()));
     }
@@ -822,6 +842,26 @@ mod tests {
             done = app.setup_submit(line.to_string());
         }
         done
+    }
+
+    #[test]
+    fn startup_snapshot_member_counts_as_first_join() {
+        let mut app = App::new();
+        let (a, b) = (NodeId::random(), NodeId::random());
+        // Snapshot member: joined once, and it drives the history sync.
+        assert!(app.mark_joined(a));
+        // A later NodeJoined for the same peer, and another peer: no second sync.
+        assert!(!app.mark_joined(a));
+        assert!(app.mark_joined(b));
+        let syncs: Vec<NodeId> = app
+            .pending_actions
+            .iter()
+            .filter_map(|act| match act {
+                Action::SyncHistory(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(syncs, vec![a]);
     }
 
     #[test]

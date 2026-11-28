@@ -101,6 +101,9 @@ async fn main() -> anyhow::Result<()> {
 
     eprintln!("Starting mesh-chat...");
     let node = MeshNode::start(config).await?;
+    // Subscribe right away, then snapshot: peers that joined while start() was
+    // blocked on its readiness wait emitted NodeJoined before anyone listened.
+    let (mut events, initial_members) = node.subscribe_with_members().await;
     node.set_nick(&args.nick).await?;
     let home_relay = node.wait_home_relay(Duration::from_secs(5)).await;
 
@@ -126,7 +129,6 @@ async fn main() -> anyhow::Result<()> {
     eprintln!("  <anything else>        - Broadcast to all");
     eprintln!();
 
-    let mut events = node.subscribe();
     let stdin = BufReader::new(tokio::io::stdin());
     let mut lines = stdin.lines();
     let mut stdin_open = true;
@@ -137,6 +139,21 @@ async fn main() -> anyhow::Result<()> {
     // Track seen nodes to avoid join spam
     let mut seen_nodes = std::collections::HashSet::new();
     let mut has_synced_history = false;
+
+    // Members already present count as joined (same path as NodeJoined, minus
+    // the nick-propagation delay: the snapshot already carries what we know).
+    for m in &initial_members {
+        if seen_nodes.insert(m.node_id) {
+            let nick = m.nick.clone().unwrap_or_else(|| format!("{}", m.node_id));
+            eprintln!("* {nick} joined");
+            if !has_synced_history {
+                has_synced_history = true;
+                if let Err(e) = node.sync_chat_from(m.node_id, 0).await {
+                    eprintln!("(history sync failed: {e})");
+                }
+            }
+        }
+    }
 
     loop {
         tokio::select! {
