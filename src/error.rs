@@ -15,6 +15,8 @@ pub enum MeshError {
     ActorStopped,
     /// Invalid user-supplied configuration (relay / discovery settings, ...).
     Config(String),
+    /// Caller lacks trust authority for the requested action (e.g. invite/revoke).
+    Unauthorized(String),
 }
 
 impl fmt::Display for MeshError {
@@ -31,6 +33,7 @@ impl fmt::Display for MeshError {
             Self::Shutdown => write!(f, "Node is shutting down"),
             Self::ActorStopped => write!(f, "Actor has stopped"),
             Self::Config(e) => write!(f, "Config error: {e}"),
+            Self::Unauthorized(e) => write!(f, "Unauthorized: {e}"),
         }
     }
 }

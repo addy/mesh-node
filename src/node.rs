@@ -14,12 +14,12 @@ use crate::discovery::actor::{DiscoveryActor, DiscoveryCommand};
 use crate::error::Result;
 use crate::event::MeshEvent;
 use crate::identity::{NodeId, NodeInfo};
-use crate::invitation;
+use crate::invitation::{self, Role};
 use crate::membership::actor::{MembershipActor, MembershipQuery};
-use crate::plumtree::actor::{PlumtreeActor, PlumtreeCommand};
+use crate::plumtree::actor::{PlumtreeActor, PlumtreeCommand, PlumtreeControl};
 use crate::protocol::messages::Message;
 use crate::router::MessageRouter;
-use crate::topology::actor::{TopologyActor, TopologyCommand};
+use crate::topology::actor::{TopologyActor, TopologyCommand, TopologyControl};
 use crate::topology::departed::DepartedPeers;
 use crate::transport::iroh::IrohTransport;
 use iroh::SecretKey;
@@ -29,6 +29,7 @@ pub struct MeshNode {
     id: NodeId,
     info: NodeInfo,
     keypair: Keypair,
+    mesh_id: [u8; 32],
     tcp: Arc<IrohTransport>,
     event_tx: broadcast::Sender<MeshEvent>,
     topology_cmd_tx: mpsc::Sender<TopologyCommand>,
@@ -62,6 +63,7 @@ impl MeshNode {
         raw_secret.zeroize();
         let id = NodeId(secret_key.public());
         let info = NodeInfo { id };
+        let mesh_id = config.mesh_id();
         info!("Starting mesh node {id}");
 
         // ── Event bus + cross-cutting channels ───────────────────────
@@ -78,11 +80,16 @@ impl MeshNode {
         let (membership_msg_tx, membership_msg_rx) = mpsc::channel(256);
         let (plumtree_msg_tx, plumtree_msg_rx) = mpsc::channel(256);
         let (topology_msg_tx, topology_msg_rx) = mpsc::channel(256);
+        let (direct_msg_tx, direct_msg_rx) = mpsc::channel(256);
 
         let (topology_cmd_tx, topology_cmd_rx) = mpsc::channel(16);
         let (plumtree_cmd_tx, plumtree_cmd_rx) = mpsc::channel(16);
         let (discovery_cmd_tx, discovery_cmd_rx) = mpsc::channel(16);
         let (chat_cmd_tx, chat_cmd_rx) = mpsc::channel(16);
+
+        // Dedicated non-lossy internal control channels (SEC-19)
+        let (topology_ctrl_tx, topology_ctrl_rx) = mpsc::channel::<TopologyControl>(256);
+        let (plumtree_ctrl_tx, plumtree_ctrl_rx) = mpsc::channel::<PlumtreeControl>(256);
 
         // Inter-actor query channels
         let (alive_query_tx, alive_query_rx) = mpsc::channel(16);
@@ -97,6 +104,7 @@ impl MeshNode {
             membership_msg_tx,
             plumtree_msg_tx,
             topology_msg_tx,
+            direct_msg_tx,
             tcp.clone(),
         );
         actors.push(router.spawn(incoming_rx, shutdown.clone()));
@@ -108,8 +116,10 @@ impl MeshNode {
             config.clone(),
             tcp.clone(),
             event_tx.clone(),
+            plumtree_ctrl_tx.clone(),
             topology_msg_rx,
             topology_cmd_rx,
+            topology_ctrl_rx,
             disconnect_rx,
             disconnect_tx.clone(),
             alive_query_tx,
@@ -124,9 +134,12 @@ impl MeshNode {
         let membership_actor = MembershipActor::new(
             id,
             info.clone(),
+            keypair.clone(),
             config.clone(),
             tcp.clone(),
             event_tx.clone(),
+            topology_ctrl_tx,
+            plumtree_ctrl_tx,
             membership_msg_rx,
             alive_query_rx,
             membership_query_rx,
@@ -142,6 +155,7 @@ impl MeshNode {
             event_tx.clone(),
             plumtree_msg_rx,
             plumtree_cmd_rx,
+            plumtree_ctrl_rx,
             shutdown.clone(),
         );
         actors.push(tokio::spawn(plumtree_actor.run()));
@@ -153,6 +167,7 @@ impl MeshNode {
             plumtree_cmd_tx.clone(),
             membership_query_tx.clone(),
             event_tx.clone(),
+            direct_msg_rx,
             chat_cmd_rx,
             shutdown.clone(),
         );
@@ -207,6 +222,7 @@ impl MeshNode {
             id,
             info,
             keypair,
+            mesh_id,
             tcp,
             event_tx,
             topology_cmd_tx,
@@ -349,25 +365,35 @@ impl MeshNode {
         Ok(())
     }
 
-    /// Invite a node (by pub_key) to join the mesh, and actively dial it so
-    /// LAN and WAN joiners connect immediately without waiting on backoff.
-    pub async fn invite(&self, invitee_pub_key: [u8; 32]) -> Result<()> {
-        let inv = invitation::create_invitation(&self.keypair, invitee_pub_key);
-        let key = invitation::scuttlebutt_key(&invitee_pub_key);
-        let value = bincode::serialize(&inv).map_err(crate::error::MeshError::Codec)?;
+    /// Invite a node (by pub_key) with an explicit [`Role`] and optional expiration
+    /// timestamp (Unix ms), storing the signed [`Invitation`] in the durable trust
+    /// store and actively dialling the invitee.
+    pub async fn invite_with_role(
+        &self,
+        invitee_pub_key: [u8; 32],
+        role: Role,
+        expires_at_ms: Option<u64>,
+    ) -> Result<()> {
+        let inv = invitation::create_invitation(
+            &self.keypair,
+            self.mesh_id,
+            invitee_pub_key,
+            role,
+            invitation::now_ms(),
+            expires_at_ms,
+        );
 
         let (reply_tx, reply_rx) = oneshot::channel();
         self.membership_query_tx
-            .send(MembershipQuery::SetLocal {
-                key,
-                value,
+            .send(MembershipQuery::Invite {
+                invitation: inv,
                 reply: reply_tx,
             })
             .await
             .map_err(|_| crate::error::MeshError::ActorStopped)?;
         reply_rx
             .await
-            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+            .map_err(|_| crate::error::MeshError::ActorStopped)??;
 
         if let Ok(endpoint_id) = iroh::EndpointId::from_bytes(&invitee_pub_key) {
             let peer = NodeId(endpoint_id);
@@ -380,29 +406,39 @@ impl MeshNode {
         Ok(())
     }
 
-    /// Revoke a node's key, preventing it from connecting to the mesh.
+    /// Invite a node (by pub_key) as a [`Role::Member`] with no expiration, and
+    /// actively dial it so LAN and WAN joiners connect immediately without
+    /// waiting on backoff.
+    pub async fn invite(&self, invitee_pub_key: [u8; 32]) -> Result<()> {
+        self.invite_with_role(invitee_pub_key, Role::Member, None)
+            .await
+    }
+
+    /// Revoke a node's key, immediately disconnecting it across the mesh and
+    /// recording the signed [`Revocation`] in the durable trust store.
     pub async fn revoke(&self, revoked_pub_key: [u8; 32]) -> Result<()> {
-        let rev = invitation::create_revocation(&self.keypair, revoked_pub_key);
-        let key = invitation::scuttlebutt_revoke_key(&revoked_pub_key);
-        let value =
-            bincode::serialize(&rev).map_err(crate::error::MeshError::Codec)?;
+        let rev = invitation::create_revocation(
+            &self.keypair,
+            self.mesh_id,
+            revoked_pub_key,
+            invitation::now_ms(),
+        );
 
         let (reply_tx, reply_rx) = oneshot::channel();
         self.membership_query_tx
-            .send(MembershipQuery::SetLocal {
-                key,
-                value,
+            .send(MembershipQuery::Revoke {
+                revocation: rev,
                 reply: reply_tx,
             })
             .await
             .map_err(|_| crate::error::MeshError::ActorStopped)?;
         reply_rx
             .await
-            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+            .map_err(|_| crate::error::MeshError::ActorStopped)??;
         Ok(())
     }
 
-    /// Set this node's display nickname (propagated via Scuttlebutt).
+    /// Set this node's display nickname (propagated via signed Scuttlebutt).
     pub async fn set_nick(&self, nick: &str) -> Result<()> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.membership_query_tx
@@ -415,7 +451,7 @@ impl MeshNode {
             .map_err(|_| crate::error::MeshError::ActorStopped)?;
         reply_rx
             .await
-            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+            .map_err(|_| crate::error::MeshError::ActorStopped)??;
         Ok(())
     }
 

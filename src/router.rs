@@ -5,7 +5,7 @@ use tracing::warn;
 
 use crate::identity::NodeId;
 use crate::protocol::messages::Message;
-use crate::transport::iroh::IrohTransport;
+use crate::transport::iroh::{IrohTransport, TransportFrame};
 
 /// Inbound message from a QUIC connection: (authenticated_sender_node_id, message).
 pub type InboundMessage = (NodeId, Message);
@@ -19,8 +19,9 @@ fn wire_sender(msg: &Message) -> NodeId {
         | Message::IHave { from, .. }
         | Message::Graft { from, .. }
         | Message::Prune { from }
+        | Message::Direct { from, .. }
         | Message::ConnectReject { from, .. } => *from,
-        Message::ConnectRequest { from } | Message::ConnectAccept { from } => from.id,
+        Message::ConnectRequest { from, .. } | Message::ConnectAccept { from } => from.id,
         Message::Leave { id } => *id,
     }
 }
@@ -29,11 +30,11 @@ fn wire_sender(msg: &Message) -> NodeId {
 /// before demuxing inbound messages to actor channels.
 ///
 /// Uses `try_send` (non-blocking) so a slow actor doesn't block transport reads.
-/// All protocols are designed to tolerate message loss.
 pub struct MessageRouter {
     membership_tx: mpsc::Sender<InboundMessage>,
     plumtree_tx: mpsc::Sender<InboundMessage>,
     topology_tx: mpsc::Sender<InboundMessage>,
+    direct_tx: mpsc::Sender<(NodeId, Vec<u8>)>,
     transport: Arc<IrohTransport>,
 }
 
@@ -42,12 +43,14 @@ impl MessageRouter {
         membership_tx: mpsc::Sender<InboundMessage>,
         plumtree_tx: mpsc::Sender<InboundMessage>,
         topology_tx: mpsc::Sender<InboundMessage>,
+        direct_tx: mpsc::Sender<(NodeId, Vec<u8>)>,
         transport: Arc<IrohTransport>,
     ) -> Self {
         Self {
             membership_tx,
             plumtree_tx,
             topology_tx,
+            direct_tx,
             transport,
         }
     }
@@ -56,6 +59,14 @@ impl MessageRouter {
     /// authentication (`wire_from == sender`) and admission status.
     pub async fn route(&self, sender: NodeId, msg: Message) {
         let admitted = self.transport.is_admitted(&sender).await;
+        self.route_with_admission(sender, msg, admitted);
+    }
+
+    /// Route a transport frame using the admission snapshot taken at read time
+    /// (preventing a race where a peer's final `Leave` is dropped when EOF
+    /// removes the connection entry before the router wakes up).
+    pub async fn route_frame(&self, sender: NodeId, msg: Message, admitted_at_read: bool) {
+        let admitted = admitted_at_read || self.transport.is_admitted(&sender).await;
         self.route_with_admission(sender, msg, admitted);
     }
 
@@ -79,7 +90,7 @@ impl MessageRouter {
             return;
         }
 
-        match &msg {
+        match msg {
             Message::ScuttlebuttDigest { .. } | Message::ScuttlebuttDelta { .. } => {
                 if self.membership_tx.try_send((sender, msg)).is_err() {
                     warn!("Membership actor channel full, dropping message from {sender}");
@@ -92,6 +103,12 @@ impl MessageRouter {
             | Message::Prune { .. } => {
                 if self.plumtree_tx.try_send((sender, msg)).is_err() {
                     warn!("Plumtree actor channel full, dropping message from {sender}");
+                }
+            }
+
+            Message::Direct { payload, .. } => {
+                if self.direct_tx.try_send((sender, payload)).is_err() {
+                    warn!("Direct message channel full, dropping message from {sender}");
                 }
             }
 
@@ -119,7 +136,7 @@ impl MessageRouter {
     /// Exits promptly on `shutdown` so `Arc<IrohTransport>` is dropped cleanly.
     pub fn spawn(
         self,
-        mut incoming_rx: mpsc::Receiver<InboundMessage>,
+        mut incoming_rx: mpsc::Receiver<TransportFrame>,
         shutdown: tokio_util::sync::CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
@@ -127,7 +144,9 @@ impl MessageRouter {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     maybe = incoming_rx.recv() => match maybe {
-                        Some((sender, msg)) => self.route(sender, msg).await,
+                        Some((sender, msg, admitted_at_read)) => {
+                            self.route_frame(sender, msg, admitted_at_read).await
+                        }
                         None => break,
                     }
                 }
@@ -140,7 +159,7 @@ impl MessageRouter {
 mod tests {
     use super::*;
     use crate::config::{AddressLookupMode, MeshConfig};
-    use crate::protocol::messages::MessageId;
+    use crate::protocol::messages::{MessageId, RejectReason};
     use iroh::{RelayMode, SecretKey};
 
     fn nid() -> NodeId {
@@ -170,8 +189,15 @@ mod tests {
         let (membership_tx, mut membership_rx) = mpsc::channel(16);
         let (plumtree_tx, _plumtree_rx) = mpsc::channel(16);
         let (topology_tx, _topology_rx) = mpsc::channel(16);
+        let (direct_tx, _direct_rx) = mpsc::channel(16);
 
-        let router = MessageRouter::new(membership_tx, plumtree_tx, topology_tx, transport.clone());
+        let router = MessageRouter::new(
+            membership_tx,
+            plumtree_tx,
+            topology_tx,
+            direct_tx,
+            transport.clone(),
+        );
         let from = nid();
 
         // Unadmitted peer must be blocked from routing Scuttlebutt.
@@ -180,6 +206,7 @@ mod tests {
             Message::ScuttlebuttDigest {
                 from,
                 digests: vec![],
+                trust_ids: vec![],
             },
             false,
         );
@@ -191,6 +218,7 @@ mod tests {
             Message::ScuttlebuttDigest {
                 from,
                 digests: vec![],
+                trust_ids: vec![],
             },
             true,
         );
@@ -207,20 +235,29 @@ mod tests {
         let (membership_tx, _) = mpsc::channel(16);
         let (plumtree_tx, mut plumtree_rx) = mpsc::channel(16);
         let (topology_tx, _) = mpsc::channel(16);
+        let (direct_tx, _) = mpsc::channel(16);
 
-        let router = MessageRouter::new(membership_tx, plumtree_tx, topology_tx, transport.clone());
+        let router = MessageRouter::new(
+            membership_tx,
+            plumtree_tx,
+            topology_tx,
+            direct_tx,
+            transport.clone(),
+        );
         let from = nid();
 
         // Unadmitted peer blocked.
-        router.route(
-            from,
-            Message::Gossip {
-                message_id: MessageId::new(),
+        router
+            .route(
                 from,
-                origin: from,
-                payload: b"blocked".to_vec(),
-            },
-        ).await;
+                Message::Gossip {
+                    message_id: MessageId::new(),
+                    from,
+                    origin: from,
+                    payload: b"blocked".to_vec(),
+                },
+            )
+            .await;
         assert!(plumtree_rx.try_recv().is_err());
 
         // Admitted peer allowed.
@@ -241,13 +278,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn routes_direct_to_direct_channel_only_when_admitted() {
+        let transport = test_transport().await;
+        let (membership_tx, _) = mpsc::channel(16);
+        let (plumtree_tx, mut plumtree_rx) = mpsc::channel(16);
+        let (topology_tx, _) = mpsc::channel(16);
+        let (direct_tx, mut direct_rx) = mpsc::channel(16);
+
+        let router = MessageRouter::new(
+            membership_tx,
+            plumtree_tx,
+            topology_tx,
+            direct_tx,
+            transport.clone(),
+        );
+        let from = nid();
+
+        // Unadmitted peer blocked.
+        router.route_with_admission(
+            from,
+            Message::Direct {
+                from,
+                payload: b"nope".to_vec(),
+            },
+            false,
+        );
+        assert!(direct_rx.try_recv().is_err());
+
+        // Admitted peer goes to direct_rx and NEVER to plumtree_rx.
+        router.route_with_admission(
+            from,
+            Message::Direct {
+                from,
+                payload: b"secret".to_vec(),
+            },
+            true,
+        );
+        let (sender, payload) = direct_rx.try_recv().unwrap();
+        assert_eq!(sender, from);
+        assert_eq!(payload, b"secret");
+        assert!(plumtree_rx.try_recv().is_err());
+
+        transport.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn drops_spoofed_sender_across_all_variants() {
         let transport = test_transport().await;
         let (membership_tx, mut membership_rx) = mpsc::channel(16);
         let (plumtree_tx, mut plumtree_rx) = mpsc::channel(16);
         let (topology_tx, mut topology_rx) = mpsc::channel(16);
+        let (direct_tx, mut direct_rx) = mpsc::channel(16);
 
-        let router = MessageRouter::new(membership_tx, plumtree_tx, topology_tx, transport.clone());
+        let router = MessageRouter::new(
+            membership_tx,
+            plumtree_tx,
+            topology_tx,
+            direct_tx,
+            transport.clone(),
+        );
         let real_sender = nid();
         let spoofed = nid();
 
@@ -255,10 +344,12 @@ mod tests {
             Message::ScuttlebuttDigest {
                 from: spoofed,
                 digests: vec![],
+                trust_ids: vec![],
             },
             Message::ScuttlebuttDelta {
                 from: spoofed,
                 deltas: vec![],
+                trust_records: vec![],
             },
             Message::Gossip {
                 message_id: MessageId::new(),
@@ -275,15 +366,21 @@ mod tests {
                 from: spoofed,
             },
             Message::Prune { from: spoofed },
+            Message::Direct {
+                from: spoofed,
+                payload: b"x".to_vec(),
+            },
             Message::ConnectRequest {
                 from: crate::identity::NodeInfo { id: spoofed },
+                nick: None,
+                join_token: None,
             },
             Message::ConnectAccept {
                 from: crate::identity::NodeInfo { id: spoofed },
             },
             Message::ConnectReject {
                 from: spoofed,
-                reason: "spoof".into(),
+                reason: RejectReason::Other("spoof".into()),
             },
             Message::Leave { id: spoofed },
         ];
@@ -295,6 +392,7 @@ mod tests {
         assert!(membership_rx.try_recv().is_err());
         assert!(plumtree_rx.try_recv().is_err());
         assert!(topology_rx.try_recv().is_err());
+        assert!(direct_rx.try_recv().is_err());
 
         transport.shutdown().await;
     }
@@ -305,8 +403,15 @@ mod tests {
         let (membership_tx, _) = mpsc::channel(16);
         let (plumtree_tx, mut plumtree_rx) = mpsc::channel(16);
         let (topology_tx, _) = mpsc::channel(16);
+        let (direct_tx, _) = mpsc::channel(16);
 
-        let router = MessageRouter::new(membership_tx, plumtree_tx, topology_tx, transport.clone());
+        let router = MessageRouter::new(
+            membership_tx,
+            plumtree_tx,
+            topology_tx,
+            direct_tx,
+            transport.clone(),
+        );
         let from = nid();
 
         router.route_with_admission(
@@ -317,7 +422,10 @@ mod tests {
             },
             true,
         );
-        assert!(matches!(plumtree_rx.try_recv().unwrap().1, Message::IHave { .. }));
+        assert!(matches!(
+            plumtree_rx.try_recv().unwrap().1,
+            Message::IHave { .. }
+        ));
 
         router.route_with_admission(
             from,
@@ -327,10 +435,16 @@ mod tests {
             },
             true,
         );
-        assert!(matches!(plumtree_rx.try_recv().unwrap().1, Message::Graft { .. }));
+        assert!(matches!(
+            plumtree_rx.try_recv().unwrap().1,
+            Message::Graft { .. }
+        ));
 
         router.route_with_admission(from, Message::Prune { from }, true);
-        assert!(matches!(plumtree_rx.try_recv().unwrap().1, Message::Prune { .. }));
+        assert!(matches!(
+            plumtree_rx.try_recv().unwrap().1,
+            Message::Prune { .. }
+        ));
 
         transport.shutdown().await;
     }
@@ -341,12 +455,28 @@ mod tests {
         let (membership_tx, _) = mpsc::channel(16);
         let (plumtree_tx, _) = mpsc::channel(16);
         let (topology_tx, mut topology_rx) = mpsc::channel(16);
+        let (direct_tx, _) = mpsc::channel(16);
 
-        let router = MessageRouter::new(membership_tx, plumtree_tx, topology_tx, transport.clone());
+        let router = MessageRouter::new(
+            membership_tx,
+            plumtree_tx,
+            topology_tx,
+            direct_tx,
+            transport.clone(),
+        );
         let from = nid();
         let info = crate::identity::NodeInfo { id: from };
 
-        router.route(from, Message::ConnectRequest { from: info }).await;
+        router
+            .route(
+                from,
+                Message::ConnectRequest {
+                    from: info,
+                    nick: None,
+                    join_token: None,
+                },
+            )
+            .await;
         let msg = topology_rx.try_recv().unwrap();
         assert!(matches!(msg.1, Message::ConnectRequest { .. }));
 
@@ -359,8 +489,15 @@ mod tests {
         let (membership_tx, mut membership_rx) = mpsc::channel(16);
         let (plumtree_tx, _) = mpsc::channel(16);
         let (topology_tx, mut topology_rx) = mpsc::channel(16);
+        let (direct_tx, _) = mpsc::channel(16);
 
-        let router = MessageRouter::new(membership_tx, plumtree_tx, topology_tx, transport.clone());
+        let router = MessageRouter::new(
+            membership_tx,
+            plumtree_tx,
+            topology_tx,
+            direct_tx,
+            transport.clone(),
+        );
         let from = nid();
 
         router.route_with_admission(from, Message::Leave { id: from }, true);
@@ -379,8 +516,15 @@ mod tests {
         let (membership_tx, _membership_rx) = mpsc::channel(1);
         let (plumtree_tx, _plumtree_rx) = mpsc::channel(1);
         let (topology_tx, _topology_rx) = mpsc::channel(1);
+        let (direct_tx, _direct_rx) = mpsc::channel(1);
 
-        let router = MessageRouter::new(membership_tx, plumtree_tx, topology_tx, transport.clone());
+        let router = MessageRouter::new(
+            membership_tx,
+            plumtree_tx,
+            topology_tx,
+            direct_tx,
+            transport.clone(),
+        );
         let from = nid();
 
         router.route_with_admission(
@@ -388,6 +532,7 @@ mod tests {
             Message::ScuttlebuttDigest {
                 from,
                 digests: vec![],
+                trust_ids: vec![],
             },
             true,
         );
@@ -396,6 +541,7 @@ mod tests {
             Message::ScuttlebuttDigest {
                 from,
                 digests: vec![],
+                trust_ids: vec![],
             },
             true,
         );

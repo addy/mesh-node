@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 
 use crate::identity::NodeId;
 
@@ -20,11 +21,21 @@ const MIN_STD_DEV_MS: f64 = 100.0;
 /// ~4% of healthy peers). Trade-off: no phi verdict during a peer's first ~10
 /// heartbeats, i.e. about 10 s on LAN defaults and up to ~50 s on WAN defaults.
 /// For direct neighbours, the QUIC connection closing still reports a loss.
+/// Nodes that stop advancing heartbeats before reaching `MIN_SAMPLES` are
+/// expired after `ghost_timeout` so ghost entries never linger permanently.
 const MIN_SAMPLES: usize = 10;
+
+/// Default inactivity timeout for expiring `< MIN_SAMPLES` ghost nodes.
+const DEFAULT_GHOST_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct PhiAccrualDetector {
     /// Per-node sliding window of heartbeat inter-arrival intervals (ms).
     windows: HashMap<NodeId, SampleWindow>,
+    /// Monotonic last-seen timestamp (ms) per node, updated on first sighting
+    /// and on every heartbeat advancement, used to expire `< MIN_SAMPLES` ghosts.
+    last_seen: HashMap<NodeId, f64>,
+    /// Inactivity timeout (ms) before expiring a node with `< MIN_SAMPLES` samples.
+    ghost_timeout_ms: f64,
     /// Maximum samples to keep per node.
     max_samples: usize,
     /// Phi value above which a node is considered dead.
@@ -40,16 +51,33 @@ struct SampleWindow {
 
 impl PhiAccrualDetector {
     pub fn new(threshold: f64, max_samples: usize) -> Self {
+        Self::with_ghost_timeout(threshold, max_samples, DEFAULT_GHOST_TIMEOUT)
+    }
+
+    pub fn with_ghost_timeout(
+        threshold: f64,
+        max_samples: usize,
+        ghost_timeout: Duration,
+    ) -> Self {
         Self {
             windows: HashMap::new(),
+            last_seen: HashMap::new(),
+            ghost_timeout_ms: ghost_timeout.as_secs_f64() * 1000.0,
             max_samples,
             threshold,
         }
     }
 
+    /// Record that `node` was sighted in Scuttlebutt state (even without a
+    /// heartbeat key) so 0-heartbeat ghost nodes also expire after `ghost_timeout`.
+    pub fn record_seen(&mut self, node: NodeId, now_ms: f64) {
+        self.last_seen.entry(node).or_insert(now_ms);
+    }
+
     /// Record a heartbeat arrival for the given node.
     /// `now_ms` is a monotonic timestamp in milliseconds.
     pub fn record_heartbeat(&mut self, node: NodeId, now_ms: f64) {
+        self.last_seen.insert(node, now_ms);
         let window = self.windows.entry(node).or_insert_with(|| SampleWindow {
             intervals: VecDeque::new(),
             last_heartbeat_ms: now_ms,
@@ -66,7 +94,8 @@ impl PhiAccrualDetector {
     }
 
     /// Compute the phi value for a node.
-    /// Returns `None` if fewer than [`MIN_SAMPLES`] samples (treated as alive by caller).
+    /// Returns `None` if fewer than [`MIN_SAMPLES`] samples (treated as alive by caller
+    /// unless expired by `ghost_timeout`).
     /// `now_ms` is the current monotonic time in milliseconds.
     pub fn phi(&self, node: &NodeId, now_ms: f64) -> Option<f64> {
         let window = self.windows.get(node)?;
@@ -88,16 +117,34 @@ impl PhiAccrualDetector {
         }
     }
 
-    /// Returns `true` if phi > threshold (node is dead).
-    /// Returns `false` if phi is `None` (insufficient data — assume alive).
+    /// Returns `true` if `node` has `< MIN_SAMPLES` heartbeat intervals and has
+    /// had no heartbeat advancement for at least `ghost_timeout`.
+    pub fn is_ghost_expired(&self, node: &NodeId, now_ms: f64) -> bool {
+        let has_enough = self
+            .windows
+            .get(node)
+            .is_some_and(|w| w.intervals.len() >= MIN_SAMPLES);
+        if has_enough {
+            return false;
+        }
+        self.last_seen
+            .get(node)
+            .is_some_and(|&seen_ms| now_ms - seen_ms >= self.ghost_timeout_ms)
+    }
+
+    /// Returns `true` if phi > threshold OR the node expired as an inactive
+    /// `< MIN_SAMPLES` ghost after `ghost_timeout`.
     pub fn is_dead(&self, node: &NodeId, now_ms: f64) -> bool {
-        self.phi(node, now_ms)
-            .is_some_and(|phi| phi > self.threshold)
+        match self.phi(node, now_ms) {
+            Some(phi) => phi > self.threshold,
+            None => self.is_ghost_expired(node, now_ms),
+        }
     }
 
     /// Remove tracking state for a node.
     pub fn remove(&mut self, node: &NodeId) {
         self.windows.remove(node);
+        self.last_seen.remove(node);
     }
 
     pub fn threshold(&self) -> f64 {
@@ -353,5 +400,32 @@ mod tests {
         assert!((super::normal_cdf(-1.0) - 0.1587).abs() < 1e-3);
         // CDF(3) ≈ 0.9987
         assert!((super::normal_cdf(3.0) - 0.9987).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ghost_node_with_few_heartbeats_expires_after_ghost_timeout() {
+        let mut detector =
+            PhiAccrualDetector::with_ghost_timeout(8.0, 200, Duration::from_secs(15));
+        let node = nid();
+        // Fewer than MIN_SAMPLES (10) heartbeats.
+        detector.record_heartbeat(node, 1_000.0);
+        detector.record_heartbeat(node, 1_500.0);
+        detector.record_heartbeat(node, 2_000.0);
+
+        // Before ghost_timeout -> alive.
+        assert!(!detector.is_dead(&node, 16_999.0));
+        // At/after ghost_timeout (2_000 + 15_000 = 17_000) -> expired as dead!
+        assert!(detector.is_ghost_expired(&node, 17_000.0));
+        assert!(detector.is_dead(&node, 17_000.0));
+    }
+
+    #[test]
+    fn ghost_node_with_zero_heartbeats_expires_after_ghost_timeout() {
+        let mut detector =
+            PhiAccrualDetector::with_ghost_timeout(8.0, 200, Duration::from_secs(10));
+        let node = nid();
+        detector.record_seen(node, 500.0);
+        assert!(!detector.is_dead(&node, 10_499.0));
+        assert!(detector.is_dead(&node, 10_500.0));
     }
 }

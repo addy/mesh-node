@@ -1,31 +1,102 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use crate::identity::NodeId;
+use tracing::warn;
 
-/// Scuttlebutt anti-entropy state.
+use crate::crypto::{self, Keypair};
+use crate::identity::NodeId;
+use crate::protocol::messages::SignedScuttlebuttEntry;
+
+/// Maximum number of known nodes tracked in [`ScuttlebuttState::entries`].
+pub const MAX_KNOWN_NODES: usize = 512;
+
+/// Maximum number of tombstones retained in [`ScuttlebuttState::tombstones`].
+pub const MAX_TOMBSTONES: usize = 2_048;
+
+/// Maximum number of delta entries sent or accepted per `ScuttlebuttDelta`.
+pub const MAX_DELTAS_PER_MSG: usize = 512;
+
+/// Maximum number of node entries sent or processed per `ScuttlebuttDigest`.
+pub const MAX_DIGEST_ENTRIES: usize = 512;
+
+/// Max allowed value size for `"nick"`.
+pub const MAX_NICK_LEN: usize = 64;
+
+/// Max allowed value size for `"status"`.
+pub const MAX_STATUS_LEN: usize = 128;
+
+/// Max allowed value size for `"prekey"`.
+pub const MAX_PREKEY_LEN: usize = 512;
+
+/// Stored verified KV entry, preserving the author's Ed25519 signature so it
+/// can be relayed verbatim to other peers.
+#[derive(Debug, Clone)]
+struct StoredEntry {
+    value: Vec<u8>,
+    version: u64,
+    signature: [u8; 64],
+}
+
+/// Canonical domain-separated bytes signed by `node` over a Scuttlebutt KV entry:
+/// `b"mesh-sb-v2:" || mesh_id (32B) || node_id (32B) || (key.len() as u32 BE) || key || version (u64 BE) || (value.len() as u32 BE) || value`.
+pub fn scuttlebutt_signing_bytes(
+    mesh_id: &[u8; 32],
+    node: &NodeId,
+    key: &str,
+    version: u64,
+    value: &[u8],
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(11 + 32 + 32 + 4 + key.len() + 8 + 4 + value.len());
+    buf.extend_from_slice(b"mesh-sb-v2:");
+    buf.extend_from_slice(mesh_id);
+    buf.extend_from_slice(node.as_bytes());
+    buf.extend_from_slice(&(key.len() as u32).to_be_bytes());
+    buf.extend_from_slice(key.as_bytes());
+    buf.extend_from_slice(&version.to_be_bytes());
+    buf.extend_from_slice(&(value.len() as u32).to_be_bytes());
+    buf.extend_from_slice(value);
+    buf
+}
+
+/// Allowlist check for Scuttlebutt KV key names.
+pub fn is_allowed_key(key: &str) -> bool {
+    matches!(key, "heartbeat" | "nick" | "status" | "prekey")
+}
+
+/// Validate that `(key, value)` conforms to the allowlist and per-key max size.
+pub fn is_valid_kv(key: &str, value: &[u8]) -> bool {
+    match key {
+        "heartbeat" => value.is_empty(),
+        "nick" => value.len() <= MAX_NICK_LEN,
+        "status" => value.len() <= MAX_STATUS_LEN,
+        "prekey" => value.len() <= MAX_PREKEY_LEN,
+        _ => false,
+    }
+}
+
+/// Scuttlebutt anti-entropy state (`mesh-node/2` signed KV).
 ///
-/// Each node owns a key-value namespace. Only that node writes to its own
-/// namespace; convergence happens via pairwise digest/delta exchange.
+/// Each node owns a key-value namespace and Ed25519-signs every entry it writes.
+/// Peers verify `verify_strict` over canonical domain-separated bytes before
+/// accepting or relaying any entry.
 ///
-/// Special keys:
-/// - `"heartbeat"` — bumped periodically for failure detection
-/// - `"nick"` — the node's display nickname
-/// - `"invite:*"` / `"revoke:*"` — membership invitations and revocations
+/// Allowlisted keys:
+/// - `"heartbeat"` (0 bytes) — bumped periodically for failure detection
+/// - `"nick"` (<= 64 bytes) — display nickname
+/// - `"status"` (<= 128 bytes) — optional status text
+/// - `"prekey"` (<= 512 bytes) — optional Wave 2B/3 encryption prekey bundle
 ///
-/// Versions carry the writer's *generation* (incarnation) in their high bits:
-/// `version = (generation << GENERATION_SHIFT) + counter`. A node takes its
-/// startup wall-clock time in ms as its generation (see
-/// [`wall_clock_generation`]), so after a restart with the same id every key it
-/// writes outranks everything its previous incarnation wrote, and peers accept
-/// the new state instead of ignoring it as stale. Nodes with generation 0 (the
-/// old scheme) still interoperate: their versions just never supersede a
-/// previous incarnation's.
+/// Trust records (invitations & revocations) are stored separately in
+/// [`crate::membership::trust::TrustStore`] so they survive node leaves/deaths.
 pub struct ScuttlebuttState {
-    /// `node -> (key -> (value, version))`
-    entries: HashMap<NodeId, HashMap<String, (Vec<u8>, u64)>>,
+    /// `node -> (key -> StoredEntry)`
+    entries: HashMap<NodeId, HashMap<String, StoredEntry>>,
     /// Our own node id — only we write to `entries[local_id]`.
     local_id: NodeId,
+    /// Mesh identifier bound into every signature (`founder_pub_key` or `[0; 32]`).
+    mesh_id: [u8; 32],
+    /// Local Ed25519 signing keypair matching `local_id`.
+    keypair: Keypair,
     /// Version our own keys count up from: `generation << GENERATION_SHIFT`.
     version_base: u64,
     /// Nodes we dropped (left / died): state about them is only accepted at
@@ -62,9 +133,6 @@ pub fn generation_of(version: u64) -> u64 {
 }
 
 /// A generation for a node starting now: milliseconds since the Unix epoch.
-/// Successive incarnations get increasing generations as long as the clock
-/// does not step back between them (if it does, the restarted node behaves
-/// as before this scheme: peers adopt it only once they forget the old one).
 pub fn wall_clock_generation() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -72,76 +140,125 @@ pub fn wall_clock_generation() -> u64 {
 }
 
 impl ScuttlebuttState {
-    /// State with generation 0 (versions 1, 2, 3, ...). Tests and tools only;
-    /// a running node uses [`with_generation`](Self::with_generation).
-    pub fn new(local_id: NodeId) -> Self {
-        Self::with_generation(local_id, 0)
+    /// State with generation 0 (versions 1, 2, 3, ...), signed by `keypair`.
+    pub fn new_with_keypair(local_id: NodeId, keypair: Keypair, mesh_id: [u8; 32]) -> Self {
+        Self::with_generation_and_keypair(local_id, 0, keypair, mesh_id)
     }
 
-    /// State whose own keys are versioned in `generation`.
-    pub fn with_generation(local_id: NodeId, generation: u64) -> Self {
+    /// State whose own keys are versioned in `generation`, signed by `keypair`.
+    pub fn with_generation_and_keypair(
+        local_id: NodeId,
+        generation: u64,
+        keypair: Keypair,
+        mesh_id: [u8; 32],
+    ) -> Self {
         let mut entries = HashMap::new();
         entries.insert(local_id, HashMap::new());
         Self {
             entries,
             local_id,
+            mesh_id,
+            keypair,
             version_base: generation << GENERATION_SHIFT,
             tombstones: HashMap::new(),
         }
     }
 
-    /// Write a key-value pair to our own namespace, auto-incrementing version.
-    pub fn set_local(&mut self, key: &str, value: Vec<u8>) {
+    /// Write an allowlisted key-value pair to our own namespace, auto-incrementing
+    /// version (with `saturating_add(1)` capped strictly below `u64::MAX`) and
+    /// Ed25519-signing the entry.
+    ///
+    /// Returns `false` if `(key, value)` violates the key allowlist or size limit.
+    pub fn set_local(&mut self, key: &str, value: Vec<u8>) -> bool {
+        if !is_valid_kv(key, &value) {
+            warn!(
+                "Rejecting local Scuttlebutt write for disallowed or oversized key '{key}' ({} bytes)",
+                value.len()
+            );
+            return false;
+        }
         let ns = self.entries.entry(self.local_id).or_default();
-        let next_ver = ns.get(key).map_or(self.version_base + 1, |(_, v)| v + 1);
-        ns.insert(key.to_string(), (value, next_ver));
+        let next_ver = ns
+            .get(key)
+            .map_or(self.version_base.saturating_add(1), |e| {
+                e.version.saturating_add(1)
+            })
+            .min(u64::MAX - 1);
+        let signing_bytes =
+            scuttlebutt_signing_bytes(&self.mesh_id, &self.local_id, key, next_ver, &value);
+        let signature = self.keypair.sign(&signing_bytes);
+        ns.insert(
+            key.to_string(),
+            StoredEntry {
+                value,
+                version: next_ver,
+                signature,
+            },
+        );
+        true
     }
 
     /// Convenience: bump heartbeat counter (empty value, incremented version).
     pub fn bump_heartbeat(&mut self) {
-        self.set_local("heartbeat", Vec::new());
+        let _ = self.set_local("heartbeat", Vec::new());
     }
 
-    /// Read a key from any node's namespace.
-    pub fn get(&self, node: &NodeId, key: &str) -> Option<&(Vec<u8>, u64)> {
-        self.entries.get(node)?.get(key)
+    /// Read a key's `(value, version)` from any node's namespace.
+    pub fn get(&self, node: &NodeId, key: &str) -> Option<(&[u8], u64)> {
+        let entry = self.entries.get(node)?.get(key)?;
+        Some((entry.value.as_slice(), entry.version))
     }
 
-    /// Build a digest: for each known node, the max version per key.
+    /// Build a digest: for each known node (up to [`MAX_DIGEST_ENTRIES`]), the
+    /// max version per key.
     pub fn build_digest(&self) -> Vec<(NodeId, Vec<(String, u64)>)> {
         self.entries
             .iter()
+            .take(MAX_DIGEST_ENTRIES)
             .map(|(&node, kvs)| {
                 let versions: Vec<(String, u64)> =
-                    kvs.iter().map(|(k, (_, v))| (k.clone(), *v)).collect();
+                    kvs.iter().map(|(k, e)| (k.clone(), e.version)).collect();
                 (node, versions)
             })
             .collect()
     }
 
-    /// Given their digest, return deltas of entries we have that are newer.
-    /// Also returns our digest as a second element so the caller can reply.
+    /// Given their digest, return signed deltas of entries we have that are
+    /// newer (capped at [`MAX_DELTAS_PER_MSG`]).
     pub fn apply_digest(
         &self,
         their_digest: &[(NodeId, Vec<(String, u64)>)],
-    ) -> Vec<(NodeId, String, Vec<u8>, u64)> {
+    ) -> Vec<SignedScuttlebuttEntry> {
         let mut deltas = Vec::new();
 
-        // Build a lookup of their versions
+        // Build a lookup of their versions (bounded to MAX_DIGEST_ENTRIES).
         let their_versions: HashMap<NodeId, HashMap<&str, u64>> = their_digest
             .iter()
+            .take(MAX_DIGEST_ENTRIES)
             .map(|(node, kvs)| {
                 let map: HashMap<&str, u64> = kvs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
                 (*node, map)
             })
             .collect();
 
-        for (&node, kvs) in &self.entries {
+        'outer: for (&node, kvs) in &self.entries {
             let their_kvs = their_versions.get(&node);
-            for (key, (value, version)) in kvs {
-                let their_ver = their_kvs.and_then(|m| m.get(key.as_str())).copied().unwrap_or(0);
-                if *version > their_ver {
-                    deltas.push((node, key.clone(), value.clone(), *version));
+            for (key, entry) in kvs {
+                let their_ver = their_kvs
+                    .and_then(|m| m.get(key.as_str()))
+                    .copied()
+                    .unwrap_or(0);
+                if entry.version > their_ver {
+                    deltas.push(SignedScuttlebuttEntry {
+                        node,
+                        key: key.clone(),
+                        value: entry.value.clone(),
+                        version: entry.version,
+                        signature: entry.signature.to_vec(),
+                    });
+                    if deltas.len() >= MAX_DELTAS_PER_MSG {
+                        break 'outer;
+                    }
                 }
             }
         }
@@ -149,57 +266,109 @@ impl ScuttlebuttState {
         deltas
     }
 
-    /// Whether their digest shows they hold something we lack: a higher version
-    /// of a key we know, or a node / key we don't know at all. Our own namespace
-    /// is ignored, since [`apply_deltas`](Self::apply_deltas) never accepts it,
-    /// and so is an unknown node listed with no keys (nothing to pull).
-    /// Used to decide whether a digest deserves a digest reply.
+    /// Whether their digest shows they hold allowlisted, non-tombstoned state
+    /// we lack (ignoring our own namespace and respecting [`MAX_KNOWN_NODES`]).
     pub fn is_behind(&self, their_digest: &[(NodeId, Vec<(String, u64)>)]) -> bool {
+        let at_node_cap = self.entries.len() >= MAX_KNOWN_NODES;
         their_digest
             .iter()
+            .take(MAX_DIGEST_ENTRIES)
             .filter(|(node, _)| *node != self.local_id)
             .any(|(node, kvs)| match self.entries.get(node) {
-                // An unknown node only matters if it has entries we could pull
-                // (and would accept: not tombstoned stale state).
-                None => kvs.iter().any(|(_, ver)| self.accepts(node, *ver)),
+                None => {
+                    !at_node_cap
+                        && kvs.iter().any(|(key, ver)| {
+                            is_allowed_key(key)
+                                && *ver > 0
+                                && *ver < u64::MAX
+                                && self.accepts(node, *ver)
+                        })
+                }
                 Some(ours) => kvs.iter().any(|(key, ver)| {
-                    self.accepts(node, *ver) && ours.get(key).is_none_or(|(_, v)| *ver > *v)
+                    is_allowed_key(key)
+                        && *ver > 0
+                        && *ver < u64::MAX
+                        && self.accepts(node, *ver)
+                        && ours.get(key).is_none_or(|e| *ver > e.version)
                 }),
             })
     }
 
-    /// Merge incoming deltas. Newer version wins.
-    /// Returns the set of node IDs whose state changed.
-    pub fn apply_deltas(
-        &mut self,
-        deltas: &[(NodeId, String, Vec<u8>, u64)],
-    ) -> Vec<NodeId> {
+    /// Merge incoming signed deltas. Verifies ownership, key allowlist, value
+    /// size limits, strict Ed25519 signature, tombstone floor, and capacity caps.
+    /// Returns the set of node IDs whose state actually changed.
+    pub fn apply_deltas(&mut self, deltas: &[SignedScuttlebuttEntry]) -> Vec<NodeId> {
         let mut changed = Vec::new();
         let mut revived = Vec::new();
 
-        for (node, key, value, version) in deltas {
-            // Never overwrite our own namespace from external deltas
-            if *node == self.local_id {
+        for entry in deltas.iter().take(MAX_DELTAS_PER_MSG) {
+            // 1. Never overwrite our own namespace from external deltas.
+            if entry.node == self.local_id {
                 continue;
             }
-            // Stale state about a node we forgot (e.g. gossip from a peer that
-            // missed its Leave) must not resurrect it.
-            if !self.accepts(node, *version) {
+            // Reject invalid version 0 or sentinel u64::MAX.
+            if entry.version == 0 || entry.version == u64::MAX {
                 continue;
             }
-            if self.tombstones.contains_key(node) && !revived.contains(node) {
-                revived.push(*node);
+            // 2. Enforce key allowlist and max value size.
+            if !is_valid_kv(&entry.key, &entry.value) {
+                continue;
+            }
+            // Stale state about a node we forgot must not resurrect it.
+            if !self.accepts(&entry.node, entry.version) {
+                continue;
+            }
+            // Enforce max known nodes cap for newly-seen nodes.
+            let is_new_node = !self.entries.contains_key(&entry.node);
+            if is_new_node && self.entries.len() >= MAX_KNOWN_NODES {
+                continue;
+            }
+            // Skip if we already hold an equal or newer version (before Ed25519 verify).
+            let dominated = self
+                .entries
+                .get(&entry.node)
+                .and_then(|ns| ns.get(&entry.key))
+                .is_none_or(|existing| entry.version > existing.version);
+            if !dominated {
+                continue;
+            }
+            // 3. Verify strict Ed25519 signature under entry.node's public key.
+            let Ok(sig): Result<[u8; 64], _> = entry.signature.as_slice().try_into() else {
+                continue;
+            };
+            let signing_bytes = scuttlebutt_signing_bytes(
+                &self.mesh_id,
+                &entry.node,
+                &entry.key,
+                entry.version,
+                &entry.value,
+            );
+            if !crypto::verify(entry.node.as_bytes(), &signing_bytes, &sig) {
+                warn!(
+                    "Dropping Scuttlebutt entry for {} key '{}' with invalid signature",
+                    entry.node, entry.key
+                );
+                continue;
             }
 
-            let ns = self.entries.entry(*node).or_default();
-            let dominated = ns.get(key).is_none_or(|(_, v)| *version > *v);
-            if dominated {
-                ns.insert(key.clone(), (value.clone(), *version));
-                if !changed.contains(node) {
-                    changed.push(*node);
-                }
+            if self.tombstones.contains_key(&entry.node) && !revived.contains(&entry.node) {
+                revived.push(entry.node);
+            }
+
+            let ns = self.entries.entry(entry.node).or_default();
+            ns.insert(
+                entry.key.clone(),
+                StoredEntry {
+                    value: entry.value.clone(),
+                    version: entry.version,
+                    signature: sig,
+                },
+            );
+            if !changed.contains(&entry.node) {
+                changed.push(entry.node);
             }
         }
+
         // Checked against the tombstone for the whole batch, then lifted.
         for node in revived {
             self.tombstones.remove(&node);
@@ -222,13 +391,29 @@ impl ScuttlebuttState {
         let Some(kvs) = self.entries.remove(node) else {
             return;
         };
-        let Some(max) = kvs.values().map(|(_, v)| *v).max() else {
+        let Some(max) = kvs.values().map(|e| e.version).max() else {
             return;
         };
         let floor = match reason {
-            Forget::Left => ((generation_of(max) + 1) << GENERATION_SHIFT) - 1,
+            Forget::Left => {
+                let next_gen = generation_of(max).saturating_add(1);
+                next_gen
+                    .checked_shl(GENERATION_SHIFT)
+                    .map_or(u64::MAX - 1, |v| v.saturating_sub(1))
+            }
             Forget::Died => max,
         };
+
+        if !self.tombstones.contains_key(node) && self.tombstones.len() >= MAX_TOMBSTONES {
+            self.expire_tombstones(Instant::now());
+            if self.tombstones.len() >= MAX_TOMBSTONES {
+                if let Some((&oldest_node, _)) =
+                    self.tombstones.iter().min_by_key(|(_, t)| t.until)
+                {
+                    self.tombstones.remove(&oldest_node);
+                }
+            }
+        }
         self.tombstones.insert(*node, Tombstone { floor, until });
     }
 
@@ -247,7 +432,7 @@ impl ScuttlebuttState {
         self.entries.contains_key(node)
     }
 
-    /// Remove a node from the state (after declaring it dead).
+    /// Remove a node from the state (after declaring it dead or revoked).
     pub fn remove_node(&mut self, node: &NodeId) {
         if *node != self.local_id {
             self.entries.remove(node);
@@ -262,32 +447,57 @@ impl ScuttlebuttState {
     pub fn local_id(&self) -> NodeId {
         self.local_id
     }
+
+    pub fn mesh_id(&self) -> [u8; 32] {
+        self.mesh_id
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::EndpointId;
 
-    fn nid() -> NodeId {
-        NodeId::random()
+    fn peer() -> (NodeId, Keypair) {
+        let kp = Keypair::generate();
+        let id = NodeId(EndpointId::from_bytes(&kp.pub_key_bytes()).unwrap());
+        (id, kp)
+    }
+
+    fn sign_entry(
+        kp: &Keypair,
+        node: NodeId,
+        mesh_id: &[u8; 32],
+        key: &str,
+        value: Vec<u8>,
+        version: u64,
+    ) -> SignedScuttlebuttEntry {
+        let bytes = scuttlebutt_signing_bytes(mesh_id, &node, key, version, &value);
+        SignedScuttlebuttEntry {
+            node,
+            key: key.to_string(),
+            value,
+            version,
+            signature: kp.sign(&bytes).to_vec(),
+        }
     }
 
     #[test]
     fn set_local_increments_version() {
-        let id = nid();
-        let mut state = ScuttlebuttState::new(id);
-        state.set_local("foo", b"bar".to_vec());
-        assert_eq!(state.get(&id, "foo").unwrap().1, 1);
+        let (id, kp) = peer();
+        let mut state = ScuttlebuttState::new_with_keypair(id, kp, [0u8; 32]);
+        assert!(state.set_local("nick", b"bar".to_vec()));
+        assert_eq!(state.get(&id, "nick").unwrap().1, 1);
 
-        state.set_local("foo", b"baz".to_vec());
-        assert_eq!(state.get(&id, "foo").unwrap().1, 2);
-        assert_eq!(state.get(&id, "foo").unwrap().0, b"baz");
+        assert!(state.set_local("nick", b"baz".to_vec()));
+        assert_eq!(state.get(&id, "nick").unwrap().1, 2);
+        assert_eq!(state.get(&id, "nick").unwrap().0, b"baz");
     }
 
     #[test]
     fn bump_heartbeat() {
-        let id = nid();
-        let mut state = ScuttlebuttState::new(id);
+        let (id, kp) = peer();
+        let mut state = ScuttlebuttState::new_with_keypair(id, kp, [0u8; 32]);
         state.bump_heartbeat();
         state.bump_heartbeat();
         state.bump_heartbeat();
@@ -296,10 +506,10 @@ mod tests {
 
     #[test]
     fn digest_reflects_state() {
-        let id = nid();
-        let mut state = ScuttlebuttState::new(id);
-        state.set_local("a", b"1".to_vec());
-        state.set_local("b", b"2".to_vec());
+        let (id, kp) = peer();
+        let mut state = ScuttlebuttState::new_with_keypair(id, kp, [0u8; 32]);
+        assert!(state.set_local("nick", b"alice".to_vec()));
+        assert!(state.set_local("status", b"online".to_vec()));
 
         let digest = state.build_digest();
         assert_eq!(digest.len(), 1);
@@ -310,104 +520,148 @@ mod tests {
 
     #[test]
     fn apply_digest_returns_missing_deltas() {
-        let id_a = nid();
-        let id_b = nid();
+        let (id_a, kp_a) = peer();
+        let (id_b, kp_b) = peer();
 
-        // Node A has entries for itself and knows about B
-        let mut state_a = ScuttlebuttState::new(id_a);
-        state_a.set_local("heartbeat", Vec::new());
-        state_a.set_local("heartbeat", Vec::new()); // version 2
+        let mut state_a = ScuttlebuttState::new_with_keypair(id_a, kp_a, [0u8; 32]);
+        state_a.bump_heartbeat();
+        state_a.bump_heartbeat(); // version 2
 
-        // Node B is new and has nothing
-        let state_b = ScuttlebuttState::new(id_b);
+        let state_b = ScuttlebuttState::new_with_keypair(id_b, kp_b, [0u8; 32]);
         let b_digest = state_b.build_digest();
 
-        // A computes deltas that B is missing
         let deltas = state_a.apply_digest(&b_digest);
         assert_eq!(deltas.len(), 1);
-        assert_eq!(deltas[0].0, id_a);
-        assert_eq!(deltas[0].1, "heartbeat");
-        assert_eq!(deltas[0].3, 2); // version
+        assert_eq!(deltas[0].node, id_a);
+        assert_eq!(deltas[0].key, "heartbeat");
+        assert_eq!(deltas[0].version, 2);
     }
 
     #[test]
-    fn apply_deltas_merges_newer() {
-        let id_a = nid();
-        let id_b = nid();
+    fn apply_deltas_merges_valid_signed_and_rejects_forged_or_tampered() {
+        let (id_a, kp_a) = peer();
+        let (id_b, kp_b) = peer();
+        let (_id_evil, kp_evil) = peer();
+        let mesh_id = [7u8; 32];
 
-        let mut state_b = ScuttlebuttState::new(id_b);
+        let mut state_b = ScuttlebuttState::new_with_keypair(id_b, kp_b, mesh_id);
 
-        // Receive deltas from A
-        let deltas = vec![
-            (id_a, "heartbeat".to_string(), Vec::new(), 5),
-            (id_a, "tcp_addr".to_string(), b"127.0.0.1:9000".to_vec(), 1),
-        ];
+        // Valid signed entries from A.
+        let valid_hb = sign_entry(&kp_a, id_a, &mesh_id, "heartbeat", Vec::new(), 5);
+        let valid_nick = sign_entry(&kp_a, id_a, &mesh_id, "nick", b"alice".to_vec(), 1);
 
-        let changed = state_b.apply_deltas(&deltas);
+        let changed = state_b.apply_deltas(&[valid_hb, valid_nick.clone()]);
         assert_eq!(changed, vec![id_a]);
         assert_eq!(state_b.get(&id_a, "heartbeat").unwrap().1, 5);
-        assert_eq!(state_b.get(&id_a, "tcp_addr").unwrap().0, b"127.0.0.1:9000");
+        assert_eq!(state_b.get(&id_a, "nick").unwrap().0, b"alice");
 
-        // Older version should not overwrite
-        let old_deltas = vec![(id_a, "heartbeat".to_string(), Vec::new(), 3)];
-        let changed = state_b.apply_deltas(&old_deltas);
-        // Still changed vec contains id_a since we visited it, but value didn't change
+        // Older version should not overwrite.
+        let old_hb = sign_entry(&kp_a, id_a, &mesh_id, "heartbeat", Vec::new(), 3);
+        assert!(state_b.apply_deltas(&[old_hb]).is_empty());
         assert_eq!(state_b.get(&id_a, "heartbeat").unwrap().1, 5);
-        let _ = changed;
+
+        // Tampered value with A's original signature -> rejected!
+        let mut tampered = valid_nick.clone();
+        tampered.value = b"mallory".to_vec();
+        tampered.version = 2;
+        assert!(state_b.apply_deltas(&[tampered]).is_empty());
+        assert_eq!(state_b.get(&id_a, "nick").unwrap().0, b"alice");
+
+        // Forged entry signed by evil key claiming to be A (even with version u64::MAX - 1 or u64::MAX) -> rejected!
+        let forged_max = sign_entry(&kp_evil, id_a, &mesh_id, "nick", b"pwned".to_vec(), u64::MAX);
+        let forged_high = sign_entry(
+            &kp_evil,
+            id_a,
+            &mesh_id,
+            "nick",
+            b"pwned".to_vec(),
+            u64::MAX - 1,
+        );
+        assert!(state_b.apply_deltas(&[forged_max, forged_high]).is_empty());
+        assert_eq!(state_b.get(&id_a, "nick").unwrap().0, b"alice");
+
+        // Wrong mesh_id -> rejected!
+        let wrong_mesh = sign_entry(&kp_a, id_a, &[9u8; 32], "nick", b"other".to_vec(), 2);
+        assert!(state_b.apply_deltas(&[wrong_mesh]).is_empty());
+        assert_eq!(state_b.get(&id_a, "nick").unwrap().0, b"alice");
+    }
+
+    #[test]
+    fn rejects_disallowed_keys_and_oversized_values() {
+        let (id_a, kp_a) = peer();
+        let (id_b, kp_b) = peer();
+        let mesh_id = [0u8; 32];
+
+        let mut state_b = ScuttlebuttState::new_with_keypair(id_b, kp_b, mesh_id);
+
+        // Disallowed key (even validly signed!) -> rejected.
+        let bad_key = sign_entry(&kp_a, id_a, &mesh_id, "invite:deadbeef", b"x".to_vec(), 1);
+        // Oversized nick (>64B) -> rejected.
+        let big_nick = sign_entry(&kp_a, id_a, &mesh_id, "nick", vec![b'a'; 65], 1);
+        // Non-empty heartbeat -> rejected.
+        let bad_hb = sign_entry(&kp_a, id_a, &mesh_id, "heartbeat", vec![1], 1);
+        // Oversized status (>128B) -> rejected.
+        let big_status = sign_entry(&kp_a, id_a, &mesh_id, "status", vec![b's'; 129], 1);
+        // Oversized prekey (>512B) -> rejected.
+        let big_prekey = sign_entry(&kp_a, id_a, &mesh_id, "prekey", vec![0xAA; 513], 1);
+
+        assert!(state_b
+            .apply_deltas(&[bad_key, big_nick, bad_hb, big_status, big_prekey])
+            .is_empty());
+        assert!(!state_b.contains_node(&id_a));
+
+        // Valid max-sized nick (64B) and prekey (512B) -> accepted.
+        let ok_nick = sign_entry(&kp_a, id_a, &mesh_id, "nick", vec![b'a'; 64], 1);
+        let ok_prekey = sign_entry(&kp_a, id_a, &mesh_id, "prekey", vec![0xBB; 512], 1);
+        assert_eq!(state_b.apply_deltas(&[ok_nick, ok_prekey]), vec![id_a]);
     }
 
     #[test]
     fn apply_deltas_ignores_self() {
-        let id = nid();
-        let mut state = ScuttlebuttState::new(id);
-        state.set_local("heartbeat", Vec::new()); // version 1
+        let (id, kp) = peer();
+        let mesh_id = [0u8; 32];
+        let mut state = ScuttlebuttState::new_with_keypair(id, kp.clone(), mesh_id);
+        state.bump_heartbeat(); // version 1
 
-        // External delta claims our heartbeat is at version 99
-        let deltas = vec![(id, "heartbeat".to_string(), Vec::new(), 99)];
-        state.apply_deltas(&deltas);
-
-        // Should remain at version 1 — we never accept writes to our own namespace
+        // Even a validly signed external delta for our own ID must be ignored.
+        let deltas = vec![sign_entry(&kp, id, &mesh_id, "heartbeat", Vec::new(), 99)];
+        assert!(state.apply_deltas(&deltas).is_empty());
         assert_eq!(state.get(&id, "heartbeat").unwrap().1, 1);
     }
 
     #[test]
     fn full_anti_entropy_cycle() {
-        let id_a = nid();
-        let id_b = nid();
+        let (id_a, kp_a) = peer();
+        let (id_b, kp_b) = peer();
+        let mesh_id = [0u8; 32];
 
-        let mut state_a = ScuttlebuttState::new(id_a);
-        let mut state_b = ScuttlebuttState::new(id_b);
+        let mut state_a = ScuttlebuttState::new_with_keypair(id_a, kp_a, mesh_id);
+        let mut state_b = ScuttlebuttState::new_with_keypair(id_b, kp_b, mesh_id);
 
-        // A writes some state
-        state_a.set_local("heartbeat", Vec::new());
-        state_a.set_local("tcp_addr", b"10.0.0.1:9000".to_vec());
+        state_a.bump_heartbeat();
+        state_a.set_local("nick", b"alice".to_vec());
 
-        // B writes some state
-        state_b.set_local("heartbeat", Vec::new());
-        state_b.set_local("tcp_addr", b"10.0.0.2:9000".to_vec());
+        state_b.bump_heartbeat();
+        state_b.set_local("nick", b"bob".to_vec());
 
-        // Step 1: A sends digest to B
-        let a_digest = state_a.build_digest();
-        // Step 2: B computes deltas A is missing, applies A's missing info
-        let deltas_for_a = state_b.apply_digest(&a_digest);
+        let deltas_for_a = state_b.apply_digest(&state_a.build_digest());
         let deltas_for_b = state_a.apply_digest(&state_b.build_digest());
 
-        // Step 3: Apply deltas
         state_a.apply_deltas(&deltas_for_a);
         state_b.apply_deltas(&deltas_for_b);
 
-        // Both should now know about each other
         assert!(state_a.contains_node(&id_b));
         assert!(state_b.contains_node(&id_a));
-        assert_eq!(state_a.get(&id_b, "tcp_addr").unwrap().0, b"10.0.0.2:9000");
-        assert_eq!(state_b.get(&id_a, "tcp_addr").unwrap().0, b"10.0.0.1:9000");
+        assert_eq!(state_a.get(&id_b, "nick").unwrap().0, b"bob");
+        assert_eq!(state_b.get(&id_a, "nick").unwrap().0, b"alice");
     }
 
     #[test]
     fn is_behind_false_when_in_sync() {
-        let (id_a, id_b) = (nid(), nid());
-        let mut a = ScuttlebuttState::new(id_a);
-        let mut b = ScuttlebuttState::new(id_b);
+        let (id_a, kp_a) = peer();
+        let (id_b, kp_b) = peer();
+        let mut a = ScuttlebuttState::new_with_keypair(id_a, kp_a, [0u8; 32]);
+        let mut b = ScuttlebuttState::new_with_keypair(id_b, kp_b, [0u8; 32]);
         a.bump_heartbeat();
         b.bump_heartbeat();
         b.apply_deltas(&a.apply_digest(&b.build_digest()));
@@ -418,9 +672,10 @@ mod tests {
 
     #[test]
     fn is_behind_true_on_higher_version() {
-        let (id_a, id_b) = (nid(), nid());
-        let mut a = ScuttlebuttState::new(id_a);
-        let mut b = ScuttlebuttState::new(id_b);
+        let (id_a, kp_a) = peer();
+        let (id_b, kp_b) = peer();
+        let mut a = ScuttlebuttState::new_with_keypair(id_a, kp_a, [0u8; 32]);
+        let mut b = ScuttlebuttState::new_with_keypair(id_b, kp_b, [0u8; 32]);
         a.bump_heartbeat();
         b.apply_deltas(&a.apply_digest(&b.build_digest()));
         a.bump_heartbeat();
@@ -430,36 +685,32 @@ mod tests {
 
     #[test]
     fn is_behind_true_on_unknown_node_or_key() {
-        let (id_a, id_b, id_c) = (nid(), nid(), nid());
-        let a = ScuttlebuttState::new(id_a);
-        // Unknown node with entries (one with no entries has nothing to pull).
+        let (id_a, kp_a) = peer();
+        let (id_b, _) = peer();
+        let (id_c, kp_c) = peer();
+        let mut a = ScuttlebuttState::new_with_keypair(id_a, kp_a, [0u8; 32]);
+
         assert!(a.is_behind(&[(id_b, vec![("heartbeat".to_string(), 1)])]));
         assert!(!a.is_behind(&[(id_b, Vec::new())]));
-        // Known node, unknown key.
-        let mut a = a;
-        a.apply_deltas(&[(id_c, "heartbeat".to_string(), Vec::new(), 1)]);
+        // Unknown disallowed key should not claim we are behind.
+        assert!(!a.is_behind(&[(id_b, vec![("bogus_key".to_string(), 1)])]));
+
+        a.apply_deltas(&[sign_entry(&kp_c, id_c, &[0u8; 32], "heartbeat", Vec::new(), 1)]);
         assert!(a.is_behind(&[(id_c, vec![("nick".to_string(), 1)])]));
     }
 
     #[test]
     fn is_behind_ignores_own_namespace() {
-        // A peer remembering a higher version of OUR keys (e.g. we restarted with
-        // the same id) must not make us ask for them: we'd never accept them.
-        let id_a = nid();
-        let a = ScuttlebuttState::new(id_a);
+        let (id_a, kp_a) = peer();
+        let a = ScuttlebuttState::new_with_keypair(id_a, kp_a, [0u8; 32]);
         assert!(!a.is_behind(&[(id_a, vec![("heartbeat".to_string(), 99)])]));
     }
 
-    /// Simulates the membership actor's digest handling between two nodes:
-    /// a Digest is answered with deltas (if they're missing anything) and, only
-    /// if we're behind, our own digest. Returns how many digests one gossip round
-    /// started by `a` produces before the exchange goes quiet.
     fn digests_in_one_round(a: &mut ScuttlebuttState, b: &mut ScuttlebuttState) -> usize {
         enum Msg {
             Digest(Vec<(NodeId, Vec<(String, u64)>)>),
-            Delta(Vec<(NodeId, String, Vec<u8>, u64)>),
+            Delta(Vec<SignedScuttlebuttEntry>),
         }
-        // (to_a, msg): to_a == true means the message is delivered to `a`.
         let mut queue = std::collections::VecDeque::from([(false, Msg::Digest(a.build_digest()))]);
         let mut digests = 1;
         while let Some((to_a, msg)) = queue.pop_front() {
@@ -486,21 +737,19 @@ mod tests {
 
     #[test]
     fn digest_exchange_is_bounded() {
-        let (id_a, id_b) = (nid(), nid());
-        let mut a = ScuttlebuttState::new(id_a);
-        let mut b = ScuttlebuttState::new(id_b);
+        let (id_a, kp_a) = peer();
+        let (id_b, kp_b) = peer();
+        let mut a = ScuttlebuttState::new_with_keypair(id_a, kp_a, [0u8; 32]);
+        let mut b = ScuttlebuttState::new_with_keypair(id_b, kp_b, [0u8; 32]);
         a.bump_heartbeat();
         b.bump_heartbeat();
 
-        // Fresh pair: A digest -> B (behind) digest -> A delta; B delta.
         assert!(digests_in_one_round(&mut a, &mut b) <= 2);
         assert_eq!(a.build_digest().len(), 2);
         assert_eq!(b.build_digest().len(), 2);
 
-        // In sync: a single digest, no reply.
         assert_eq!(digests_in_one_round(&mut a, &mut b), 1);
 
-        // Both bumped heartbeats since the last round: still bounded.
         for _ in 0..10 {
             a.bump_heartbeat();
             b.bump_heartbeat();
@@ -511,22 +760,28 @@ mod tests {
 
     #[test]
     fn restarted_incarnation_supersedes_old_state() {
-        let (id_a, id_b) = (nid(), nid());
-        let mut a = ScuttlebuttState::new(id_a);
+        let (id_a, kp_a) = peer();
+        let (id_b, kp_b) = peer();
+        let mut a = ScuttlebuttState::new_with_keypair(id_a, kp_a, [0u8; 32]);
 
-        // B's first incarnation runs a while; A learns its state.
-        let mut b_old = ScuttlebuttState::with_generation(id_b, 1_000);
+        let mut b_old = ScuttlebuttState::with_generation_and_keypair(
+            id_b,
+            1_000,
+            kp_b.clone(),
+            [0u8; 32],
+        );
         for _ in 0..50 {
             b_old.bump_heartbeat();
         }
         b_old.set_local("nick", b"bob".to_vec());
         a.apply_deltas(&b_old.apply_digest(&a.build_digest()));
-        assert_eq!(a.get(&id_b, "heartbeat").unwrap().1, (1_000 << GENERATION_SHIFT) + 50);
+        assert_eq!(
+            a.get(&id_b, "heartbeat").unwrap().1,
+            (1_000 << GENERATION_SHIFT) + 50
+        );
 
-        // B restarts with the same id: later generation, fresh counters. A's
-        // digest still claims B's keys at the old high counters; B must send
-        // its own keys anyway and A must take them.
-        let mut b_new = ScuttlebuttState::with_generation(id_b, 1_001);
+        let mut b_new =
+            ScuttlebuttState::with_generation_and_keypair(id_b, 1_001, kp_b, [0u8; 32]);
         b_new.bump_heartbeat();
         b_new.set_local("nick", b"bob2".to_vec());
         assert!(a.is_behind(&b_new.build_digest()));
@@ -544,26 +799,25 @@ mod tests {
 
     #[test]
     fn forget_left_ignores_stale_gossip_until_new_generation() {
-        let (id_a, id_b, id_c) = (nid(), nid(), nid());
-        let mut a = ScuttlebuttState::new(id_a);
-        let mut c = ScuttlebuttState::new(id_c);
-        let mut b = ScuttlebuttState::with_generation(id_b, 5);
+        let (id_a, kp_a) = peer();
+        let (id_b, kp_b) = peer();
+        let (id_c, kp_c) = peer();
+        let mut a = ScuttlebuttState::new_with_keypair(id_a, kp_a, [0u8; 32]);
+        let mut c = ScuttlebuttState::new_with_keypair(id_c, kp_c, [0u8; 32]);
+        let mut b =
+            ScuttlebuttState::with_generation_and_keypair(id_b, 5, kp_b.clone(), [0u8; 32]);
         b.bump_heartbeat();
         a.apply_deltas(&b.apply_digest(&a.build_digest()));
-        // C missed B's last heartbeats... and then B's Leave.
         b.bump_heartbeat();
         c.apply_deltas(&b.apply_digest(&c.build_digest()));
 
         a.forget(&id_b, Forget::Left, later());
         assert!(!a.contains_node(&id_b));
-        // C's (newer, same-generation) state about B is not taken, and C's
-        // digest doesn't make A ask for it.
         assert!(!a.is_behind(&c.build_digest()));
         assert!(a.apply_deltas(&c.apply_digest(&a.build_digest())).is_empty());
         assert!(!a.contains_node(&id_b));
 
-        // B restarts: a later generation is accepted and lifts the tombstone.
-        let mut b2 = ScuttlebuttState::with_generation(id_b, 6);
+        let mut b2 = ScuttlebuttState::with_generation_and_keypair(id_b, 6, kp_b, [0u8; 32]);
         b2.bump_heartbeat();
         assert!(a.is_behind(&b2.build_digest()));
         assert_eq!(a.apply_deltas(&b2.apply_digest(&a.build_digest())), vec![id_b]);
@@ -572,43 +826,57 @@ mod tests {
 
     #[test]
     fn forget_died_takes_back_a_newer_heartbeat() {
-        let (id_a, id_b) = (nid(), nid());
-        let mut a = ScuttlebuttState::new(id_a);
-        let mut b = ScuttlebuttState::with_generation(id_b, 5);
+        let (id_a, kp_a) = peer();
+        let (id_b, kp_b) = peer();
+        let mut a = ScuttlebuttState::new_with_keypair(id_a, kp_a, [0u8; 32]);
+        let mut b =
+            ScuttlebuttState::with_generation_and_keypair(id_b, 5, kp_b.clone(), [0u8; 32]);
         b.bump_heartbeat();
         a.apply_deltas(&b.apply_digest(&a.build_digest()));
         let held = a.get(&id_b, "heartbeat").unwrap().1;
 
         a.forget(&id_b, Forget::Died, later());
-        assert!(a.apply_deltas(&[(id_b, "heartbeat".into(), Vec::new(), held)]).is_empty());
+        assert!(a
+            .apply_deltas(&[sign_entry(&kp_b, id_b, &[0u8; 32], "heartbeat", Vec::new(), held)])
+            .is_empty());
         assert_eq!(
-            a.apply_deltas(&[(id_b, "heartbeat".into(), Vec::new(), held + 1)]),
+            a.apply_deltas(&[sign_entry(
+                &kp_b,
+                id_b,
+                &[0u8; 32],
+                "heartbeat",
+                Vec::new(),
+                held + 1
+            )]),
             vec![id_b]
         );
     }
 
     #[test]
     fn tombstones_expire() {
-        let (id_a, id_b) = (nid(), nid());
-        let mut a = ScuttlebuttState::new(id_a);
-        a.apply_deltas(&[(id_b, "heartbeat".into(), Vec::new(), 3)]);
+        let (id_a, kp_a) = peer();
+        let (id_b, kp_b) = peer();
+        let mut a = ScuttlebuttState::new_with_keypair(id_a, kp_a, [0u8; 32]);
+        let hb3 = sign_entry(&kp_b, id_b, &[0u8; 32], "heartbeat", Vec::new(), 3);
+        a.apply_deltas(std::slice::from_ref(&hb3));
         let now = Instant::now();
         a.forget(&id_b, Forget::Left, now + std::time::Duration::from_secs(1));
         a.expire_tombstones(now);
-        assert!(a.apply_deltas(&[(id_b, "heartbeat".into(), Vec::new(), 3)]).is_empty());
+        assert!(a.apply_deltas(std::slice::from_ref(&hb3)).is_empty());
         a.expire_tombstones(now + std::time::Duration::from_secs(2));
-        assert_eq!(a.apply_deltas(&[(id_b, "heartbeat".into(), Vec::new(), 3)]), vec![id_b]);
+        assert_eq!(a.apply_deltas(&[hb3]), vec![id_b]);
     }
 
     #[test]
     fn digest_exchange_stays_bounded_with_tombstones() {
-        // A forgot B; C still gossips B. Rounds either way stay at one digest.
-        let (id_a, id_b, id_c) = (nid(), nid(), nid());
-        let mut a = ScuttlebuttState::new(id_a);
-        let mut c = ScuttlebuttState::new(id_c);
+        let (id_a, kp_a) = peer();
+        let (id_b, kp_b) = peer();
+        let (id_c, kp_c) = peer();
+        let mut a = ScuttlebuttState::new_with_keypair(id_a, kp_a, [0u8; 32]);
+        let mut c = ScuttlebuttState::new_with_keypair(id_c, kp_c, [0u8; 32]);
         a.bump_heartbeat();
         c.bump_heartbeat();
-        let b_delta = [(id_b, "heartbeat".to_string(), Vec::new(), 7)];
+        let b_delta = [sign_entry(&kp_b, id_b, &[0u8; 32], "heartbeat", Vec::new(), 7)];
         a.apply_deltas(&b_delta);
         c.apply_deltas(&b_delta);
         assert!(digests_in_one_round(&mut a, &mut c) <= 2);
@@ -621,19 +889,17 @@ mod tests {
             assert!(digests_in_one_round(&mut c, &mut a) <= 2);
             assert!(!a.contains_node(&id_b));
         }
-        // In sync apart from the tombstoned node: a single digest, no reply.
         assert_eq!(digests_in_one_round(&mut a, &mut c), 1);
         assert_eq!(digests_in_one_round(&mut c, &mut a), 1);
     }
 
     #[test]
     fn generation_zero_keeps_plain_counters() {
-        let id = nid();
-        let mut s = ScuttlebuttState::new(id);
+        let (id, kp) = peer();
+        let mut s = ScuttlebuttState::new_with_keypair(id, kp, [0u8; 32]);
         s.bump_heartbeat();
         assert_eq!(s.get(&id, "heartbeat").unwrap().1, 1);
         assert_eq!(generation_of(1), 0);
-        // A realistic wall-clock generation fits with room for the counter.
         let g = wall_clock_generation();
         assert!(g > 0);
         assert_eq!(generation_of((g << GENERATION_SHIFT) + 5), g);
@@ -641,18 +907,17 @@ mod tests {
 
     #[test]
     fn remove_node() {
-        let id_a = nid();
-        let id_b = nid();
+        let (id_a, kp_a) = peer();
+        let (id_b, kp_b) = peer();
 
-        let mut state = ScuttlebuttState::new(id_a);
-        let deltas = vec![(id_b, "heartbeat".to_string(), Vec::new(), 1)];
+        let mut state = ScuttlebuttState::new_with_keypair(id_a, kp_a, [0u8; 32]);
+        let deltas = vec![sign_entry(&kp_b, id_b, &[0u8; 32], "heartbeat", Vec::new(), 1)];
         state.apply_deltas(&deltas);
         assert!(state.contains_node(&id_b));
 
         state.remove_node(&id_b);
         assert!(!state.contains_node(&id_b));
 
-        // Can't remove self
         state.remove_node(&id_a);
         assert!(state.contains_node(&id_a));
     }

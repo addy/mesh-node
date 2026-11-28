@@ -1,22 +1,24 @@
 use std::sync::Arc;
 
 use rand::seq::SliceRandom;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use tokio::sync::oneshot;
-
 use crate::config::MeshConfig;
+use crate::crypto::Keypair;
+use crate::error::{MeshError, Result};
 use crate::event::MeshEvent;
-use crate::identity::{NodeId, NodeInfo};
-use crate::invitation;
+use crate::identity::{EndpointId, NodeId, NodeInfo};
+use crate::invitation::{self, Invitation, Revocation, TrustRecord};
 use crate::membership::phi::PhiAccrualDetector;
 use crate::membership::state::{generation_of, wall_clock_generation, Forget, ScuttlebuttState};
-use crate::protocol::messages::Message;
+use crate::membership::trust::{TrustStore, MAX_TRUST_RECORDS_PER_DELTA};
+use crate::plumtree::actor::PlumtreeControl;
+use crate::protocol::messages::{Message, SignedScuttlebuttEntry};
 use crate::router::InboundMessage;
-use crate::topology::actor::AliveQuery;
+use crate::topology::actor::{AliveQuery, TopologyControl};
 use crate::transport::iroh::IrohTransport;
 
 /// Info about a mesh member, resolved from Scuttlebutt state.
@@ -31,7 +33,15 @@ pub enum MembershipQuery {
     SetLocal {
         key: String,
         value: Vec<u8>,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    Invite {
+        invitation: Invitation,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    Revoke {
+        revocation: Revocation,
+        reply: oneshot::Sender<Result<()>>,
     },
     CheckInvitation {
         pub_key: [u8; 32],
@@ -54,12 +64,25 @@ pub enum MembershipQuery {
 }
 
 /// How long membership rejects stale state about a node it forgot (left or
-/// died). Long on purpose: a peer that knew the node only briefly (fewer
-/// heartbeats than phi needs for a verdict) never declares it dead and keeps
-/// gossiping its old state, which would re-add a ghost as soon as the
-/// tombstone lapsed. Generation / version floors still let a restarted or
-/// falsely suspected node straight back in.
+/// died). Generation / version floors still let a restarted or falsely
+/// suspected node straight back in.
 const FORGET_TOMBSTONE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Deliver an internal control message non-lossily without risking actor-query
+/// deadlocks: fast-path `try_send`, falling back to a spawned async `send` only
+/// if the bounded control channel is momentarily full.
+fn send_control<T: Send + 'static>(tx: &mpsc::Sender<T>, msg: T) {
+    match tx.try_send(msg) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(msg)) => {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(msg).await;
+            });
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
 
 pub struct MembershipActor {
     our_id: NodeId,
@@ -67,9 +90,12 @@ pub struct MembershipActor {
     our_info: NodeInfo,
     config: MeshConfig,
     state: ScuttlebuttState,
+    trust_store: TrustStore,
     phi: PhiAccrualDetector,
     tcp: Arc<IrohTransport>,
     event_tx: broadcast::Sender<MeshEvent>,
+    topology_ctrl_tx: mpsc::Sender<TopologyControl>,
+    plumtree_ctrl_tx: mpsc::Sender<PlumtreeControl>,
     msg_rx: mpsc::Receiver<InboundMessage>,
     alive_query_rx: mpsc::Receiver<AliveQuery>,
     membership_query_rx: mpsc::Receiver<MembershipQuery>,
@@ -83,33 +109,50 @@ impl MembershipActor {
     pub fn new(
         our_id: NodeId,
         our_info: NodeInfo,
+        keypair: Keypair,
         config: MeshConfig,
         tcp: Arc<IrohTransport>,
         event_tx: broadcast::Sender<MeshEvent>,
+        topology_ctrl_tx: mpsc::Sender<TopologyControl>,
+        plumtree_ctrl_tx: mpsc::Sender<PlumtreeControl>,
         msg_rx: mpsc::Receiver<InboundMessage>,
         alive_query_rx: mpsc::Receiver<AliveQuery>,
         membership_query_rx: mpsc::Receiver<MembershipQuery>,
         shutdown: CancellationToken,
     ) -> Self {
-        // Versions carry our startup time as a generation, so a restart with
-        // the same id supersedes what peers remember of our previous run.
-        let mut state = ScuttlebuttState::with_generation(our_id, wall_clock_generation());
-        // Seed an initial heartbeat so peers learn about us on the first gossip
-        // round. The NodeId *is* our identity, so neither pub_key nor address
-        // need to be gossiped — pub_key == id.as_bytes(), and iroh resolves the
-        // id to network paths via discovery.
+        let mesh_id = config.mesh_id();
+        let mut state = ScuttlebuttState::with_generation_and_keypair(
+            our_id,
+            wall_clock_generation(),
+            keypair,
+            mesh_id,
+        );
+        // Seed an initial signed heartbeat so peers learn about us on the first gossip round.
         state.bump_heartbeat();
 
-        let phi = PhiAccrualDetector::new(config.phi_threshold, config.phi_max_samples);
+        let trust_store = TrustStore::new(
+            *our_id.as_bytes(),
+            config.founder_pub_key,
+            config.trust_store_path.clone(),
+        );
+
+        let phi = PhiAccrualDetector::with_ghost_timeout(
+            config.phi_threshold,
+            config.phi_max_samples,
+            config.effective_ghost_timeout(),
+        );
 
         Self {
             our_id,
             our_info,
             config,
             state,
+            trust_store,
             phi,
             tcp,
             event_tx,
+            topology_ctrl_tx,
+            plumtree_ctrl_tx,
             msg_rx,
             alive_query_rx,
             membership_query_rx,
@@ -146,7 +189,7 @@ impl MembershipActor {
                 }
 
                 Some(query) = self.membership_query_rx.recv() => {
-                    self.handle_membership_query(query);
+                    self.handle_membership_query(query).await;
                 }
 
                 _ = heartbeat_interval.tick() => {
@@ -165,68 +208,114 @@ impl MembershipActor {
     }
 
     async fn handle_message(&mut self, sender: NodeId, msg: Message) {
+        let wall_ms = invitation::now_ms();
         match msg {
-            Message::ScuttlebuttDigest { digests, .. } => {
+            Message::ScuttlebuttDigest {
+                digests, trust_ids, ..
+            } => {
                 debug!("ScuttlebuttDigest from {sender}");
 
-                // Track if this is a new node
+                if self.trust_store.is_revoked(sender.as_bytes(), wall_ms) {
+                    debug!("Ignoring ScuttlebuttDigest from revoked peer {sender}");
+                    return;
+                }
+
                 let was_known = self.state.contains_node(&sender);
 
-                // Compute deltas for them (what we have that they don't)
-                let deltas_for_them = self.state.apply_digest(&digests);
+                // Compute deltas for them (excluding revoked nodes).
+                let deltas_for_them: Vec<SignedScuttlebuttEntry> = self
+                    .state
+                    .apply_digest(&digests)
+                    .into_iter()
+                    .filter(|e| !self.trust_store.is_revoked(e.node.as_bytes(), wall_ms))
+                    .collect();
+                let trust_records_for_them = self
+                    .trust_store
+                    .missing_for(&trust_ids, MAX_TRUST_RECORDS_PER_DELTA);
 
-                // Send our deltas to them
-                if !deltas_for_them.is_empty() {
+                if !deltas_for_them.is_empty() || !trust_records_for_them.is_empty() {
                     let delta_msg = Message::ScuttlebuttDelta {
                         from: self.our_id,
                         deltas: deltas_for_them,
+                        trust_records: trust_records_for_them,
                     };
                     let _ = self.tcp.send_to(sender, delta_msg).await;
                 }
 
-                // Send our digest back so they can send us what we're missing,
-                // but only if they actually have something we lack. Replying
-                // unconditionally turned every gossip round into an endless
-                // digest ping-pong between each pair of peers.
-                if self.state.is_behind(&digests) {
+                // Filter revoked nodes from their digest so we don't request revoked state.
+                let filtered_digests: Vec<(NodeId, Vec<(String, u64)>)> = digests
+                    .into_iter()
+                    .filter(|(node, _)| !self.trust_store.is_revoked(node.as_bytes(), wall_ms))
+                    .collect();
+
+                if self.state.is_behind(&filtered_digests)
+                    || self.trust_store.is_behind(&trust_ids)
+                {
                     let digest_reply = Message::ScuttlebuttDigest {
                         from: self.our_id,
                         digests: self.state.build_digest(),
+                        trust_ids: self.trust_store.record_ids(),
                     };
                     let _ = self.tcp.send_to(sender, digest_reply).await;
                 }
 
                 if !was_known {
+                    self.phi.record_seen(sender, self.now_ms());
                     let _ = self.event_tx.send(MeshEvent::NodeJoined(sender));
                     let _ = self.event_tx.send(MeshEvent::MembershipChanged);
                 }
             }
 
-            Message::ScuttlebuttDelta { deltas, .. } => {
-                debug!("ScuttlebuttDelta from {sender} with {} entries", deltas.len());
+            Message::ScuttlebuttDelta {
+                deltas,
+                trust_records,
+                ..
+            } => {
+                debug!(
+                    "ScuttlebuttDelta from {sender} with {} KV entries, {} trust records",
+                    deltas.len(),
+                    trust_records.len()
+                );
 
-                // Phi samples a node only when its heartbeat version advances,
-                // whoever relayed it. Message arrival times say nothing about
-                // the node's liveness (a single exchange delivers several).
+                if self.trust_store.is_revoked(sender.as_bytes(), wall_ms) {
+                    debug!("Ignoring ScuttlebuttDelta from revoked peer {sender}");
+                    return;
+                }
+
+                // 1. Apply durable trust records first (invitations + revocations).
+                let newly_revoked = self.trust_store.apply_records(trust_records, wall_ms);
+                for revoked_pk in newly_revoked {
+                    self.enforce_revocation(revoked_pk);
+                }
+
+                // If sender itself was just revoked in this batch, stop immediately.
+                if self.trust_store.is_revoked(sender.as_bytes(), wall_ms) {
+                    return;
+                }
+
+                // 2. Filter out deltas belonging to revoked nodes.
+                let filtered_deltas: Vec<SignedScuttlebuttEntry> = deltas
+                    .into_iter()
+                    .filter(|e| !self.trust_store.is_revoked(e.node.as_bytes(), wall_ms))
+                    .collect();
+
                 let heartbeat_version = |state: &ScuttlebuttState, node: &NodeId| {
-                    state.get(node, "heartbeat").map_or(0, |(_, v)| *v)
+                    state.get(node, "heartbeat").map_or(0, |(_, v)| v)
                 };
-                let hb_before: Vec<(NodeId, u64)> = deltas
+                let hb_before: Vec<(NodeId, u64)> = filtered_deltas
                     .iter()
-                    .filter(|(_, key, _, _)| key == "heartbeat")
-                    .map(|(node, ..)| (*node, heartbeat_version(&self.state, node)))
+                    .filter(|e| e.key == "heartbeat")
+                    .map(|e| (e.node, heartbeat_version(&self.state, &e.node)))
                     .collect();
 
                 let previously_known: Vec<NodeId> = self.state.known_nodes();
-                let changed = self.state.apply_deltas(&deltas);
+                let changed = self.state.apply_deltas(&filtered_deltas);
 
                 let now_ms = self.now_ms();
                 for (node, before) in hb_before {
                     let after = heartbeat_version(&self.state, &node);
                     if after > before {
                         if is_new_incarnation(before, after) {
-                            // The node restarted: the old run's arrival history
-                            // says nothing about this one.
                             debug!("Node {node} restarted (new generation)");
                             self.phi.remove(&node);
                         }
@@ -236,6 +325,7 @@ impl MembershipActor {
 
                 for node_id in &changed {
                     if !previously_known.contains(node_id) {
+                        self.phi.record_seen(*node_id, now_ms);
                         let _ = self.event_tx.send(MeshEvent::NodeJoined(*node_id));
                     }
                 }
@@ -246,24 +336,49 @@ impl MembershipActor {
             }
 
             // Only the node itself can announce its leave.
+            // Note: TrustStore is completely separate from ScuttlebuttState, so
+            // any invitations/revocations authored by `id` SURVIVE permanently!
             Message::Leave { id } if id == sender => {
-                // Forget the leaver, and keep its old state from coming back
-                // through peers that missed the Leave (which would re-add it
-                // and get it redialled); a restart, i.e. a newer generation,
-                // still gets in. Drop the phi history too, so a restart starts
-                // a fresh window instead of being judged against the old one.
                 let was_known = self.state.contains_node(&id);
                 let until = std::time::Instant::now() + FORGET_TOMBSTONE_TTL;
                 self.state.forget(&id, Forget::Left, until);
                 self.phi.remove(&id);
                 if was_known {
-                    info!("Node {id} left; forgetting it");
+                    info!("Node {id} left; forgetting ephemeral KV state");
                     let _ = self.event_tx.send(MeshEvent::MembershipChanged);
                 }
             }
 
             _ => {}
         }
+    }
+
+    /// Actively enforce a newly-effective revocation across Membership,
+    /// Topology, and Plumtree actors.
+    fn enforce_revocation(&mut self, revoked_pub_key: [u8; 32]) {
+        let Ok(ep_id) = EndpointId::from_bytes(&revoked_pub_key) else {
+            return;
+        };
+        let revoked_id = NodeId(ep_id);
+        if revoked_id == self.our_id {
+            return;
+        }
+        info!("Actively enforcing revocation of peer {revoked_id}");
+        let until = std::time::Instant::now() + FORGET_TOMBSTONE_TTL;
+        self.state.forget(&revoked_id, Forget::Left, until);
+        self.state.remove_node(&revoked_id);
+        self.phi.remove(&revoked_id);
+
+        let _ = self.event_tx.send(MeshEvent::PeerRevoked(revoked_id));
+        let _ = self.event_tx.send(MeshEvent::MembershipChanged);
+        send_control(
+            &self.topology_ctrl_tx,
+            TopologyControl::PeerRevoked(revoked_id),
+        );
+        send_control(
+            &self.plumtree_ctrl_tx,
+            PlumtreeControl::PeerRevoked(revoked_id),
+        );
     }
 
     async fn gossip_round(&mut self) {
@@ -277,10 +392,10 @@ impl MembershipActor {
             *peers.choose(&mut rng).unwrap()
         };
 
-        let digest = self.state.build_digest();
         let msg = Message::ScuttlebuttDigest {
             from: self.our_id,
-            digests: digest,
+            digests: self.state.build_digest(),
+            trust_ids: self.trust_store.record_ids(),
         };
 
         if let Err(e) = self.tcp.send_to(target, msg).await {
@@ -300,53 +415,91 @@ impl MembershipActor {
 
         for node_id in known {
             if self.phi.is_dead(&node_id, now_ms) {
-                let phi_val = self.phi.phi(&node_id, now_ms).unwrap_or(0.0);
-                info!("Node {node_id} declared dead (phi={phi_val:.1})");
+                match self.phi.phi(&node_id, now_ms) {
+                    Some(phi_val) => info!("Node {node_id} declared dead (phi={phi_val:.1})"),
+                    None => info!("Node {node_id} expired as inactive ghost"),
+                }
                 let until = std::time::Instant::now() + FORGET_TOMBSTONE_TTL;
                 self.state.forget(&node_id, Forget::Died, until);
+                self.state.remove_node(&node_id);
                 self.phi.remove(&node_id);
                 let _ = self.event_tx.send(MeshEvent::NodeDied(node_id));
                 let _ = self.event_tx.send(MeshEvent::MembershipChanged);
+                send_control(&self.topology_ctrl_tx, TopologyControl::NodeDied(node_id));
+                send_control(
+                    &self.plumtree_ctrl_tx,
+                    PlumtreeControl::ConnectionLost(node_id),
+                );
             }
         }
     }
 
-    fn handle_membership_query(&mut self, query: MembershipQuery) {
+    async fn handle_membership_query(&mut self, query: MembershipQuery) {
+        let wall_ms = invitation::now_ms();
         match query {
             MembershipQuery::SetLocal { key, value, reply } => {
-                self.state.set_local(&key, value);
-                let _ = reply.send(());
+                let res = if self.state.set_local(&key, value) {
+                    Ok(())
+                } else {
+                    Err(MeshError::Config(format!(
+                        "disallowed or oversized Scuttlebutt key '{key}'"
+                    )))
+                };
+                let _ = reply.send(res);
             }
-            MembershipQuery::CheckInvitation { pub_key, reply } => {
-                use bincode::Options;
-                let key = invitation::scuttlebutt_key(&pub_key);
-                let mut found = false;
-                for node_id in self.state.known_nodes() {
-                    if let Some((value, _)) = self.state.get(&node_id, &key) {
-                        if let Ok(inv) = bincode::DefaultOptions::new()
-                            .with_fixint_encoding()
-                            .reject_trailing_bytes()
-                            .with_limit(crate::protocol::codec::MAX_FRAME_LEN as u64)
-                            .deserialize::<invitation::Invitation>(value)
-                        {
-                            if invitation::verify_invitation(&inv)
-                                && inv.invitee_pub_key == pub_key
-                            {
-                                found = true;
-                                break;
-                            }
+            MembershipQuery::Invite { invitation, reply } => {
+                let rec = TrustRecord::Invitation(invitation.clone());
+                let res = self.trust_store.insert_local_invitation(invitation, wall_ms);
+                match res {
+                    Ok(was_new) => {
+                        if was_new {
+                            // Proactively gossip the new invitation to admitted peers.
+                            let delta = Message::ScuttlebuttDelta {
+                                from: self.our_id,
+                                deltas: Vec::new(),
+                                trust_records: vec![rec],
+                            };
+                            self.tcp.broadcast_msg(delta).await;
                         }
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
                     }
                 }
-                let _ = reply.send(found);
+            }
+            MembershipQuery::Revoke { revocation, reply } => {
+                let revoked_pk = revocation.revoked_pub_key;
+                let rec = TrustRecord::Revocation(revocation.clone());
+                let res = self.trust_store.insert_local_revocation(revocation, wall_ms);
+                match res {
+                    Ok(newly_revoked) => {
+                        if newly_revoked {
+                            // Broadcast the revocation to admitted peers BEFORE disconnecting
+                            // so other nodes immediately learn and enforce it too.
+                            let delta = Message::ScuttlebuttDelta {
+                                from: self.our_id,
+                                deltas: Vec::new(),
+                                trust_records: vec![rec],
+                            };
+                            self.tcp.broadcast_msg(delta).await;
+                            self.enforce_revocation(revoked_pk);
+                        }
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            MembershipQuery::CheckInvitation { pub_key, reply } => {
+                let invited = self.trust_store.is_invited(&pub_key, wall_ms);
+                let _ = reply.send(invited);
             }
             MembershipQuery::GetPubKey { node_id, reply } => {
-                // The pub_key is the node id itself; only resolve it for nodes we
-                // actually know about (preserves the old "unknown -> None" semantic).
-                let pub_key = self
-                    .state
-                    .contains_node(&node_id)
-                    .then(|| *node_id.as_bytes());
+                let pub_key = (self.state.contains_node(&node_id)
+                    && !self.trust_store.is_revoked(node_id.as_bytes(), wall_ms))
+                .then(|| *node_id.as_bytes());
                 let _ = reply.send(pub_key);
             }
             MembershipQuery::GetAllPubKeys { reply } => {
@@ -354,45 +507,30 @@ impl MembershipActor {
                     .state
                     .known_nodes()
                     .into_iter()
-                    .filter(|id| *id != self.our_id)
+                    .filter(|id| {
+                        *id != self.our_id && !self.trust_store.is_revoked(id.as_bytes(), wall_ms)
+                    })
                     .map(|id| (id, *id.as_bytes()))
                     .collect();
                 let _ = reply.send(pub_keys);
             }
             MembershipQuery::CheckRevocation { pub_key, reply } => {
-                use bincode::Options;
-                let key = invitation::scuttlebutt_revoke_key(&pub_key);
-                let mut found = false;
-                for node_id in self.state.known_nodes() {
-                    if let Some((value, _)) = self.state.get(&node_id, &key) {
-                        if let Ok(rev) = bincode::DefaultOptions::new()
-                            .with_fixint_encoding()
-                            .reject_trailing_bytes()
-                            .with_limit(crate::protocol::codec::MAX_FRAME_LEN as u64)
-                            .deserialize::<invitation::Revocation>(value)
-                        {
-                            if invitation::verify_revocation(&rev)
-                                && rev.revoked_pub_key == pub_key
-                            {
-                                found = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                let _ = reply.send(found);
+                let revoked = self.trust_store.is_revoked(&pub_key, wall_ms);
+                let _ = reply.send(revoked);
             }
             MembershipQuery::GetMembers { reply } => {
                 let members: Vec<MemberInfo> = self
                     .state
                     .known_nodes()
                     .into_iter()
-                    .filter(|id| *id != self.our_id)
+                    .filter(|id| {
+                        *id != self.our_id && !self.trust_store.is_revoked(id.as_bytes(), wall_ms)
+                    })
                     .map(|id| {
                         let nick = self
                             .state
                             .get(&id, "nick")
-                            .and_then(|(bytes, _)| String::from_utf8(bytes.clone()).ok());
+                            .and_then(|(bytes, _)| String::from_utf8(bytes.to_vec()).ok());
                         MemberInfo {
                             node_id: id,
                             pub_key: *id.as_bytes(),
@@ -406,10 +544,11 @@ impl MembershipActor {
     }
 
     fn alive_members(&self) -> Vec<NodeInfo> {
+        let wall_ms = invitation::now_ms();
         self.state
             .known_nodes()
             .into_iter()
-            .filter(|id| *id != self.our_id)
+            .filter(|id| *id != self.our_id && !self.trust_store.is_revoked(id.as_bytes(), wall_ms))
             .map(|id| NodeInfo { id })
             .collect()
     }

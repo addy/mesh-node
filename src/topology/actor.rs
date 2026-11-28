@@ -1,8 +1,7 @@
 use std::sync::Arc;
-
 use std::time::Duration;
 
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -10,11 +9,23 @@ use crate::config::MeshConfig;
 use crate::event::MeshEvent;
 use crate::identity::{NodeId, NodeInfo};
 use crate::membership::actor::MembershipQuery;
-use crate::protocol::messages::Message;
+use crate::plumtree::actor::PlumtreeControl;
+use crate::protocol::messages::{Message, RejectReason};
 use crate::router::InboundMessage;
 use crate::topology::departed::{leave_tombstone_ttl, DepartedPeers};
 use crate::topology::graph::TopologyGraph;
 use crate::transport::iroh::IrohTransport;
+
+/// Maximum concurrent outbound dials spawned by `TopologyActor::rebalance`.
+const REBALANCE_DIAL_PERMITS: usize = 2;
+
+/// Dedicated non-lossy control events delivered to [`TopologyActor`] from
+/// [`MembershipActor`].
+#[derive(Debug, Clone, Copy)]
+pub enum TopologyControl {
+    NodeDied(NodeId),
+    PeerRevoked(NodeId),
+}
 
 /// Commands sent to the TopologyActor from the application API.
 pub enum TopologyCommand {
@@ -27,6 +38,19 @@ pub enum TopologyCommand {
 /// Query sent to MembershipActor to get alive members for rebalancing.
 pub struct AliveQuery(pub oneshot::Sender<Vec<NodeInfo>>);
 
+fn send_plumtree_ctrl(tx: &mpsc::Sender<PlumtreeControl>, msg: PlumtreeControl) {
+    match tx.try_send(msg) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(msg)) => {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(msg).await;
+            });
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
 pub struct TopologyActor {
     our_id: NodeId,
     our_info: NodeInfo,
@@ -34,17 +58,20 @@ pub struct TopologyActor {
     graph: TopologyGraph,
     tcp: Arc<IrohTransport>,
     event_tx: broadcast::Sender<MeshEvent>,
+    plumtree_ctrl_tx: mpsc::Sender<PlumtreeControl>,
     msg_rx: mpsc::Receiver<InboundMessage>,
     cmd_rx: mpsc::Receiver<TopologyCommand>,
+    ctrl_rx: mpsc::Receiver<TopologyControl>,
     disconnect_rx: mpsc::Receiver<NodeId>,
     disconnect_tx: mpsc::Sender<NodeId>,
     alive_query_tx: mpsc::Sender<AliveQuery>,
-    mut_event_rx: broadcast::Receiver<MeshEvent>,
     membership_query_tx: Option<mpsc::Sender<MembershipQuery>>,
     require_invitation: bool,
     /// Peers that announced Leave: not redialled while their tombstone lasts.
     departed: DepartedPeers,
     leave_ttl: Duration,
+    /// Caps concurrent background rebalance dials so `run()` never blocks on `connect()`.
+    rebalance_dial_sem: Arc<Semaphore>,
     shutdown: CancellationToken,
 }
 
@@ -56,8 +83,10 @@ impl TopologyActor {
         config: MeshConfig,
         tcp: Arc<IrohTransport>,
         event_tx: broadcast::Sender<MeshEvent>,
+        plumtree_ctrl_tx: mpsc::Sender<PlumtreeControl>,
         msg_rx: mpsc::Receiver<InboundMessage>,
         cmd_rx: mpsc::Receiver<TopologyCommand>,
+        ctrl_rx: mpsc::Receiver<TopologyControl>,
         disconnect_rx: mpsc::Receiver<NodeId>,
         disconnect_tx: mpsc::Sender<NodeId>,
         alive_query_tx: mpsc::Sender<AliveQuery>,
@@ -66,7 +95,6 @@ impl TopologyActor {
         departed: DepartedPeers,
         shutdown: CancellationToken,
     ) -> Self {
-        let mut_event_rx = event_tx.subscribe();
         let mut graph = TopologyGraph::new(config.min_degree, config.max_degree);
         graph.add_node(our_id);
         let leave_ttl = leave_tombstone_ttl(&config);
@@ -78,16 +106,18 @@ impl TopologyActor {
             graph,
             tcp,
             event_tx,
+            plumtree_ctrl_tx,
             msg_rx,
             cmd_rx,
+            ctrl_rx,
             disconnect_rx,
             disconnect_tx,
             alive_query_tx,
-            mut_event_rx,
             membership_query_tx,
             require_invitation,
             departed,
             leave_ttl,
+            rebalance_dial_sem: Arc::new(Semaphore::new(REBALANCE_DIAL_PERMITS)),
             shutdown,
         }
     }
@@ -109,14 +139,19 @@ impl TopologyActor {
                     self.handle_command(cmd);
                 }
 
-                Some(peer_id) = self.disconnect_rx.recv() => {
-                    self.handle_disconnect(peer_id).await;
+                Some(ctrl) = self.ctrl_rx.recv() => {
+                    match ctrl {
+                        TopologyControl::NodeDied(dead_id) => {
+                            self.handle_node_death(dead_id).await;
+                        }
+                        TopologyControl::PeerRevoked(revoked_id) => {
+                            self.handle_peer_revoked(revoked_id).await;
+                        }
+                    }
                 }
 
-                event = self.mut_event_rx.recv() => {
-                    if let Ok(MeshEvent::NodeDied(dead_id)) = event {
-                        self.handle_node_death(dead_id).await;
-                    }
+                Some(peer_id) = self.disconnect_rx.recv() => {
+                    self.handle_disconnect(peer_id).await;
                 }
 
                 _ = rebalance_interval.tick() => {
@@ -128,13 +163,13 @@ impl TopologyActor {
 
     async fn handle_message(&mut self, sender: NodeId, msg: Message) {
         match msg {
-            Message::ConnectRequest { .. } => {
+            Message::ConnectRequest { nick, .. } => {
                 debug!("ConnectRequest from {sender}");
 
                 if self.check_revocation(*sender.as_bytes()).await {
                     let reject = Message::ConnectReject {
                         from: self.our_id,
-                        reason: "key revoked".to_string(),
+                        reason: RejectReason::KeyRevoked,
                     };
                     self.tcp.send_and_disconnect(sender, reject).await;
                     debug!("Rejected connection from {sender} (key revoked)");
@@ -142,9 +177,14 @@ impl TopologyActor {
                 }
 
                 if self.require_invitation && !self.check_invitation(*sender.as_bytes()).await {
+                    let safe_nick = nick.map(|n| n.chars().take(64).collect());
+                    let _ = self.event_tx.send(MeshEvent::JoinRequested {
+                        peer: sender,
+                        nick: safe_nick,
+                    });
                     let reject = Message::ConnectReject {
                         from: self.our_id,
-                        reason: "no invitation".to_string(),
+                        reason: RejectReason::NoInvitation,
                     };
                     self.tcp.send_and_disconnect(sender, reject).await;
                     debug!("Rejected connection from {sender} (no invitation)");
@@ -169,12 +209,16 @@ impl TopologyActor {
                     self.departed.clear(&sender);
 
                     info!("Accepted connection from {sender}");
+                    send_plumtree_ctrl(
+                        &self.plumtree_ctrl_tx,
+                        PlumtreeControl::ConnectionEstablished(sender),
+                    );
                     let _ = self.event_tx.send(MeshEvent::NodeJoined(sender));
                     let _ = self.event_tx.send(MeshEvent::ConnectionEstablished(sender));
                 } else {
                     let reject = Message::ConnectReject {
                         from: self.our_id,
-                        reason: "at max degree".to_string(),
+                        reason: RejectReason::AtMaxDegree,
                     };
                     self.tcp.send_and_disconnect(sender, reject).await;
                     debug!("Rejected connection from {sender} (at max degree)");
@@ -200,12 +244,20 @@ impl TopologyActor {
                 self.departed.clear(&sender);
                 self.graph.add_node(sender);
                 self.graph.add_edge(self.our_id, sender);
+                send_plumtree_ctrl(
+                    &self.plumtree_ctrl_tx,
+                    PlumtreeControl::ConnectionEstablished(sender),
+                );
                 let _ = self.event_tx.send(MeshEvent::NodeJoined(sender));
                 let _ = self.event_tx.send(MeshEvent::ConnectionEstablished(sender));
             }
 
             Message::ConnectReject { reason, .. } => {
                 warn!("Connection rejected by {sender}: {reason}");
+                let _ = self.event_tx.send(MeshEvent::ConnectionRejected {
+                    peer: sender,
+                    reason,
+                });
                 self.tcp.disconnect(&sender).await;
             }
 
@@ -216,6 +268,10 @@ impl TopologyActor {
                 self.departed.mark(sender);
                 self.graph.remove_node(&sender);
                 self.tcp.disconnect(&sender).await;
+                send_plumtree_ctrl(
+                    &self.plumtree_ctrl_tx,
+                    PlumtreeControl::ConnectionLost(sender),
+                );
                 let _ = self.event_tx.send(MeshEvent::NodeLeft(sender));
                 let _ = self.event_tx.send(MeshEvent::ConnectionLost(sender));
                 self.try_rebalance_if_needed().await;
@@ -279,6 +335,10 @@ impl TopologyActor {
         }
         info!("Peer {peer_id} disconnected");
         self.graph.remove_edge(&self.our_id, &peer_id);
+        send_plumtree_ctrl(
+            &self.plumtree_ctrl_tx,
+            PlumtreeControl::ConnectionLost(peer_id),
+        );
         let _ = self.event_tx.send(MeshEvent::ConnectionLost(peer_id));
 
         if self.tcp.peer_count().await == 0 {
@@ -293,8 +353,27 @@ impl TopologyActor {
     async fn handle_node_death(&mut self, dead_id: NodeId) {
         self.graph.remove_node(&dead_id);
         self.tcp.disconnect(&dead_id).await;
+        send_plumtree_ctrl(
+            &self.plumtree_ctrl_tx,
+            PlumtreeControl::ConnectionLost(dead_id),
+        );
         let _ = self.event_tx.send(MeshEvent::ConnectionLost(dead_id));
         self.try_rebalance_if_needed().await;
+    }
+
+    async fn handle_peer_revoked(&mut self, revoked_id: NodeId) {
+        let had_edge = self.graph.has_edge(&self.our_id, &revoked_id);
+        self.graph.remove_node(&revoked_id);
+        self.tcp.disconnect(&revoked_id).await;
+        send_plumtree_ctrl(
+            &self.plumtree_ctrl_tx,
+            PlumtreeControl::PeerRevoked(revoked_id),
+        );
+        if had_edge {
+            info!("Disconnected revoked peer {revoked_id}");
+            let _ = self.event_tx.send(MeshEvent::ConnectionLost(revoked_id));
+            self.try_rebalance_if_needed().await;
+        }
     }
 
     async fn try_rebalance_if_needed(&mut self) {
@@ -346,23 +425,36 @@ impl TopologyActor {
                     debug!("Skipping revoked candidate {} during rebalance", candidate.id);
                     continue;
                 }
-                let connect_msg = Message::ConnectRequest {
-                    from: self.our_info.clone(),
+                // Spawn outbound dial in a semaphore-bounded background task so
+                // TopologyActor::run never blocks its select! loop on connect().await.
+                let Ok(permit) = self.rebalance_dial_sem.clone().try_acquire_owned() else {
+                    debug!("Rebalance dial concurrency cap reached; deferring {}", candidate.id);
+                    break;
                 };
-                match self
-                    .tcp
-                    .connect(candidate.id, self.disconnect_tx.clone())
-                    .await
-                {
-                    Ok(sender) => {
-                        if sender.send(connect_msg).await.is_ok() {
-                            debug!("Sent ConnectRequest to {} during rebalance", candidate.id);
+                let tcp = self.tcp.clone();
+                let disconnect_tx = self.disconnect_tx.clone();
+                let our_info = self.our_info.clone();
+                let shutdown = self.shutdown.clone();
+                let target_id = candidate.id;
+
+                tokio::spawn(shutdown.run_until_cancelled_owned(async move {
+                    let _permit = permit;
+                    let connect_msg = Message::ConnectRequest {
+                        from: our_info,
+                        nick: None,
+                        join_token: None,
+                    };
+                    match tcp.connect(target_id, disconnect_tx).await {
+                        Ok(sender) => {
+                            if sender.send(connect_msg).await.is_ok() {
+                                debug!("Sent ConnectRequest to {target_id} during rebalance");
+                            }
+                        }
+                        Err(e) => {
+                            warn!("Failed to connect to {target_id} during rebalance: {e}");
                         }
                     }
-                    Err(e) => {
-                        warn!("Failed to connect to {} during rebalance: {e}", candidate.id);
-                    }
-                }
+                }));
             }
         } else if degree > self.graph.max_degree() {
             let excess = degree - self.graph.max_degree();
@@ -373,6 +465,10 @@ impl TopologyActor {
                 if self.graph.degree(&peer) > self.graph.min_degree() {
                     self.graph.remove_edge(&self.our_id, &peer);
                     self.tcp.disconnect(&peer).await;
+                    send_plumtree_ctrl(
+                        &self.plumtree_ctrl_tx,
+                        PlumtreeControl::ConnectionLost(peer),
+                    );
                     info!("Shed connection to {peer} during rebalance");
                     let _ = self.event_tx.send(MeshEvent::ConnectionLost(peer));
                 }

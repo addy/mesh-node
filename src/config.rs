@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use iroh::tls::CaTlsConfig;
@@ -81,6 +82,10 @@ pub struct MeshConfig {
     pub phi_threshold: f64,
     /// Maximum number of heartbeat inter-arrival samples to keep.
     pub phi_max_samples: usize,
+    /// Optional inactivity timeout before expiring a ghost node that has
+    /// fewer than `MIN_SAMPLES` heartbeat intervals. `None` defaults to
+    /// `gossip_interval.saturating_mul(20).max(Duration::from_secs(15))`.
+    pub ghost_timeout: Option<Duration>,
 
     // ── Plumtree ─────────────────────────────────────────────────────
     /// Timeout before grafting on a missing IHave message.
@@ -90,12 +95,19 @@ pub struct MeshConfig {
     /// Maximum number of cached broadcast messages.
     pub max_cached_messages: usize,
 
-    // ── Chat / Identity ────────────────────────────────────────────
+    // ── Chat / Identity / Trust ────────────────────────────────────
     /// Deterministic identity seed (the iroh secret key + ed25519 chat key are
     /// both derived from this). None = random.
     pub keypair_seed: Option<[u8; 32]>,
     /// Require invitation for incoming connections.
     pub require_invitation: bool,
+    /// Optional pinned Founder public key (root of trust and `mesh_id`).
+    /// When `None`, runs in unpinned mode (`mesh_id = [0u8; 32]`) where the
+    /// local key and any sponsor chain leading to it act as trusted roots.
+    pub founder_pub_key: Option<[u8; 32]>,
+    /// Optional file path for durable `0o600` persistence of verified
+    /// invitations and revocations (`TrustStore`).
+    pub trust_store_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for MeshConfig {
@@ -119,11 +131,17 @@ impl std::fmt::Debug for MeshConfig {
             .field("phi_check_interval", &self.phi_check_interval)
             .field("phi_threshold", &self.phi_threshold)
             .field("phi_max_samples", &self.phi_max_samples)
+            .field("ghost_timeout", &self.ghost_timeout)
             .field("ihave_timeout", &self.ihave_timeout)
             .field("ihave_check_interval", &self.ihave_check_interval)
             .field("max_cached_messages", &self.max_cached_messages)
             .field("keypair_seed", &self.keypair_seed.map(|_| "<redacted>"))
             .field("require_invitation", &self.require_invitation)
+            .field(
+                "founder_pub_key",
+                &self.founder_pub_key.map(|k| crate::crypto::to_hex(&k[..4])),
+            )
+            .field("trust_store_path", &self.trust_store_path)
             .finish()
     }
 }
@@ -153,6 +171,7 @@ impl Default for MeshConfig {
             phi_check_interval: Duration::from_secs(1),
             phi_threshold: 8.0,
             phi_max_samples: 200,
+            ghost_timeout: None,
 
             ihave_timeout: Duration::from_millis(500),
             ihave_check_interval: Duration::from_millis(100),
@@ -160,11 +179,26 @@ impl Default for MeshConfig {
 
             keypair_seed: None,
             require_invitation: false,
+            founder_pub_key: None,
+            trust_store_path: None,
         }
     }
 }
 
 impl MeshConfig {
+    /// Effective mesh identifier (`founder_pub_key` when pinned, else `[0u8; 32]`).
+    pub fn mesh_id(&self) -> [u8; 32] {
+        self.founder_pub_key.unwrap_or([0u8; 32])
+    }
+
+    /// Effective inactivity timeout for expiring `< MIN_SAMPLES` ghost nodes.
+    pub fn effective_ghost_timeout(&self) -> Duration {
+        self.ghost_timeout.unwrap_or_else(|| {
+            self.gossip_interval
+                .saturating_mul(20)
+                .max(Duration::from_secs(15))
+        })
+    }
     /// Zeroize any secret material held in this config (`keypair_seed`).
     ///
     /// Note: `Drop` is not implemented directly on `MeshConfig` in Wave 1 because

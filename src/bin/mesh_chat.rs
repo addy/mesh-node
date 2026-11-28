@@ -450,6 +450,14 @@ async fn main() -> anyhow::Result<()> {
                             eprintln!("* {nick} left");
                         }
                     }
+                    Ok(MeshEvent::PeerRevoked(id)) => {
+                        seen_nodes.remove(&id);
+                        let nick = nicks.remove(&id).unwrap_or_else(|| format!("{id}"));
+                        eprintln!("* {nick} was revoked");
+                    }
+                    Ok(MeshEvent::ConnectionRejected { peer, reason }) => {
+                        eprintln!("* Connection rejected by {peer}: {reason}");
+                    }
                     Ok(MeshEvent::ConnectionEstablished(_)) => {}
                     Ok(MeshEvent::ConnectionLost(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {

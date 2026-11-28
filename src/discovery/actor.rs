@@ -317,6 +317,8 @@ impl DiscoveryActor {
             attempted = true;
             let connect_msg = Message::ConnectRequest {
                 from: self.our_info.clone(),
+                nick: None,
+                join_token: None,
             };
             // Back off on every attempt, successful or not: a seed can take
             // the dial and then reject us (no invitation, revoked, at max
@@ -365,6 +367,8 @@ async fn connect_to_peer(
 ) {
     let connect_msg = Message::ConnectRequest {
         from: our_info.clone(),
+        nick: None,
+        join_token: None,
     };
     match tcp.connect(peer, disconnect_tx.clone()).await {
         Ok(sender) => {

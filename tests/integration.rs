@@ -33,11 +33,14 @@ fn test_config() -> MeshConfig {
         phi_check_interval: Duration::from_millis(500),
         phi_threshold: 8.0,
         phi_max_samples: 200,
+        ghost_timeout: None,
         ihave_timeout: Duration::from_millis(300),
         ihave_check_interval: Duration::from_millis(50),
         max_cached_messages: 100,
         keypair_seed: None,
         require_invitation: false,
+        founder_pub_key: None,
+        trust_store_path: None,
     }
 }
 
@@ -1116,7 +1119,7 @@ async fn raw_dial(
 async fn unadmitted_peer_cannot_inject_gossip_or_scuttlebutt_and_unsolicited_accept_disconnects() {
     use futures::sink::SinkExt;
     use mesh_node::identity::NodeInfo;
-    use mesh_node::protocol::messages::{Message, MessageId};
+    use mesh_node::protocol::messages::{Message, MessageId, RejectReason, SignedScuttlebuttEntry};
 
     let node_a = MeshNode::start(MeshConfig {
         require_invitation: true,
@@ -1132,7 +1135,14 @@ async fn unadmitted_peer_cannot_inject_gossip_or_scuttlebutt_and_unsolicited_acc
     write1
         .send(Message::ScuttlebuttDelta {
             from: attacker1,
-            deltas: vec![(attacker1, "nick".into(), b"evil".to_vec(), 1)],
+            deltas: vec![SignedScuttlebuttEntry {
+                node: attacker1,
+                key: "nick".into(),
+                value: b"evil".to_vec(),
+                version: 1,
+                signature: vec![0u8; 64],
+            }],
+            trust_records: vec![],
         })
         .await
         .unwrap();
@@ -1176,12 +1186,14 @@ async fn unadmitted_peer_cannot_inject_gossip_or_scuttlebutt_and_unsolicited_acc
     );
     ep1.close().await;
 
-    // 3. Uninvited peer sends ConnectRequest -> must receive ConnectReject AND have QUIC link closed.
+    // 3. Uninvited peer sends ConnectRequest -> must receive ConnectReject(NoInvitation) AND have QUIC link closed.
     let (ep2, conn2, mut write2, mut read2) = raw_dial(&node_a).await;
     let attacker2 = NodeId(ep2.id());
     write2
         .send(Message::ConnectRequest {
             from: NodeInfo { id: attacker2 },
+            nick: Some("attacker".into()),
+            join_token: None,
         })
         .await
         .unwrap();
@@ -1191,8 +1203,14 @@ async fn unadmitted_peer_cannot_inject_gossip_or_scuttlebutt_and_unsolicited_acc
         .await
         .expect("timed out waiting for ConnectReject");
     assert!(
-        matches!(reply, Some(Ok(Message::ConnectReject { .. }))),
-        "expected ConnectReject, got {reply:?}"
+        matches!(
+            reply,
+            Some(Ok(Message::ConnectReject {
+                reason: RejectReason::NoInvitation,
+                ..
+            }))
+        ),
+        "expected ConnectReject(NoInvitation), got {reply:?}"
     );
     // Even if attacker ignores ConnectReject and keeps its socket open, A must close the QUIC link.
     let closed2 = tokio::time::timeout(Duration::from_secs(3), conn2.closed()).await;
@@ -1274,6 +1292,336 @@ async fn single_seed_with_min_degree_two_does_not_stall_startup() {
     );
     assert!(node_b.connections().await.contains(&node_a.id()));
 
+    node_b.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+}
+
+// ── Wave 2A: Protocol v2, Durable Trust, Active Revocation & Message::Direct ──
+
+/// Active revocation must immediately disconnect an already-connected peer,
+/// emit `PeerRevoked`, exclude the revoked peer from `members()`, and reject
+/// future reconnects with `RejectReason::KeyRevoked`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_revocation_disconnects_connected_peer_and_rejects_reconnect() {
+    use mesh_node::protocol::messages::RejectReason;
+
+    let founder_seed = [21u8; 32];
+    let founder_pub = Keypair::from_seed(founder_seed).pub_key_bytes();
+    let bob_seed = [22u8; 32];
+    let bob_pub = Keypair::from_seed(bob_seed).pub_key_bytes();
+
+    let node_a = MeshNode::start(MeshConfig {
+        keypair_seed: Some(founder_seed),
+        founder_pub_key: Some(founder_pub),
+        require_invitation: true,
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    node_a.invite(bob_pub).await.unwrap();
+
+    let node_b = MeshNode::start(MeshConfig {
+        keypair_seed: Some(bob_seed),
+        founder_pub_key: Some(founder_pub),
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let b_id = node_b.id();
+    let mut events_a = node_a.subscribe();
+    let mut events_b = node_b.subscribe();
+
+    // Wait for A and B to be connected and converged in membership.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if node_a.connections().await.contains(&b_id)
+            && node_a.members().await.iter().any(|m| m.node_id == b_id)
+        {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(node_a.connections().await.contains(&b_id));
+    assert!(node_a.members().await.iter().any(|m| m.node_id == b_id));
+
+    // Founder revokes Bob while Bob is connected.
+    node_a.revoke(bob_pub).await.unwrap();
+
+    // A must emit PeerRevoked(b_id), disconnect B, and remove B from members().
+    let mut saw_peer_revoked = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        while let Ok(ev) = events_a.try_recv() {
+            if matches!(ev, MeshEvent::PeerRevoked(id) if id == b_id) {
+                saw_peer_revoked = true;
+            }
+        }
+        if saw_peer_revoked
+            && !node_a.connections().await.contains(&b_id)
+            && !node_a.members().await.iter().any(|m| m.node_id == b_id)
+        {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_peer_revoked, "A should emit PeerRevoked(B)");
+    assert!(
+        !node_a.connections().await.contains(&b_id),
+        "A must disconnect revoked peer B immediately"
+    );
+    assert!(
+        !node_a.members().await.iter().any(|m| m.node_id == b_id),
+        "A must exclude revoked peer B from members()"
+    );
+
+    // When B retries seeding to A, B must observe ConnectionRejected(KeyRevoked).
+    let mut saw_key_revoked = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), events_b.recv()).await {
+            Ok(Ok(MeshEvent::ConnectionRejected {
+                reason: RejectReason::KeyRevoked,
+                ..
+            })) => {
+                saw_key_revoked = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_key_revoked, "B should receive ConnectionRejected(KeyRevoked)");
+    assert!(!node_a.connections().await.contains(&b_id));
+
+    node_b.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+}
+
+/// Durable trust store + Founder reconnect (`SEC-11`, `SEC-15`):
+/// Invitations and revocations authored by Founder A MUST survive after A
+/// gracefully shuts down (`MeshNode::shutdown`), AND Founder A must be able to
+/// reconnect to Member B (running with `require_invitation: true`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trust_records_survive_creator_leave_and_founder_reconnects() {
+    use mesh_node::invitation::Role;
+    use mesh_node::protocol::messages::RejectReason;
+
+    let founder_seed = [31u8; 32];
+    let founder_pub = Keypair::from_seed(founder_seed).pub_key_bytes();
+    let bob_seed = [32u8; 32];
+    let bob_pub = Keypair::from_seed(bob_seed).pub_key_bytes();
+    let carol_seed = [33u8; 32];
+    let carol_pub = Keypair::from_seed(carol_seed).pub_key_bytes();
+    let dave_seed = [34u8; 32];
+    let dave_pub = Keypair::from_seed(dave_seed).pub_key_bytes();
+
+    let dir = std::env::temp_dir().join(format!(
+        "mesh-node-int-trust-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let bob_trust_path = dir.join("bob-trust.bin");
+
+    // 1. Founder A starts, invites B (Admin), C (Member), and revokes D.
+    let node_a = MeshNode::start(MeshConfig {
+        keypair_seed: Some(founder_seed),
+        founder_pub_key: Some(founder_pub),
+        require_invitation: true,
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    node_a.invite_with_role(bob_pub, Role::Admin, None).await.unwrap();
+    node_a.invite(carol_pub).await.unwrap();
+    node_a.revoke(dave_pub).await.unwrap();
+
+    // 2. Bob connects to A with `require_invitation: true` and persistent trust store.
+    let node_b = MeshNode::start(MeshConfig {
+        keypair_seed: Some(bob_seed),
+        founder_pub_key: Some(founder_pub),
+        trust_store_path: Some(bob_trust_path.clone()),
+        require_invitation: true,
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+
+    // Wait for Scuttlebutt + TrustStore sync from A to B.
+    sleep(Duration::from_secs(2)).await;
+    assert!(node_b.connections().await.contains(&node_a.id()));
+
+    // 3. Founder A gracefully leaves (`shutdown`) — its ephemeral Scuttlebutt state is forgotten by B!
+    let a_id = node_a.id();
+    node_a.shutdown().await.unwrap();
+    sleep(Duration::from_millis(800)).await;
+    assert!(
+        !node_b.members().await.iter().any(|m| m.node_id == a_id),
+        "B should have forgotten A's ephemeral Scuttlebutt namespace"
+    );
+
+    // 4. Carol (invited by A!) connects to B AFTER A is gone -> MUST SUCCEED!
+    let node_c = MeshNode::start(MeshConfig {
+        keypair_seed: Some(carol_seed),
+        founder_pub_key: Some(founder_pub),
+        seed_peers: vec![seed_to(&node_b)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !node_b.connections().await.contains(&node_c.id()) {
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        node_b.connections().await.contains(&node_c.id()),
+        "Carol's invitation authored by A must survive A's graceful leave!"
+    );
+
+    // 5. Dave (revoked by A!) tries connecting to B AFTER A is gone -> MUST BE REJECTED with KeyRevoked!
+    let node_d = MeshNode::start(MeshConfig {
+        keypair_seed: Some(dave_seed),
+        founder_pub_key: Some(founder_pub),
+        seed_peers: vec![seed_to(&node_b)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let mut events_d = node_d.subscribe();
+    let mut dave_rejected = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), events_d.recv()).await {
+            Ok(Ok(MeshEvent::ConnectionRejected {
+                reason: RejectReason::KeyRevoked,
+                ..
+            })) => {
+                dave_rejected = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        dave_rejected || !node_b.connections().await.contains(&node_d.id()),
+        "Dave's revocation authored by A must survive A's graceful leave!"
+    );
+    assert!(!node_b.connections().await.contains(&node_d.id()));
+    node_d.shutdown().await.unwrap();
+
+    // 6. Founder A restarts and reconnects to B (require_invitation: true) -> MUST SUCCEED (SEC-15)!
+    let node_a2 = MeshNode::start(MeshConfig {
+        keypair_seed: Some(founder_seed),
+        founder_pub_key: Some(founder_pub),
+        require_invitation: true,
+        seed_peers: vec![seed_to(&node_b)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !node_b.connections().await.contains(&node_a2.id()) {
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        node_b.connections().await.contains(&node_a2.id()),
+        "Founder A must be able to reconnect to invite-only member B (SEC-15)"
+    );
+
+    // 7. Verify trust store file was persisted to disk.
+    assert!(bob_trust_path.exists(), "Bob's trust store should be persisted on disk");
+
+    node_a2.shutdown().await.unwrap();
+    node_c.shutdown().await.unwrap();
+    node_b.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `Message::Direct` isolation (`SEC-02`):
+/// In a 3-node mesh (A — B — C), a `send_direct_chat` from A to B and a raw
+/// `node.send` from A to B are delivered ONLY to B and NEVER forwarded/delivered
+/// to C (nor emitted as `BroadcastReceived`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_messages_never_flood_third_party_in_three_node_mesh() {
+    // Topology: A -- B -- C (B seeds to A; C seeds to B; min_degree = 1 so A and C don't link directly).
+    let node_a = MeshNode::start(test_config()).await.unwrap();
+    let node_b = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let node_c = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_b)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+
+    // Wait for A--B and B--C links + membership convergence.
+    sleep(Duration::from_secs(2)).await;
+    assert!(node_b.connections().await.contains(&node_a.id()));
+    assert!(node_b.connections().await.contains(&node_c.id()));
+
+    let mut events_b = node_b.subscribe();
+    let mut events_c = node_c.subscribe();
+
+    // 1. Encrypted direct chat from A to B.
+    node_a
+        .send_direct_chat(node_b.id(), b"eyes only for B")
+        .await
+        .unwrap();
+
+    // 2. Raw point-to-point payload from A to B.
+    node_a.send(node_b.id(), b"raw-direct-ping").await.unwrap();
+
+    // Wait for B to receive both.
+    let mut b_got_dm = false;
+    let mut b_got_raw = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !(b_got_dm && b_got_raw) {
+        match tokio::time::timeout(Duration::from_millis(200), events_b.recv()).await {
+            Ok(Ok(MeshEvent::ChatMessageReceived { plaintext, .. }))
+                if plaintext == b"eyes only for B" =>
+            {
+                b_got_dm = true;
+            }
+            Ok(Ok(MeshEvent::DirectMessageReceived { from, payload }))
+                if from == node_a.id() && payload == b"raw-direct-ping" =>
+            {
+                b_got_raw = true;
+            }
+            Ok(Ok(MeshEvent::BroadcastReceived { payload, .. })) => {
+                panic!("Direct message must NEVER be emitted as BroadcastReceived on B: {payload:?}");
+            }
+            _ => {}
+        }
+    }
+    assert!(b_got_dm, "B should receive encrypted direct chat from A");
+    assert!(b_got_raw, "B should receive raw DirectMessageReceived from A");
+
+    // Observe C for 1.5s: C must NEVER receive any BroadcastReceived, ChatMessageReceived,
+    // or DirectMessageReceived triggered by A->B direct sends!
+    let c_deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < c_deadline {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), events_c.recv()).await
+        {
+            match ev {
+                MeshEvent::BroadcastReceived { payload, .. } => {
+                    panic!("C must NEVER receive forwarded BroadcastReceived from A->B direct send: {payload:?}");
+                }
+                MeshEvent::ChatMessageReceived { plaintext, .. } => {
+                    panic!("C must NEVER receive A->B DM: {plaintext:?}");
+                }
+                MeshEvent::DirectMessageReceived { payload, .. } => {
+                    panic!("C must NEVER receive A->B raw direct payload: {payload:?}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    node_c.shutdown().await.unwrap();
     node_b.shutdown().await.unwrap();
     node_a.shutdown().await.unwrap();
 }

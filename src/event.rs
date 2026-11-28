@@ -1,5 +1,6 @@
 use crate::chat::message::Channel;
 use crate::identity::NodeId;
+use crate::protocol::messages::RejectReason;
 
 /// Events emitted by the mesh for consumers.
 #[derive(Debug, Clone)]
@@ -10,9 +11,9 @@ pub enum MeshEvent {
     NodeLeft(NodeId),
     /// Phi accrual detector declared a node dead.
     NodeDied(NodeId),
-    /// A direct TCP connection was established with a peer.
+    /// A direct QUIC connection was established with a peer.
     ConnectionEstablished(NodeId),
-    /// A direct TCP connection was lost.
+    /// A direct QUIC connection was lost.
     ConnectionLost(NodeId),
     /// A Plumtree broadcast message was received.
     BroadcastReceived {
@@ -20,7 +21,12 @@ pub enum MeshEvent {
         origin: NodeId,
         payload: Vec<u8>,
     },
-    /// Membership state changed (join/leave/death).
+    /// A point-to-point non-chat direct message was received.
+    DirectMessageReceived {
+        from: NodeId,
+        payload: Vec<u8>,
+    },
+    /// Membership state changed (join/leave/death/revocation).
     MembershipChanged,
     /// Topology rebalancing started.
     GraphRebalancing,
@@ -30,6 +36,18 @@ pub enum MeshEvent {
     Disconnected,
     /// Recovery mode entered.
     Recovering,
+    /// A peer's key was revoked and actively evicted from the mesh.
+    PeerRevoked(NodeId),
+    /// An outbound connection attempt was explicitly rejected by the peer.
+    ConnectionRejected {
+        peer: NodeId,
+        reason: RejectReason,
+    },
+    /// An uninvited peer knocked with a `ConnectRequest` while in invite-only mode.
+    JoinRequested {
+        peer: NodeId,
+        nick: Option<String>,
+    },
     /// An encrypted chat message was received and decrypted.
     ChatMessageReceived {
         sender_pub_key: [u8; 32],

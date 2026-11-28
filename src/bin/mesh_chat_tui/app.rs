@@ -541,6 +541,16 @@ impl App {
                     self.push_system_msg(format!("{nick} left"));
                 }
             }
+            MeshEvent::PeerRevoked(id) => {
+                self.pending_join_logs.retain(|(nid, _)| *nid != id);
+                let nick = self.nick_for_node(id);
+                self.seen_nodes.remove(&id);
+                self.pending_actions.push(Action::RefreshMembers);
+                self.push_system_msg(format!("{nick} was revoked"));
+            }
+            MeshEvent::ConnectionRejected { peer, reason } => {
+                self.set_status(format!("Rejected by {peer}: {reason}"));
+            }
             MeshEvent::Disconnected => {
                 self.set_status("Disconnected!".into());
             }

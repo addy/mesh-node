@@ -127,6 +127,20 @@ async fn main() -> anyhow::Result<()> {
                         MeshEvent::BroadcastReceived { from, origin, payload } => {
                             info!("[{node_id}] Broadcast from {origin} via {from}: {} bytes", payload.len());
                         }
+                        MeshEvent::DirectMessageReceived { from, payload } => {
+                            info!("[{node_id}] Direct message from {from}: {} bytes", payload.len());
+                        }
+                        MeshEvent::PeerRevoked(id) => {
+                            seen_nodes.remove(&id);
+                            warn!("[{node_id}] Peer revoked: {id}");
+                        }
+                        MeshEvent::ConnectionRejected { peer, reason } => {
+                            warn!("[{node_id}] Connection rejected by {peer}: {reason}");
+                        }
+                        MeshEvent::JoinRequested { peer, nick } => {
+                            let label = nick.as_deref().unwrap_or("unknown");
+                            info!("[{node_id}] Join requested by {peer} ({label})");
+                        }
                         MeshEvent::ChatMessageReceived { sender_node_id, plaintext, .. } => {
                             let sender = sender_node_id
                                 .map_or_else(|| "unknown".to_string(), |id| format!("{id}"));

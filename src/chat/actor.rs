@@ -47,18 +47,21 @@ pub struct ChatActor {
     membership_query_tx: mpsc::Sender<MembershipQuery>,
     event_tx: broadcast::Sender<MeshEvent>,
     mut_event_rx: broadcast::Receiver<MeshEvent>,
+    direct_msg_rx: mpsc::Receiver<(NodeId, Vec<u8>)>,
     history: ChatHistory,
     cmd_rx: mpsc::Receiver<ChatCommand>,
     shutdown: CancellationToken,
 }
 
 impl ChatActor {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         our_node_id: NodeId,
         keypair: &Keypair,
         plumtree_cmd_tx: mpsc::Sender<PlumtreeCommand>,
         membership_query_tx: mpsc::Sender<MembershipQuery>,
         event_tx: broadcast::Sender<MeshEvent>,
+        direct_msg_rx: mpsc::Receiver<(NodeId, Vec<u8>)>,
         cmd_rx: mpsc::Receiver<ChatCommand>,
         shutdown: CancellationToken,
     ) -> Self {
@@ -74,6 +77,7 @@ impl ChatActor {
             membership_query_tx,
             event_tx,
             mut_event_rx,
+            direct_msg_rx,
             history: ChatHistory::new(10_000),
             cmd_rx,
             shutdown,
@@ -87,6 +91,9 @@ impl ChatActor {
 
                 Some(cmd) = self.cmd_rx.recv() => {
                     self.handle_command(cmd).await;
+                }
+                Some((sender, payload)) = self.direct_msg_rx.recv() => {
+                    self.handle_direct(sender, payload).await;
                 }
                 event = self.mut_event_rx.recv() => {
                     if let Ok(MeshEvent::BroadcastReceived { origin, payload, .. }) = event {
@@ -257,11 +264,21 @@ impl ChatActor {
         Ok(())
     }
 
-    async fn handle_broadcast(&mut self, origin: NodeId, payload: Vec<u8>) {
+    /// Handle an authenticated point-to-point `Message::Direct` payload.
+    /// Payloads beginning with `CHAT_MAGIC` are processed as chat protocol
+    /// messages (DMs, `SyncRequest`, `SyncResponse`); all other payloads are
+    /// emitted as `MeshEvent::DirectMessageReceived`.
+    async fn handle_direct(&mut self, sender: NodeId, payload: Vec<u8>) {
+        if payload.first() != Some(&CHAT_MAGIC) {
+            let _ = self.event_tx.send(MeshEvent::DirectMessageReceived {
+                from: sender,
+                payload,
+            });
+            return;
+        }
         let Some(wire_msg) = parse_wire_payload(&payload) else {
             return;
         };
-
         match wire_msg {
             ChatWireMessage::Chat(chat_msg) => {
                 self.process_incoming_chat(&chat_msg).await;
@@ -272,9 +289,9 @@ impl ChatActor {
                 target_node_id,
             } => {
                 if target_node_id == self.our_node_id {
-                    if origin.as_bytes() != &requester_pub_key {
+                    if sender.as_bytes() != &requester_pub_key {
                         warn!(
-                            "Ignoring SyncRequest from {origin} with mismatched requester_pub_key"
+                            "Ignoring SyncRequest from {sender} with mismatched requester_pub_key"
                         );
                         return;
                     }
@@ -285,6 +302,20 @@ impl ChatActor {
                 for msg in &messages {
                     self.process_incoming_chat(msg).await;
                 }
+            }
+        }
+    }
+
+    async fn handle_broadcast(&mut self, _origin: NodeId, payload: Vec<u8>) {
+        let Some(wire_msg) = parse_wire_payload(&payload) else {
+            return;
+        };
+
+        // Over Plumtree Gossip, only accept public Channel::Broadcast chat messages;
+        // DMs and history sync travel strictly point-to-point over Message::Direct.
+        if let ChatWireMessage::Chat(chat_msg) = wire_msg {
+            if matches!(chat_msg.channel, Channel::Broadcast) {
+                self.process_incoming_chat(&chat_msg).await;
             }
         }
     }
@@ -464,6 +495,7 @@ mod tests {
         let (plumtree_tx, mut plumtree_rx) = mpsc::channel::<PlumtreeCommand>(16);
         let (membership_tx, mut membership_rx) = mpsc::channel::<MembershipQuery>(16);
         let (event_tx, _) = broadcast::channel(16);
+        let (_direct_tx, direct_rx) = mpsc::channel(16);
         let (_cmd_tx, cmd_rx) = mpsc::channel(16);
         let shutdown = CancellationToken::new();
 
@@ -490,6 +522,7 @@ mod tests {
             plumtree_tx,
             membership_tx,
             event_tx,
+            direct_rx,
             cmd_rx,
             shutdown,
         );
@@ -545,6 +578,72 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decrypted, b"public broadcast");
+
+        drop(actor);
+        let _ = membership_task.await;
+    }
+
+    #[tokio::test]
+    async fn handle_direct_routes_non_chat_and_rejects_spoofed_sync_request() {
+        let our_kp = Keypair::generate();
+        let our_id = NodeId(iroh::SecretKey::from_bytes(&[3u8; 32]).public());
+        let peer_a = NodeId::random();
+        let peer_b = NodeId::random();
+
+        let (plumtree_tx, mut plumtree_rx) = mpsc::channel::<PlumtreeCommand>(16);
+        let (membership_tx, mut membership_rx) = mpsc::channel::<MembershipQuery>(16);
+        let (event_tx, mut event_rx) = broadcast::channel(16);
+        let (_direct_tx, direct_rx) = mpsc::channel(16);
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let shutdown = CancellationToken::new();
+
+        let membership_task = tokio::spawn(async move {
+            while let Some(q) = membership_rx.recv().await {
+                match q {
+                    MembershipQuery::GetAllPubKeys { reply } => {
+                        let _ = reply.send(vec![
+                            (peer_a, *peer_a.as_bytes()),
+                            (peer_b, *peer_b.as_bytes()),
+                        ]);
+                    }
+                    MembershipQuery::CheckRevocation { reply, .. } => {
+                        let _ = reply.send(false);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut actor = ChatActor::new(
+            our_id,
+            &our_kp,
+            plumtree_tx,
+            membership_tx,
+            event_tx,
+            direct_rx,
+            cmd_rx,
+            shutdown,
+        );
+
+        // 1. Non-chat payload emits MeshEvent::DirectMessageReceived.
+        actor.handle_direct(peer_a, b"raw-app-payload".to_vec()).await;
+        match event_rx.try_recv().unwrap() {
+            MeshEvent::DirectMessageReceived { from, payload } => {
+                assert_eq!(from, peer_a);
+                assert_eq!(payload, b"raw-app-payload");
+            }
+            other => panic!("expected DirectMessageReceived, got {other:?}"),
+        }
+
+        // 2. SyncRequest where authenticated sender != requester_pub_key must be ignored.
+        let spoofed_sync = encode_wire_payload(&ChatWireMessage::SyncRequest {
+            after_ms: 0,
+            requester_pub_key: *peer_b.as_bytes(),
+            target_node_id: our_id,
+        })
+        .unwrap();
+        actor.handle_direct(peer_a, spoofed_sync).await;
+        assert!(plumtree_rx.try_recv().is_err());
 
         drop(actor);
         let _ = membership_task.await;

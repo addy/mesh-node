@@ -1,0 +1,927 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use tracing::warn;
+
+use crate::error::{MeshError, Result};
+use crate::invitation::{self, Invitation, Revocation, Role, TrustRecord};
+
+/// Maximum number of verified trust records held in a [`TrustStore`].
+pub const MAX_TRUST_RECORDS: usize = 4_096;
+
+/// Maximum number of trust records sent in a single `ScuttlebuttDelta`.
+pub const MAX_TRUST_RECORDS_PER_DELTA: usize = 256;
+
+/// On-disk file header for persisted trust stores.
+const TRUST_STORE_MAGIC: &[u8; 8] = b"MESHTRS2";
+
+/// Maximum on-disk file size accepted when loading a persisted trust store (8 MiB).
+const MAX_TRUST_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Evaluated snapshot of the trust graph at a given timestamp.
+#[derive(Debug, Default)]
+struct TrustEvaluation {
+    roots: HashSet<[u8; 32]>,
+    roles: HashMap<[u8; 32], Role>,
+    depth: HashMap<[u8; 32], usize>,
+    /// Forward edges (`depth[u] < depth[v]`) in the BFS invitation DAG from roots.
+    forward_children: HashMap<[u8; 32], HashSet<[u8; 32]>>,
+    revoked: HashSet<[u8; 32]>,
+    authorized_records: HashSet<[u8; 32]>,
+}
+
+impl TrustEvaluation {
+    /// Returns true if `target` is strictly in `revoker`'s forward invitation subtree.
+    fn is_strict_descendant(&self, revoker: &[u8; 32], target: &[u8; 32]) -> bool {
+        if revoker == target {
+            return false;
+        }
+        let Some(&revoker_depth) = self.depth.get(revoker) else {
+            return false;
+        };
+        let Some(&target_depth) = self.depth.get(target) else {
+            return false;
+        };
+        if target_depth <= revoker_depth {
+            return false;
+        }
+
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(*revoker);
+        visited.insert(*revoker);
+
+        while let Some(curr) = queue.pop_front() {
+            if let Some(children) = self.forward_children.get(&curr) {
+                for &child in children {
+                    if child == *target {
+                        return true;
+                    }
+                    if visited.insert(child) {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Check whether `rev` is authorized under this evaluation snapshot.
+    fn is_revocation_authorized(&self, rev: &Revocation) -> bool {
+        // Never revoke a root / Founder, and revoked keys have no authority.
+        if self.roots.contains(&rev.revoked_pub_key) {
+            return false;
+        }
+        if self.revoked.contains(&rev.revoker_pub_key) {
+            return false;
+        }
+        let Some(&revoker_role) = self.roles.get(&rev.revoker_pub_key) else {
+            return false;
+        };
+        let target_role = self.roles.get(&rev.revoked_pub_key).copied();
+        match revoker_role {
+            Role::Founder => !matches!(target_role, Some(Role::Founder)),
+            Role::Admin => !matches!(target_role, Some(Role::Founder | Role::Admin)),
+            Role::Member => {
+                matches!(target_role, Some(Role::Member))
+                    && self.is_strict_descendant(&rev.revoker_pub_key, &rev.revoked_pub_key)
+            }
+        }
+    }
+}
+
+/// Durable, mesh-wide store of cryptographically verified [`TrustRecord`]s
+/// (invitations and revocations), completely independent of ephemeral
+/// per-node Scuttlebutt namespaces.
+///
+/// Records survive permanently even after their author gracefully leaves or
+/// dies, and optionally persist atomically (`0o600`) to disk across restarts.
+pub struct TrustStore {
+    mesh_id: [u8; 32],
+    founder_pub_key: Option<[u8; 32]>,
+    our_pub_key: [u8; 32],
+    records: HashMap<[u8; 32], TrustRecord>,
+    persist_path: Option<PathBuf>,
+}
+
+impl TrustStore {
+    /// Create a new [`TrustStore`]. If `persist_path` is provided and exists,
+    /// verified records are loaded from disk immediately.
+    pub fn new(
+        our_pub_key: [u8; 32],
+        founder_pub_key: Option<[u8; 32]>,
+        persist_path: Option<PathBuf>,
+    ) -> Self {
+        let mesh_id = founder_pub_key.unwrap_or([0u8; 32]);
+        let mut store = Self {
+            mesh_id,
+            founder_pub_key,
+            our_pub_key,
+            records: HashMap::new(),
+            persist_path: None,
+        };
+
+        if let Some(ref path) = persist_path {
+            match load_records_from_disk(path) {
+                Ok(Some(loaded)) => {
+                    let now = invitation::now_ms();
+                    let _ = store.apply_records(loaded, now);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("Failed to load trust store from {}: {e}", path.display());
+                }
+            }
+        }
+        store.persist_path = persist_path;
+        store
+    }
+
+    pub fn mesh_id(&self) -> [u8; 32] {
+        self.mesh_id
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// All verified record IDs currently stored.
+    pub fn record_ids(&self) -> Vec<[u8; 32]> {
+        self.records.keys().copied().collect()
+    }
+
+    /// Whether `their_ids` lists at least one record ID we do not hold yet
+    /// (and we still have capacity to store new records).
+    pub fn is_behind(&self, their_ids: &[[u8; 32]]) -> bool {
+        if self.records.len() >= MAX_TRUST_RECORDS {
+            return false;
+        }
+        their_ids
+            .iter()
+            .take(MAX_TRUST_RECORDS)
+            .any(|id| !self.records.contains_key(id))
+    }
+
+    /// Return verified records we hold that are missing from `their_ids`,
+    /// ordered topologically (invitations by ascending BFS depth first, then
+    /// revocations) and capped at `max_count`.
+    pub fn missing_for(&self, their_ids: &[[u8; 32]], max_count: usize) -> Vec<TrustRecord> {
+        let their_set: HashSet<&[u8; 32]> = their_ids.iter().take(MAX_TRUST_RECORDS).collect();
+        let eval = self.evaluate_records(&self.records, invitation::now_ms());
+
+        let mut missing: Vec<(u8, usize, &TrustRecord)> = self
+            .records
+            .iter()
+            .filter(|(id, _)| !their_set.contains(id))
+            .map(|(_, rec)| match rec {
+                TrustRecord::Invitation(inv) => {
+                    let depth = eval.depth.get(&inv.sponsor_pub_key).copied().unwrap_or(usize::MAX);
+                    (0u8, depth, rec)
+                }
+                TrustRecord::Revocation(_) => (1u8, usize::MAX, rec),
+            })
+            .collect();
+
+        missing.sort_by_key(|(kind, depth, _)| (*kind, *depth));
+        missing
+            .into_iter()
+            .take(max_count)
+            .map(|(_, _, rec)| rec.clone())
+            .collect()
+    }
+
+    /// Returns `true` if `pub_key` is currently an authorized, non-revoked
+    /// member (or trusted root) of the mesh at `now_ms`.
+    pub fn is_invited(&self, pub_key: &[u8; 32], now_ms: u64) -> bool {
+        let eval = self.evaluate_records(&self.records, now_ms);
+        !eval.revoked.contains(pub_key) && eval.roles.contains_key(pub_key)
+    }
+
+    /// Returns `true` if `pub_key` has an active, authorized revocation at `now_ms`.
+    pub fn is_revoked(&self, pub_key: &[u8; 32], now_ms: u64) -> bool {
+        let eval = self.evaluate_records(&self.records, now_ms);
+        eval.revoked.contains(pub_key)
+    }
+
+    /// Returns the effective role of `pub_key` if admitted and not revoked.
+    pub fn role_of(&self, pub_key: &[u8; 32], now_ms: u64) -> Option<Role> {
+        let eval = self.evaluate_records(&self.records, now_ms);
+        if eval.revoked.contains(pub_key) {
+            return None;
+        }
+        eval.roles.get(pub_key).copied()
+    }
+
+    /// Validate and insert a locally created [`Invitation`].
+    /// Returns `Ok(true)` if newly inserted, `Ok(false)` if already present.
+    pub fn insert_local_invitation(&mut self, inv: Invitation, now_ms: u64) -> Result<bool> {
+        if inv.mesh_id != self.mesh_id {
+            return Err(MeshError::Unauthorized("invitation mesh_id mismatch".into()));
+        }
+        if !invitation::verify_invitation(&inv, now_ms) {
+            return Err(MeshError::Unauthorized(
+                "invalid, expired, self-signed, or founder-role invitation".into(),
+            ));
+        }
+        let eval = self.evaluate_records(&self.records, now_ms);
+        if eval.revoked.contains(&inv.sponsor_pub_key) {
+            return Err(MeshError::Unauthorized("sponsor key is revoked".into()));
+        }
+        let Some(&sponsor_role) = eval.roles.get(&inv.sponsor_pub_key) else {
+            return Err(MeshError::Unauthorized("sponsor is not an admitted member".into()));
+        };
+        if !sponsor_role.can_invite(inv.role) {
+            return Err(MeshError::Unauthorized(format!(
+                "{sponsor_role} cannot invite role {}",
+                inv.role
+            )));
+        }
+        if eval.revoked.contains(&inv.invitee_pub_key) {
+            return Err(MeshError::Unauthorized(
+                "cannot invite a revoked public key".into(),
+            ));
+        }
+
+        let record = TrustRecord::Invitation(inv);
+        let id = record.record_id();
+        if self.records.contains_key(&id) {
+            return Ok(false);
+        }
+        if self.records.len() >= MAX_TRUST_RECORDS {
+            return Err(MeshError::Config("trust store capacity reached".into()));
+        }
+        self.records.insert(id, record);
+        self.persist_if_configured();
+        Ok(true)
+    }
+
+    /// Validate and insert a locally created [`Revocation`].
+    /// Returns `Ok(true)` if `rev.revoked_pub_key` newly transitioned to revoked.
+    pub fn insert_local_revocation(&mut self, rev: Revocation, now_ms: u64) -> Result<bool> {
+        if rev.mesh_id != self.mesh_id {
+            return Err(MeshError::Unauthorized("revocation mesh_id mismatch".into()));
+        }
+        if !invitation::verify_revocation(&rev) {
+            return Err(MeshError::Unauthorized(
+                "invalid or self-targeted revocation".into(),
+            ));
+        }
+        let eval = self.evaluate_records(&self.records, now_ms);
+        if !eval.is_revocation_authorized(&rev) {
+            return Err(MeshError::Unauthorized(
+                "revoker lacks authority to revoke target key".into(),
+            ));
+        }
+        let was_revoked = eval.revoked.contains(&rev.revoked_pub_key);
+        let record = TrustRecord::Revocation(rev);
+        let id = record.record_id();
+        if !self.records.contains_key(&id) {
+            if self.records.len() >= MAX_TRUST_RECORDS {
+                return Err(MeshError::Config("trust store capacity reached".into()));
+            }
+            self.records.insert(id, record);
+            self.persist_if_configured();
+        }
+        Ok(!was_revoked)
+    }
+
+    /// Verify and merge incoming [`TrustRecord`]s (from gossip or disk).
+    ///
+    /// Evaluates the combined graph in a fixed-point pass so out-of-order
+    /// delegation chains (`[Admin->Member, Founder->Admin]`) converge in a
+    /// single batch while outsider-signed / unauthorized records are rejected
+    /// and never occupy store capacity.
+    ///
+    /// Returns the public keys that newly transitioned from non-revoked to revoked.
+    pub fn apply_records(&mut self, incoming: Vec<TrustRecord>, now_ms: u64) -> Vec<[u8; 32]> {
+        if incoming.is_empty() {
+            return Vec::new();
+        }
+
+        let revoked_before = self.evaluate_records(&self.records, now_ms).revoked;
+
+        let mut candidates: HashMap<[u8; 32], TrustRecord> = HashMap::new();
+        for rec in incoming.into_iter().take(MAX_TRUST_RECORDS) {
+            if *rec.mesh_id() != self.mesh_id {
+                continue;
+            }
+            let valid = match &rec {
+                TrustRecord::Invitation(inv) => invitation::verify_invitation(inv, now_ms),
+                TrustRecord::Revocation(rev) => {
+                    invitation::verify_revocation(rev)
+                        && self.founder_pub_key.is_none_or(|f| rev.revoked_pub_key != f)
+                }
+            };
+            if !valid {
+                continue;
+            }
+            let id = rec.record_id();
+            if self.records.contains_key(&id) {
+                continue;
+            }
+            candidates.insert(id, rec);
+        }
+
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        // Evaluate combined records (existing + cryptographically valid candidates).
+        let mut combined = self.records.clone();
+        for (id, rec) in &candidates {
+            combined.insert(*id, rec.clone());
+        }
+        let eval = self.evaluate_records(&combined, now_ms);
+
+        let mut added = false;
+        for (id, rec) in candidates {
+            if self.records.len() >= MAX_TRUST_RECORDS {
+                warn!("TrustStore capacity ({MAX_TRUST_RECORDS}) reached; dropping excess record");
+                break;
+            }
+            if eval.authorized_records.contains(&id) {
+                self.records.insert(id, rec);
+                added = true;
+            }
+        }
+
+        if added {
+            self.persist_if_configured();
+        }
+
+        let revoked_after = self.evaluate_records(&self.records, now_ms).revoked;
+        revoked_after
+            .into_iter()
+            .filter(|pk| !revoked_before.contains(pk))
+            .collect()
+    }
+
+    /// Compute the effective trust graph (roots, roles, BFS depths, forward
+    /// sponsor DAG, active revocations, and authorized record IDs) at `now_ms`.
+    fn evaluate_records(
+        &self,
+        records: &HashMap<[u8; 32], TrustRecord>,
+        now_ms: u64,
+    ) -> TrustEvaluation {
+        let mut valid_invs: Vec<([u8; 32], &Invitation)> = Vec::new();
+        let mut valid_revs: Vec<([u8; 32], &Revocation)> = Vec::new();
+
+        for (&id, rec) in records {
+            if *rec.mesh_id() != self.mesh_id {
+                continue;
+            }
+            match rec {
+                TrustRecord::Invitation(inv) => {
+                    if invitation::verify_invitation(inv, now_ms) {
+                        valid_invs.push((id, inv));
+                    }
+                }
+                TrustRecord::Revocation(rev) => {
+                    if invitation::verify_revocation(rev) {
+                        valid_revs.push((id, rev));
+                    }
+                }
+            }
+        }
+
+        // Determine trusted roots.
+        let roots: HashSet<[u8; 32]> = match self.founder_pub_key {
+            Some(founder) => HashSet::from([founder]),
+            None => self.compute_unpinned_roots(&valid_invs),
+        };
+
+        let mut revoked: HashSet<[u8; 32]> = HashSet::new();
+        let mut authorized_revs: HashSet<[u8; 32]> = HashSet::new();
+
+        // Fixed-point loop: compute roles/DAG excluding currently-revoked keys,
+        // then apply all revocations authorized under that graph, repeating
+        // until no new keys are revoked.
+        let (roles, depth, forward_children, authorized_invs) = loop {
+            let (roles, depth, forward_children, authorized_invs) =
+                compute_invitation_dag(&roots, &valid_invs, &revoked);
+
+            let snapshot = TrustEvaluation {
+                roots: roots.clone(),
+                roles,
+                depth,
+                forward_children,
+                revoked: revoked.clone(),
+                authorized_records: HashSet::new(),
+            };
+
+            let mut newly_revoked = Vec::new();
+            for &(rev_id, rev) in &valid_revs {
+                if snapshot.is_revocation_authorized(rev) {
+                    authorized_revs.insert(rev_id);
+                    if !revoked.contains(&rev.revoked_pub_key) {
+                        newly_revoked.push(rev.revoked_pub_key);
+                    }
+                }
+            }
+
+            if newly_revoked.is_empty() {
+                break (
+                    snapshot.roles,
+                    snapshot.depth,
+                    snapshot.forward_children,
+                    authorized_invs,
+                );
+            }
+            for pk in newly_revoked {
+                revoked.insert(pk);
+            }
+        };
+
+        let mut authorized_records = authorized_invs;
+        authorized_records.extend(authorized_revs);
+
+        TrustEvaluation {
+            roots,
+            roles,
+            depth,
+            forward_children,
+            revoked,
+            authorized_records,
+        }
+    }
+
+    /// In unpinned mode (`founder_pub_key == None`), `our_pub_key` is a trusted
+    /// root, and any valid invitation chain leading to `our_pub_key` elevates
+    /// the top-level sponsor(s) of that chain to trusted roots (so Founder
+    /// reconnect succeeds even without pinning). Descendants of `our_pub_key`
+    /// cannot become ancestors via back-edges.
+    fn compute_unpinned_roots(&self, valid_invs: &[([u8; 32], &Invitation)]) -> HashSet<[u8; 32]> {
+        // First collect keys reachable forward from our_pub_key so a descendant
+        // cannot forge a back-edge to claim root status.
+        let mut our_descendants = HashSet::new();
+        let mut fwd = VecDeque::new();
+        fwd.push_back(self.our_pub_key);
+        while let Some(curr) = fwd.pop_front() {
+            for &(_, inv) in valid_invs {
+                if inv.sponsor_pub_key == curr
+                    && inv.invitee_pub_key != self.our_pub_key
+                    && our_descendants.insert(inv.invitee_pub_key)
+                {
+                    fwd.push_back(inv.invitee_pub_key);
+                }
+            }
+        }
+
+        // Walk backwards along valid invitations to our_pub_key.
+        let mut ancestors = HashSet::from([self.our_pub_key]);
+        let mut back = VecDeque::new();
+        back.push_back(self.our_pub_key);
+        while let Some(curr) = back.pop_front() {
+            for &(_, inv) in valid_invs {
+                if inv.invitee_pub_key == curr
+                    && !our_descendants.contains(&inv.sponsor_pub_key)
+                    && ancestors.insert(inv.sponsor_pub_key)
+                {
+                    back.push_back(inv.sponsor_pub_key);
+                }
+            }
+        }
+
+        // Top-level ancestors (those without a sponsor inside `ancestors`) are roots.
+        let mut roots: HashSet<[u8; 32]> = ancestors
+            .iter()
+            .copied()
+            .filter(|k| {
+                !valid_invs
+                    .iter()
+                    .any(|(_, inv)| inv.invitee_pub_key == *k && ancestors.contains(&inv.sponsor_pub_key))
+            })
+            .collect();
+
+        if roots.is_empty() {
+            roots.insert(self.our_pub_key);
+        }
+        roots
+    }
+
+    fn persist_if_configured(&self) {
+        let Some(ref path) = self.persist_path else {
+            return;
+        };
+        let records: Vec<TrustRecord> = self.records.values().cloned().collect();
+        if let Err(e) = save_records_to_disk(path, &records) {
+            warn!("Failed to persist trust store to {}: {e}", path.display());
+        }
+    }
+}
+
+/// Build the BFS invitation DAG and role map starting from `roots`, skipping
+/// any key in `revoked`.
+#[allow(clippy::type_complexity)]
+fn compute_invitation_dag(
+    roots: &HashSet<[u8; 32]>,
+    valid_invs: &[([u8; 32], &Invitation)],
+    revoked: &HashSet<[u8; 32]>,
+) -> (
+    HashMap<[u8; 32], Role>,
+    HashMap<[u8; 32], usize>,
+    HashMap<[u8; 32], HashSet<[u8; 32]>>,
+    HashSet<[u8; 32]>,
+) {
+    let mut roles: HashMap<[u8; 32], Role> = HashMap::new();
+    let mut depth: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut forward_children: HashMap<[u8; 32], HashSet<[u8; 32]>> = HashMap::new();
+    let mut authorized_invs: HashSet<[u8; 32]> = HashSet::new();
+
+    for &r in roots {
+        roles.insert(r, Role::Founder);
+        depth.insert(r, 0);
+    }
+
+    // Repeatedly relax invitations until fixed point (handles arbitrary chain
+    // depth and role upgrades from Member -> Admin if a Founder later promotes).
+    loop {
+        let mut progressed = false;
+        for &(inv_id, inv) in valid_invs {
+            if revoked.contains(&inv.sponsor_pub_key) {
+                continue;
+            }
+            let Some(&sponsor_role) = roles.get(&inv.sponsor_pub_key) else {
+                continue;
+            };
+            if !sponsor_role.can_invite(inv.role) {
+                continue;
+            }
+            // The sponsor IS authorized to issue this invitation, even if the
+            // invitee was later revoked (storing the record lets peers see the
+            // full history without re-requesting it).
+            authorized_invs.insert(inv_id);
+
+            if revoked.contains(&inv.invitee_pub_key) {
+                continue;
+            }
+
+            let sponsor_depth = depth[&inv.sponsor_pub_key];
+            let candidate_depth = sponsor_depth.saturating_add(1);
+            match depth.get(&inv.invitee_pub_key).copied() {
+                None => {
+                    depth.insert(inv.invitee_pub_key, candidate_depth);
+                    progressed = true;
+                }
+                Some(existing) if candidate_depth < existing => {
+                    depth.insert(inv.invitee_pub_key, candidate_depth);
+                    progressed = true;
+                }
+                _ => {}
+            }
+
+            match roles.get(&inv.invitee_pub_key).copied() {
+                None => {
+                    roles.insert(inv.invitee_pub_key, inv.role);
+                    progressed = true;
+                }
+                Some(existing) if inv.role.rank() > existing.rank() => {
+                    roles.insert(inv.invitee_pub_key, inv.role);
+                    progressed = true;
+                }
+                _ => {}
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    // Build forward sponsor edges strictly respecting BFS depth (`depth[u] < depth[v]`),
+    // eliminating cycles, back-edges, and sibling hijacks.
+    for &(_, inv) in valid_invs {
+        if revoked.contains(&inv.sponsor_pub_key) || revoked.contains(&inv.invitee_pub_key) {
+            continue;
+        }
+        let Some(&sponsor_role) = roles.get(&inv.sponsor_pub_key) else {
+            continue;
+        };
+        if !sponsor_role.can_invite(inv.role) {
+            continue;
+        }
+        if let (Some(&du), Some(&dv)) = (depth.get(&inv.sponsor_pub_key), depth.get(&inv.invitee_pub_key)) {
+            if du < dv {
+                forward_children
+                    .entry(inv.sponsor_pub_key)
+                    .or_default()
+                    .insert(inv.invitee_pub_key);
+            }
+        }
+    }
+
+    (roles, depth, forward_children, authorized_invs)
+}
+
+/// Atomically persist trust records to `path` with `0o600` permissions on Unix.
+fn save_records_to_disk(path: &Path, records: &[TrustRecord]) -> io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let body = bincode::serialize(records).map_err(io::Error::other)?;
+    let mut data = Vec::with_capacity(TRUST_STORE_MAGIC.len() + body.len());
+    data.extend_from_slice(TRUST_STORE_MAGIC);
+    data.extend_from_slice(&body);
+
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".{:016x}.tmp", rand::random::<u64>()));
+    let tmp = path.with_file_name(tmp_name);
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = options.open(&tmp).and_then(|mut file| {
+        file.write_all(&data)?;
+        file.sync_all()
+    });
+    let result = result.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Load persisted trust records from `path`, returning `Ok(None)` if not found.
+fn load_records_from_disk(path: &Path) -> io::Result<Option<Vec<TrustRecord>>> {
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if data.len() < TRUST_STORE_MAGIC.len() || &data[..TRUST_STORE_MAGIC.len()] != TRUST_STORE_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid trust store file header",
+        ));
+    }
+    use bincode::Options;
+    let records: Vec<TrustRecord> = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes()
+        .with_limit(MAX_TRUST_FILE_BYTES)
+        .deserialize(&data[TRUST_STORE_MAGIC.len()..])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some(records))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::Keypair;
+    use crate::invitation::{create_invitation, create_revocation};
+
+    #[test]
+    fn pinned_founder_delegation_chain_and_authority() {
+        let founder = Keypair::generate();
+        let admin = Keypair::generate();
+        let admin2 = Keypair::generate();
+        let member1 = Keypair::generate();
+        let member2 = Keypair::generate();
+        let member3 = Keypair::generate();
+        let outsider = Keypair::generate();
+        let mesh_id = founder.pub_key_bytes();
+
+        let mut store = TrustStore::new(member1.pub_key_bytes(), Some(mesh_id), None);
+
+        // Founder is implicitly invited & Founder role (solves SEC-15 reconnect deadlock!).
+        assert!(store.is_invited(&founder.pub_key_bytes(), 1_000));
+        assert_eq!(store.role_of(&founder.pub_key_bytes(), 1_000), Some(Role::Founder));
+
+        // Founder -> Admin -> Member1 -> Member2, delivered out of order in one batch.
+        let inv_f_a = create_invitation(&founder, mesh_id, admin.pub_key_bytes(), Role::Admin, 100, None);
+        let inv_a_m1 = create_invitation(&admin, mesh_id, member1.pub_key_bytes(), Role::Member, 200, None);
+        let inv_m1_m2 = create_invitation(&member1, mesh_id, member2.pub_key_bytes(), Role::Member, 300, None);
+        let inv_f_m3 = create_invitation(&founder, mesh_id, member3.pub_key_bytes(), Role::Member, 400, None);
+        let inv_f_a2 = create_invitation(&founder, mesh_id, admin2.pub_key_bytes(), Role::Admin, 450, None);
+
+        // Reverse order!
+        store.apply_records(
+            vec![
+                TrustRecord::Invitation(inv_m1_m2),
+                TrustRecord::Invitation(inv_a_m1),
+                TrustRecord::Invitation(inv_f_a),
+                TrustRecord::Invitation(inv_f_m3),
+                TrustRecord::Invitation(inv_f_a2),
+            ],
+            1_000,
+        );
+
+        assert_eq!(store.role_of(&admin.pub_key_bytes(), 1_000), Some(Role::Admin));
+        assert_eq!(store.role_of(&member1.pub_key_bytes(), 1_000), Some(Role::Member));
+        assert_eq!(store.role_of(&member2.pub_key_bytes(), 1_000), Some(Role::Member));
+        assert_eq!(store.role_of(&member3.pub_key_bytes(), 1_000), Some(Role::Member));
+
+        // Admin CANNOT invite another Admin.
+        let rogue_admin = Keypair::generate();
+        let inv_a_bad = create_invitation(
+            &admin,
+            mesh_id,
+            rogue_admin.pub_key_bytes(),
+            Role::Admin,
+            500,
+            None,
+        );
+        store.apply_records(vec![TrustRecord::Invitation(inv_a_bad)], 1_000);
+        assert!(!store.is_invited(&rogue_admin.pub_key_bytes(), 1_000));
+
+        // Self-invitation rejected.
+        let self_inv = create_invitation(
+            &outsider,
+            mesh_id,
+            outsider.pub_key_bytes(),
+            Role::Member,
+            500,
+            None,
+        );
+        store.apply_records(vec![TrustRecord::Invitation(self_inv)], 1_000);
+        assert!(!store.is_invited(&outsider.pub_key_bytes(), 1_000));
+
+        // Outsider inviting someone else rejected.
+        let victim = Keypair::generate();
+        let out_inv = create_invitation(
+            &outsider,
+            mesh_id,
+            victim.pub_key_bytes(),
+            Role::Member,
+            500,
+            None,
+        );
+        store.apply_records(vec![TrustRecord::Invitation(out_inv)], 1_000);
+        assert!(!store.is_invited(&victim.pub_key_bytes(), 1_000));
+
+        // Expired invitation rejected.
+        let expired_key = Keypair::generate();
+        let exp_inv = create_invitation(
+            &founder,
+            mesh_id,
+            expired_key.pub_key_bytes(),
+            Role::Member,
+            500,
+            Some(900),
+        );
+        store.apply_records(vec![TrustRecord::Invitation(exp_inv)], 1_000);
+        assert!(!store.is_invited(&expired_key.pub_key_bytes(), 1_000));
+
+        // Outsider revocation rejected.
+        let out_rev = create_revocation(&outsider, mesh_id, member1.pub_key_bytes(), 600);
+        let newly = store.apply_records(vec![TrustRecord::Revocation(out_rev)], 1_000);
+        assert!(newly.is_empty());
+        assert!(!store.is_revoked(&member1.pub_key_bytes(), 1_000));
+
+        // Member revoking Founder, Admin, sponsor, or unrelated Member3 -> ALL REJECTED.
+        for target in [
+            founder.pub_key_bytes(),
+            admin.pub_key_bytes(),
+            member3.pub_key_bytes(),
+        ] {
+            let rev = create_revocation(&member1, mesh_id, target, 600);
+            assert!(store.apply_records(vec![TrustRecord::Revocation(rev)], 1_000).is_empty());
+            assert!(!store.is_revoked(&target, 1_000));
+        }
+
+        // Member2 (descendant of Member1) trying to back-edge invite Member1 and revoke Member1 -> REJECTED!
+        let back_inv = create_invitation(&member2, mesh_id, member1.pub_key_bytes(), Role::Member, 650, None);
+        let back_rev = create_revocation(&member2, mesh_id, member1.pub_key_bytes(), 660);
+        let newly = store.apply_records(
+            vec![TrustRecord::Invitation(back_inv), TrustRecord::Revocation(back_rev)],
+            1_000,
+        );
+        assert!(newly.is_empty());
+        assert!(!store.is_revoked(&member1.pub_key_bytes(), 1_000));
+
+        // Member1 revoking Member2 (strictly in Member1's subtree) -> ALLOWED!
+        let rev_m1_m2 = create_revocation(&member1, mesh_id, member2.pub_key_bytes(), 700);
+        let newly = store.apply_records(vec![TrustRecord::Revocation(rev_m1_m2)], 1_000);
+        assert_eq!(newly, vec![member2.pub_key_bytes()]);
+        assert!(store.is_revoked(&member2.pub_key_bytes(), 1_000));
+        assert!(!store.is_invited(&member2.pub_key_bytes(), 1_000));
+
+        // Admin revoking Founder or Admin2 -> REJECTED!
+        let rev_a_f = create_revocation(&admin, mesh_id, founder.pub_key_bytes(), 750);
+        let rev_a_a2 = create_revocation(&admin, mesh_id, admin2.pub_key_bytes(), 750);
+        assert!(store
+            .apply_records(
+                vec![TrustRecord::Revocation(rev_a_f), TrustRecord::Revocation(rev_a_a2)],
+                1_000
+            )
+            .is_empty());
+        assert!(!store.is_revoked(&founder.pub_key_bytes(), 1_000));
+        assert!(!store.is_revoked(&admin2.pub_key_bytes(), 1_000));
+
+        // Admin revoking Member3 (even though invited by Founder) -> ALLOWED!
+        let rev_a_m3 = create_revocation(&admin, mesh_id, member3.pub_key_bytes(), 800);
+        let newly = store.apply_records(vec![TrustRecord::Revocation(rev_a_m3)], 1_000);
+        assert_eq!(newly, vec![member3.pub_key_bytes()]);
+        assert!(store.is_revoked(&member3.pub_key_bytes(), 1_000));
+
+        // Founder revoking Admin2 -> ALLOWED!
+        let rev_f_a2 = create_revocation(&founder, mesh_id, admin2.pub_key_bytes(), 850);
+        let newly = store.apply_records(vec![TrustRecord::Revocation(rev_f_a2)], 1_000);
+        assert_eq!(newly, vec![admin2.pub_key_bytes()]);
+        assert!(store.is_revoked(&admin2.pub_key_bytes(), 1_000));
+    }
+
+    #[test]
+    fn unpinned_mode_founder_reconnect_and_outsider_rejection() {
+        let founder = Keypair::generate();
+        let member = Keypair::generate();
+        let outsider = Keypair::generate();
+        let mesh_id = [0u8; 32];
+
+        // Member starts unpinned; receives Founder -> Member invitation.
+        let mut member_store = TrustStore::new(member.pub_key_bytes(), None, None);
+        let inv = create_invitation(&founder, mesh_id, member.pub_key_bytes(), Role::Member, 100, None);
+        member_store.apply_records(vec![TrustRecord::Invitation(inv)], 200);
+
+        // Founder is now a trusted root on Member (solves SEC-15 reconnect deadlock in unpinned mode too!).
+        assert!(member_store.is_invited(&founder.pub_key_bytes(), 200));
+        assert_eq!(member_store.role_of(&founder.pub_key_bytes(), 200), Some(Role::Founder));
+
+        // Member cannot revoke Founder.
+        let bad_rev = create_revocation(&member, mesh_id, founder.pub_key_bytes(), 250);
+        assert!(member_store.insert_local_revocation(bad_rev, 300).is_err());
+
+        // Outsider cannot invite or revoke anyone.
+        let target = Keypair::generate();
+        let out_inv = create_invitation(&outsider, mesh_id, target.pub_key_bytes(), Role::Member, 250, None);
+        let out_rev = create_revocation(&outsider, mesh_id, member.pub_key_bytes(), 250);
+        let newly = member_store.apply_records(
+            vec![TrustRecord::Invitation(out_inv), TrustRecord::Revocation(out_rev)],
+            300,
+        );
+        assert!(newly.is_empty());
+        assert!(!member_store.is_invited(&target.pub_key_bytes(), 300));
+        assert!(!member_store.is_revoked(&member.pub_key_bytes(), 300));
+    }
+
+    #[test]
+    fn trust_store_persists_atomically_across_restarts() {
+        let dir = std::env::temp_dir().join(format!(
+            "mesh-node-trust-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let path = dir.join("trust.bin");
+
+        let founder = Keypair::generate();
+        let bob = Keypair::generate();
+        let carol = Keypair::generate();
+        let mesh_id = founder.pub_key_bytes();
+
+        {
+            let mut store = TrustStore::new(founder.pub_key_bytes(), Some(mesh_id), Some(path.clone()));
+            let inv_b = create_invitation(&founder, mesh_id, bob.pub_key_bytes(), Role::Member, 100, None);
+            let inv_c = create_invitation(&founder, mesh_id, carol.pub_key_bytes(), Role::Member, 100, None);
+            let rev_c = create_revocation(&founder, mesh_id, carol.pub_key_bytes(), 200);
+            assert!(store.insert_local_invitation(inv_b, 300).unwrap());
+            assert!(store.insert_local_invitation(inv_c, 300).unwrap());
+            assert!(store.insert_local_revocation(rev_c, 300).unwrap());
+        }
+
+        // Reload fresh TrustStore from disk.
+        let reloaded = TrustStore::new(founder.pub_key_bytes(), Some(mesh_id), Some(path.clone()));
+        assert!(reloaded.is_invited(&bob.pub_key_bytes(), 400));
+        assert!(reloaded.is_revoked(&carol.pub_key_bytes(), 400));
+        assert!(!reloaded.is_invited(&carol.pub_key_bytes(), 400));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrong_mesh_id_records_rejected() {
+        let founder_a = Keypair::generate();
+        let founder_b = Keypair::generate();
+        let bob = Keypair::generate();
+
+        let mut store_a = TrustStore::new(
+            founder_a.pub_key_bytes(),
+            Some(founder_a.pub_key_bytes()),
+            None,
+        );
+        // Invitation signed by founder_a, but for mesh B!
+        let cross_mesh_inv = create_invitation(
+            &founder_a,
+            founder_b.pub_key_bytes(),
+            bob.pub_key_bytes(),
+            Role::Member,
+            100,
+            None,
+        );
+        store_a.apply_records(vec![TrustRecord::Invitation(cross_mesh_inv)], 200);
+        assert!(!store_a.is_invited(&bob.pub_key_bytes(), 200));
+    }
+}

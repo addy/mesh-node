@@ -24,7 +24,7 @@ use crate::protocol::messages::Message;
 
 /// The ALPN protocol identifier negotiated on every mesh-node QUIC connection.
 /// Both `connect()` and the accept-side [`Router`] must agree on this exact value.
-pub const MESH_ALPN: &[u8] = b"mesh-node/1";
+pub const MESH_ALPN: &[u8] = b"mesh-node/2";
 
 /// Maximum time to wait for a peer's outbound channel to accept a message before
 /// giving up so a single slow-reading peer cannot stall actors.
@@ -85,8 +85,12 @@ struct PeerEntry {
     conn_id: u64,
     dialer: NodeId,
     conn: Connection,
-    admitted: bool,
+    admitted: Arc<AtomicBool>,
 }
+
+/// Frame delivered from the transport read loop to [`crate::router::MessageRouter`]:
+/// `(authenticated_peer_id, message, was_admitted_at_read)`.
+pub type TransportFrame = (NodeId, Message, bool);
 
 type Connections = Arc<Mutex<HashMap<NodeId, PeerEntry>>>;
 
@@ -143,7 +147,7 @@ pub struct IrohTransport {
     connections: Connections,
     /// Peers we actively dialed outbound (used to reject unsolicited `ConnectAccept`).
     outbound_dials: Arc<Mutex<HashMap<NodeId, Instant>>>,
-    incoming_tx: mpsc::Sender<(NodeId, Message)>,
+    incoming_tx: mpsc::Sender<TransportFrame>,
     connect_timeout: Duration,
     relay_disabled: bool,
     /// Set by [`begin_close`](Self::begin_close): no new dials or accepts.
@@ -153,14 +157,14 @@ pub struct IrohTransport {
 impl IrohTransport {
     /// Build the endpoint, register LAN (mDNS) discovery, and start the accept loop.
     ///
-    /// - `incoming_tx` receives `(peer_id, message)` for every inbound frame.
+    /// - `incoming_tx` receives `(peer_id, message, was_admitted)` for every inbound frame.
     /// - `disconnect_tx` is notified with a peer id whenever an *inbound* connection
     ///   closes; outbound connections report through the `disconnect_tx` passed to
     ///   [`IrohTransport::connect`].
     pub async fn new(
         secret_key: SecretKey,
         config: &MeshConfig,
-        incoming_tx: mpsc::Sender<(NodeId, Message)>,
+        incoming_tx: mpsc::Sender<TransportFrame>,
         disconnect_tx: mpsc::Sender<NodeId>,
     ) -> Result<Self> {
         let bind_addr = config.bind_addr;
@@ -410,8 +414,8 @@ impl IrohTransport {
 
     /// Mark a connected peer as admitted after topology handshake succeeds.
     pub async fn admit_peer(&self, peer: &NodeId) {
-        if let Some(entry) = self.connections.lock().await.get_mut(peer) {
-            entry.admitted = true;
+        if let Some(entry) = self.connections.lock().await.get(peer) {
+            entry.admitted.store(true, Ordering::Release);
         }
     }
 
@@ -421,7 +425,7 @@ impl IrohTransport {
             .lock()
             .await
             .get(peer)
-            .is_some_and(|entry| entry.admitted)
+            .is_some_and(|entry| entry.admitted.load(Ordering::Acquire))
     }
 
     /// Record that we initiated an outbound dial to `peer`.
@@ -475,7 +479,7 @@ impl IrohTransport {
             let conns = self.connections.lock().await;
             conns
                 .iter()
-                .filter(|(_, entry)| entry.admitted)
+                .filter(|(_, entry)| entry.admitted.load(Ordering::Acquire))
                 .map(|(id, entry)| (*id, entry.sender.clone()))
                 .collect()
         };
@@ -524,7 +528,7 @@ impl IrohTransport {
             .lock()
             .await
             .iter()
-            .filter(|(_, entry)| entry.admitted)
+            .filter(|(_, entry)| entry.admitted.load(Ordering::Acquire))
             .map(|(id, _)| *id)
             .collect()
     }
@@ -535,7 +539,7 @@ impl IrohTransport {
             .lock()
             .await
             .values()
-            .filter(|entry| entry.admitted)
+            .filter(|entry| entry.admitted.load(Ordering::Acquire))
             .count()
     }
 
@@ -552,7 +556,7 @@ impl IrohTransport {
 #[derive(Clone)]
 struct MeshProto {
     connections: Connections,
-    incoming_tx: mpsc::Sender<(NodeId, Message)>,
+    incoming_tx: mpsc::Sender<TransportFrame>,
     disconnect_tx: mpsc::Sender<NodeId>,
     closing: Arc<AtomicBool>,
     max_connections: usize,
@@ -640,7 +644,7 @@ async fn register_and_spawn(
     send: SendStream,
     recv: RecvStream,
     connections: Connections,
-    incoming_tx: mpsc::Sender<(NodeId, Message)>,
+    incoming_tx: mpsc::Sender<TransportFrame>,
     disconnect_tx: mpsc::Sender<NodeId>,
 ) -> PeerSender {
     let mut map = connections.lock().await;
@@ -657,6 +661,7 @@ async fn register_and_spawn(
     let (tx, rx) = mpsc::channel::<OutboundCmd>(64);
     let sender = PeerSender { tx };
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+    let admitted = Arc::new(AtomicBool::new(false));
     map.insert(
         peer,
         PeerEntry {
@@ -664,13 +669,14 @@ async fn register_and_spawn(
             conn_id,
             dialer,
             conn: conn.clone(),
-            admitted: false,
+            admitted: admitted.clone(),
         },
     );
     drop(map);
     tokio::spawn(run_peer_loop(
         peer,
         conn_id,
+        admitted,
         conn,
         send,
         recv,
@@ -689,12 +695,13 @@ async fn register_and_spawn(
 async fn run_peer_loop(
     peer: NodeId,
     conn_id: u64,
+    admitted: Arc<AtomicBool>,
     conn: Connection,
     send: SendStream,
     recv: RecvStream,
     mut write_rx: mpsc::Receiver<OutboundCmd>,
     connections: Connections,
-    incoming_tx: mpsc::Sender<(NodeId, Message)>,
+    incoming_tx: mpsc::Sender<TransportFrame>,
     disconnect_tx: mpsc::Sender<NodeId>,
 ) {
     let mut framed_write = FramedWrite::new(send, MessageCodec);
@@ -708,12 +715,7 @@ async fn run_peer_loop(
         tokio::select! {
             _ = &mut handshake_deadline, if !handshake_checked => {
                 handshake_checked = true;
-                let admitted = {
-                    let map = connections.lock().await;
-                    map.get(&peer)
-                        .is_some_and(|e| e.conn_id == conn_id && e.admitted)
-                };
-                if !admitted {
+                if !admitted.load(Ordering::Acquire) {
                     warn!("Closing unadmitted connection from {peer} after handshake timeout");
                     break;
                 }
@@ -747,7 +749,8 @@ async fn run_peer_loop(
             frame = framed_read.next() => {
                 match frame {
                     Some(Ok(msg)) => {
-                        if incoming_tx.send((peer, msg)).await.is_err() {
+                        let was_admitted = admitted.load(Ordering::Acquire);
+                        if incoming_tx.send((peer, msg, was_admitted)).await.is_err() {
                             break;
                         }
                     }
@@ -847,7 +850,7 @@ mod tests {
                     conn_id: 999_999,
                     dialer: stalled_peer,
                     conn: real_conn,
-                    admitted: true,
+                    admitted: Arc::new(AtomicBool::new(true)),
                 },
             );
         }
