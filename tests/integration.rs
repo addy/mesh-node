@@ -875,3 +875,71 @@ async fn late_subscriber_learns_peers_joined_during_start() {
     node_b.shutdown().await.unwrap();
     node_a.shutdown().await.unwrap();
 }
+
+/// Runs B, lets A collect a full phi window for it, restarts B with the same
+/// identity, and watches A for 30 s: B must never be declared dead and must
+/// show as joined again. With `reseed_b_to_a` the restarted B seeds to A;
+/// without it B has no seeds (like the always-on bootstrap) and A must redial.
+async fn restart_scenario(b_config: impl Fn() -> MeshConfig, reseed_b_to_a: bool) {
+    let node_b = MeshNode::start(b_config()).await.unwrap();
+    let b_id = node_b.id();
+    let node_a = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_b)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let mut events_a = node_a.subscribe();
+
+    // Let A's phi detector collect a full window of B heartbeats (MIN_SAMPLES),
+    // otherwise phi gives no verdict and the test passes vacuously.
+    sleep(Duration::from_secs(6)).await;
+    assert!(node_a.connections().await.contains(&b_id));
+
+    node_b.shutdown().await.unwrap();
+    let mut config = b_config();
+    if reseed_b_to_a {
+        config.seed_peers = vec![seed_to(&node_a)];
+    }
+    let node_b2 = MeshNode::start(config).await.unwrap();
+    assert_eq!(node_b2.id(), b_id);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut died = false;
+    let mut rejoined = false;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match tokio::time::timeout(left, events_a.recv()).await {
+            Err(_) => break,
+            Ok(Ok(MeshEvent::NodeDied(id))) if id == b_id => died = true,
+            Ok(Ok(MeshEvent::NodeJoined(id) | MeshEvent::ConnectionEstablished(id))) if id == b_id => {
+                rejoined = true
+            }
+            Ok(_) => {}
+        }
+    }
+    let a_members: Vec<NodeId> = node_a.members().await.iter().map(|m| m.node_id).collect();
+    let a_conns = node_a.connections().await;
+    assert!(!died, "A declared the restarted B dead");
+    assert!(rejoined, "A never saw B join again");
+    assert!(a_members.contains(&b_id), "B missing from A's members: {a_members:?}");
+    assert!(a_conns.contains(&b_id), "A not connected to B: {a_conns:?}");
+
+    node_b2.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+}
+
+/// A peer restarted with the same identity (graceful Leave, then a fresh
+/// incarnation) must not be declared dead by phi: the new incarnation's
+/// heartbeats have to supersede the old incarnation's state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restarted_peer_is_not_declared_dead() {
+    let seed: [u8; 32] = rand::random();
+    restart_scenario(
+        || MeshConfig {
+            keypair_seed: Some(seed),
+            ..test_config()
+        },
+        true,
+    )
+    .await;
+}

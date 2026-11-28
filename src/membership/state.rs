@@ -11,24 +11,66 @@ use crate::identity::NodeId;
 /// - `"heartbeat"` — bumped periodically for failure detection
 /// - `"nick"` — the node's display nickname
 /// - `"invite:*"` / `"revoke:*"` — membership invitations and revocations
+///
+/// Versions carry the writer's *generation* (incarnation) in their high bits:
+/// `version = (generation << GENERATION_SHIFT) + counter`. A node takes its
+/// startup wall-clock time in ms as its generation (see
+/// [`wall_clock_generation`]), so after a restart with the same id every key it
+/// writes outranks everything its previous incarnation wrote, and peers accept
+/// the new state instead of ignoring it as stale. Nodes with generation 0 (the
+/// old scheme) still interoperate: their versions just never supersede a
+/// previous incarnation's.
 pub struct ScuttlebuttState {
     /// `node -> (key -> (value, version))`
     entries: HashMap<NodeId, HashMap<String, (Vec<u8>, u64)>>,
     /// Our own node id — only we write to `entries[local_id]`.
     local_id: NodeId,
+    /// Version our own keys count up from: `generation << GENERATION_SHIFT`.
+    version_base: u64,
+}
+
+/// Bits of a version below the generation: 2^20 writes per key per
+/// incarnation before the counter carries into the generation (harmless:
+/// versions stay monotonic, the carry just reads as a slightly later start).
+pub const GENERATION_SHIFT: u32 = 20;
+
+/// The generation (incarnation) a version was written in.
+pub fn generation_of(version: u64) -> u64 {
+    version >> GENERATION_SHIFT
+}
+
+/// A generation for a node starting now: milliseconds since the Unix epoch.
+/// Successive incarnations get increasing generations as long as the clock
+/// does not step back between them (if it does, the restarted node behaves
+/// as before this scheme: peers adopt it only once they forget the old one).
+pub fn wall_clock_generation() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 impl ScuttlebuttState {
+    /// State with generation 0 (versions 1, 2, 3, ...). Tests and tools only;
+    /// a running node uses [`with_generation`](Self::with_generation).
     pub fn new(local_id: NodeId) -> Self {
+        Self::with_generation(local_id, 0)
+    }
+
+    /// State whose own keys are versioned in `generation`.
+    pub fn with_generation(local_id: NodeId, generation: u64) -> Self {
         let mut entries = HashMap::new();
         entries.insert(local_id, HashMap::new());
-        Self { entries, local_id }
+        Self {
+            entries,
+            local_id,
+            version_base: generation << GENERATION_SHIFT,
+        }
     }
 
     /// Write a key-value pair to our own namespace, auto-incrementing version.
     pub fn set_local(&mut self, key: &str, value: Vec<u8>) {
         let ns = self.entries.entry(self.local_id).or_default();
-        let next_ver = ns.get(key).map_or(1, |(_, v)| v + 1);
+        let next_ver = ns.get(key).map_or(self.version_base + 1, |(_, v)| v + 1);
         ns.insert(key.to_string(), (value, next_ver));
     }
 
@@ -399,6 +441,48 @@ mod tests {
             assert!(digests_in_one_round(&mut a, &mut b) <= 2);
             assert!(!a.is_behind(&b.build_digest()) && !b.is_behind(&a.build_digest()));
         }
+    }
+
+    #[test]
+    fn restarted_incarnation_supersedes_old_state() {
+        let (id_a, id_b) = (nid(), nid());
+        let mut a = ScuttlebuttState::new(id_a);
+
+        // B's first incarnation runs a while; A learns its state.
+        let mut b_old = ScuttlebuttState::with_generation(id_b, 1_000);
+        for _ in 0..50 {
+            b_old.bump_heartbeat();
+        }
+        b_old.set_local("nick", b"bob".to_vec());
+        a.apply_deltas(&b_old.apply_digest(&a.build_digest()));
+        assert_eq!(a.get(&id_b, "heartbeat").unwrap().1, (1_000 << GENERATION_SHIFT) + 50);
+
+        // B restarts with the same id: later generation, fresh counters. A's
+        // digest still claims B's keys at the old high counters; B must send
+        // its own keys anyway and A must take them.
+        let mut b_new = ScuttlebuttState::with_generation(id_b, 1_001);
+        b_new.bump_heartbeat();
+        b_new.set_local("nick", b"bob2".to_vec());
+        assert!(a.is_behind(&b_new.build_digest()));
+        let deltas = b_new.apply_digest(&a.build_digest());
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(a.apply_deltas(&deltas), vec![id_b]);
+        assert_eq!(a.get(&id_b, "nick").unwrap().0, b"bob2");
+        assert_eq!(generation_of(a.get(&id_b, "heartbeat").unwrap().1), 1_001);
+        assert!(!a.is_behind(&b_new.build_digest()));
+    }
+
+    #[test]
+    fn generation_zero_keeps_plain_counters() {
+        let id = nid();
+        let mut s = ScuttlebuttState::new(id);
+        s.bump_heartbeat();
+        assert_eq!(s.get(&id, "heartbeat").unwrap().1, 1);
+        assert_eq!(generation_of(1), 0);
+        // A realistic wall-clock generation fits with room for the counter.
+        let g = wall_clock_generation();
+        assert!(g > 0);
+        assert_eq!(generation_of((g << GENERATION_SHIFT) + 5), g);
     }
 
     #[test]

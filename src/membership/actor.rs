@@ -12,7 +12,7 @@ use crate::event::MeshEvent;
 use crate::identity::{NodeId, NodeInfo};
 use crate::invitation;
 use crate::membership::phi::PhiAccrualDetector;
-use crate::membership::state::ScuttlebuttState;
+use crate::membership::state::{generation_of, wall_clock_generation, ScuttlebuttState};
 use crate::protocol::messages::Message;
 use crate::router::InboundMessage;
 use crate::topology::actor::AliveQuery;
@@ -80,7 +80,9 @@ impl MembershipActor {
         alive_query_rx: mpsc::Receiver<AliveQuery>,
         membership_query_rx: mpsc::Receiver<MembershipQuery>,
     ) -> Self {
-        let mut state = ScuttlebuttState::new(our_id);
+        // Versions carry our startup time as a generation, so a restart with
+        // the same id supersedes what peers remember of our previous run.
+        let mut state = ScuttlebuttState::with_generation(our_id, wall_clock_generation());
         // Seed an initial heartbeat so peers learn about us on the first gossip
         // round. The NodeId *is* our identity, so neither pub_key nor address
         // need to be gossiped — pub_key == id.as_bytes(), and iroh resolves the
@@ -120,8 +122,8 @@ impl MembershipActor {
 
         loop {
             tokio::select! {
-                Some((_, msg)) = self.msg_rx.recv() => {
-                    self.handle_message(msg).await;
+                Some((from, msg)) = self.msg_rx.recv() => {
+                    self.handle_message(from, msg).await;
                 }
 
                 Some(query) = self.alive_query_rx.recv() => {
@@ -148,7 +150,7 @@ impl MembershipActor {
         }
     }
 
-    async fn handle_message(&mut self, msg: Message) {
+    async fn handle_message(&mut self, sender: NodeId, msg: Message) {
         match msg {
             Message::ScuttlebuttDigest { from, digests } => {
                 debug!("ScuttlebuttDigest from {from}");
@@ -206,7 +208,14 @@ impl MembershipActor {
 
                 let now_ms = self.now_ms();
                 for (node, before) in hb_before {
-                    if heartbeat_version(&self.state, &node) > before {
+                    let after = heartbeat_version(&self.state, &node);
+                    if after > before {
+                        if is_new_incarnation(before, after) {
+                            // The node restarted: the old run's arrival history
+                            // says nothing about this one.
+                            debug!("Node {node} restarted (new generation)");
+                            self.phi.remove(&node);
+                        }
                         self.phi.record_heartbeat(node, now_ms);
                     }
                 }
@@ -220,6 +229,14 @@ impl MembershipActor {
                 if !changed.is_empty() {
                     let _ = self.event_tx.send(MeshEvent::MembershipChanged);
                 }
+            }
+
+            // Only the node itself can announce its leave.
+            Message::Leave { id } if id == sender => {
+                // Its heartbeats stop now. Drop the phi history so a quick
+                // restart (same id, fresh heartbeats) starts a new window
+                // instead of being judged against the old one.
+                self.phi.remove(&id);
             }
 
             _ => {}
@@ -362,5 +379,26 @@ impl MembershipActor {
             .filter(|id| *id != self.our_id)
             .map(|id| NodeInfo { id })
             .collect()
+    }
+}
+
+/// Whether a heartbeat moving from version `before` to `after` crossed into a
+/// new generation, i.e. the node restarted. `before == 0` means we had no
+/// heartbeat for it yet (first sighting, not a restart).
+fn is_new_incarnation(before: u64, after: u64) -> bool {
+    before != 0 && generation_of(after) != generation_of(before)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::membership::state::GENERATION_SHIFT;
+
+    #[test]
+    fn new_incarnation_detected_only_on_generation_change() {
+        let v = |g: u64, c: u64| (g << GENERATION_SHIFT) + c;
+        assert!(!is_new_incarnation(0, v(7, 1)), "first sighting");
+        assert!(!is_new_incarnation(v(7, 1), v(7, 9)), "same run");
+        assert!(is_new_incarnation(v(7, 900), v(8, 1)), "restart");
     }
 }

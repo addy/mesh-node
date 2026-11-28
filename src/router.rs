@@ -48,10 +48,19 @@ impl MessageRouter {
                 }
             }
 
+            // Leave goes to membership too: it resets the leaver's phi history.
+            Message::Leave { .. } => {
+                if self.membership_tx.try_send((from, msg.clone())).is_err() {
+                    warn!("Membership actor channel full, dropping message from {from}");
+                }
+                if self.topology_tx.try_send((from, msg)).is_err() {
+                    warn!("Topology actor channel full, dropping message from {from}");
+                }
+            }
+
             Message::ConnectRequest { .. }
             | Message::ConnectAccept { .. }
-            | Message::ConnectReject { .. }
-            | Message::Leave { .. } => {
+            | Message::ConnectReject { .. } => {
                 if self.topology_tx.try_send((from, msg)).is_err() {
                     warn!("Topology actor channel full, dropping message from {from}");
                 }
@@ -197,8 +206,8 @@ mod tests {
     }
 
     #[test]
-    fn routes_leave_to_topology() {
-        let (membership_tx, _) = mpsc::channel(16);
+    fn routes_leave_to_topology_and_membership() {
+        let (membership_tx, mut membership_rx) = mpsc::channel(16);
         let (plumtree_tx, _) = mpsc::channel(16);
         let (topology_tx, mut topology_rx) = mpsc::channel(16);
 
@@ -208,6 +217,8 @@ mod tests {
         router.route(from, Message::Leave { id: from });
 
         let msg = topology_rx.try_recv().unwrap();
+        assert!(matches!(msg.1, Message::Leave { .. }));
+        let msg = membership_rx.try_recv().unwrap();
         assert!(matches!(msg.1, Message::Leave { .. }));
     }
 
