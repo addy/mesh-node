@@ -1,8 +1,8 @@
 use mesh_node::netcfg::{DiscoverySettings, RelaySettings};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatConfig {
@@ -81,18 +81,45 @@ pub fn load_config() -> Result<Option<ChatConfig>, String> {
 }
 
 pub fn save_config(config: &ChatConfig) -> std::io::Result<()> {
-    let dir = config_dir();
-    std::fs::create_dir_all(&dir)?;
-    let data = toml::to_string_pretty(config).unwrap();
-    let path = dir.join("config.toml");
-    std::fs::write(&path, data)?;
-    // May hold the relay auth token: keep it private to the user.
+    save_config_to(&config_dir().join("config.toml"), config)
+}
+
+fn save_config_to(path: &Path, config: &ChatConfig) -> io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let data = toml::to_string_pretty(config).map_err(io::Error::other)?;
+    write_private_replace(path, data.as_bytes())
+}
+
+/// Replace `path` with `data` without a window where it is world-readable or
+/// truncated: write a sibling temp file created `0600` on Unix (it may hold the
+/// relay token), then rename it over `path`. On error `path` is untouched.
+fn write_private_replace(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    // A leftover from an interrupted save (create_new below needs it gone).
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    Ok(())
+    let result = options.open(&tmp).and_then(|mut file| {
+        file.write_all(data)?;
+        file.sync_all()
+    });
+    let result = result.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 // ── Chat history persistence ───────────────────────────────────────
@@ -155,6 +182,70 @@ pub fn append_history(msg: &StoredMsg) {
 mod tests {
     use super::*;
     use mesh_node::netcfg::{DiscoveryChoice, RelayChoice};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mesh-chat-test-{}-{name}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn token_config(nick: &str) -> ChatConfig {
+        ChatConfig {
+            nick: nick.into(),
+            relay: RelaySettings {
+                mode: RelayChoice::Custom,
+                urls: vec!["https://relay.example.com".into()],
+                auth_token: Some("tok".into()),
+                quic_port: None,
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn save_config_writes_file_that_loads_back() {
+        let dir = temp_dir("save");
+        let path = dir.join("config.toml");
+        save_config_to(&path, &token_config("bob")).unwrap();
+        // Overwriting an existing config works too.
+        save_config_to(&path, &token_config("carol")).unwrap();
+        let back = parse_config(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back, token_config("carol"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_config_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("mode");
+        let path = dir.join("config.toml");
+        // Even replacing a pre-existing world-readable file.
+        std::fs::write(&path, "nick = \"old\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_config_to(&path, &token_config("bob")).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{mode:o}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_leaves_existing_config_intact() {
+        let dir = temp_dir("fail");
+        let path = dir.join("config.toml");
+        save_config_to(&path, &token_config("bob")).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        // Block the temp file the save writes first: the save must fail
+        // without touching config.toml.
+        std::fs::create_dir_all(dir.join("config.toml.tmp")).unwrap();
+        assert!(save_config_to(&path, &token_config("carol")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn old_format_config_loads_with_defaults() {
