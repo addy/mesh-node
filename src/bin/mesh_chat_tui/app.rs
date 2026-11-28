@@ -122,8 +122,12 @@ impl App {
     }
 
     pub async fn run(mut self, mut terminal: DefaultTerminal) -> color_eyre::Result<()> {
-        // Load or create identity
-        self.keypair_seed = config::load_identity().unwrap_or_else(config::generate_identity);
+        // Load identity.key, or create it if missing. Never replace an existing
+        // file we can't use: exit with the error instead (main restores the
+        // terminal first).
+        self.keypair_seed = config::load_or_create_identity().map_err(|e| {
+            color_eyre::eyre::eyre!("{e}\nidentity.key was not changed; fix or move it, then restart.")
+        })?;
         let kp = crypto::Keypair::from_seed(self.keypair_seed);
         self.our_pub_key = kp.pub_key_bytes();
 

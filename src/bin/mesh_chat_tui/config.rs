@@ -1,5 +1,4 @@
 use mesh_node::netcfg::{DiscoverySettings, RelaySettings};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -27,23 +26,20 @@ pub fn config_dir() -> PathBuf {
         .join("mesh-chat")
 }
 
-pub fn load_identity() -> Option<[u8; 32]> {
-    let bytes = std::fs::read(config_dir().join("identity.key")).ok()?;
-    let seed: [u8; 32] = bytes.as_slice().try_into().ok()?;
-    Some(seed)
+/// Load `identity.key`, creating a random one (`0600` on Unix) only if the
+/// file does not exist. Any other read error, or a file that is not exactly 32
+/// bytes, is an error and the file is left untouched: replacing it would
+/// silently lose the user's identity.
+pub fn load_or_create_identity() -> Result<[u8; 32], String> {
+    load_or_create_identity_at(&config_dir().join("identity.key"))
 }
 
-pub fn save_identity(seed: &[u8; 32]) -> std::io::Result<()> {
-    let dir = config_dir();
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("identity.key"), seed)
-}
-
-pub fn generate_identity() -> [u8; 32] {
-    let mut seed = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut seed);
-    save_identity(&seed).expect("failed to write identity.key");
-    seed
+fn load_or_create_identity_at(path: &Path) -> Result<[u8; 32], String> {
+    mesh_node::netcfg::load_or_create_identity(path).map_err(|e| match e.kind() {
+        // Already names the file.
+        io::ErrorKind::InvalidData => e.to_string(),
+        _ => format!("{}: {e}", path.display()),
+    })
 }
 
 /// Parse config.toml. The error is "line N: message" and never echoes the
@@ -204,6 +200,44 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn missing_identity_is_created_then_reloaded() {
+        let dir = temp_dir("id-new");
+        let path = dir.join("identity.key");
+        let seed = load_or_create_identity_at(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), seed.to_vec());
+        assert_eq!(load_or_create_identity_at(&path).unwrap(), seed);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrong_length_identity_is_error_and_unchanged() {
+        let dir = temp_dir("id-short");
+        let path = dir.join("identity.key");
+        std::fs::write(&path, b"short").unwrap();
+        let err = load_or_create_identity_at(&path).unwrap_err();
+        assert!(err.contains("32"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"short");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_identity_is_error_and_not_replaced() {
+        let dir = temp_dir("id-unreadable");
+        let path = dir.join("identity.key");
+        // A directory: reading fails with something other than NotFound.
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(load_or_create_identity_at(&path).is_err());
+        assert!(path.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

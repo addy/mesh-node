@@ -161,7 +161,7 @@ The revocation propagates to all nodes via Scuttlebutt. The revoked key is perma
 
 | File | Purpose |
 |------|---------|
-| `~/.config/mesh-chat/identity.key` | 32-byte Ed25519 seed (binary). Your identity. **Back this up.** |
+| `~/.config/mesh-chat/identity.key` | 32-byte Ed25519 seed (binary). Your identity. **Back this up.** Created (`0600` on Unix) only if missing; if it exists but can't be read or isn't 32 bytes, the TUI exits with an error and leaves it untouched |
 | `~/.config/mesh-chat/config.toml` | Nickname, seed peers, network settings (may hold the relay token; saved `0600` on Unix) |
 
 ### config.toml
