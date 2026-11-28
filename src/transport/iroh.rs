@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,7 +7,7 @@ use std::time::Duration;
 use futures::sink::SinkExt;
 use futures::stream::StreamExt;
 use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
-use iroh::endpoint::presets;
+use iroh::endpoint::{presets, BindOpts};
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey, Watcher};
@@ -122,15 +123,41 @@ impl IrohTransport {
         if let Some(tls) = &config.relay_ca_tls {
             builder = builder.ca_tls_config(tls.clone());
         }
+        // A port-only bind (unspecified IP, e.g. `--port P`) pins P on BOTH address
+        // families: a `bind_addr` only replaces the default socket of its own
+        // family, which would leave the other one on an ephemeral port. The
+        // other family is best-effort (hosts without IPv6).
+        let dual_stack = bind_addr.filter(|a| a.ip().is_unspecified() && a.port() != 0);
         if let Some(addr) = bind_addr {
             builder = builder
                 .bind_addr(addr)
+                .map_err(|e| MeshError::Transport(format!("invalid bind addr: {e}")))?;
+        }
+        if let Some(addr) = dual_stack {
+            let other: SocketAddr = if addr.is_ipv4() {
+                (Ipv6Addr::UNSPECIFIED, addr.port()).into()
+            } else {
+                (Ipv4Addr::UNSPECIFIED, addr.port()).into()
+            };
+            builder = builder
+                .bind_addr_with_opts(other, BindOpts::default().set_is_required(false))
                 .map_err(|e| MeshError::Transport(format!("invalid bind addr: {e}")))?;
         }
         let endpoint = builder
             .bind()
             .await
             .map_err(|e| MeshError::Transport(format!("endpoint bind failed: {e}")))?;
+        if let Some(addr) = dual_stack {
+            let sockets = endpoint.bound_sockets();
+            if !sockets.iter().any(|s| s.is_ipv4() != addr.is_ipv4() && s.port() == addr.port()) {
+                warn!(
+                    "could not bind port {} for {}; continuing on {} only (bound: {sockets:?})",
+                    addr.port(),
+                    if addr.is_ipv4() { "IPv6" } else { "IPv4" },
+                    if addr.is_ipv4() { "IPv4" } else { "IPv6" },
+                );
+            }
+        }
 
         // LAN auto-discovery via mDNS (replaces the old UDP broadcast). Registered
         // post-bind so we can also `subscribe()` to its discovery events for the
@@ -186,6 +213,11 @@ impl IrohTransport {
     /// encoding into a shareable ticket.
     pub fn endpoint_addr(&self) -> EndpointAddr {
         self.endpoint.addr()
+    }
+
+    /// The local UDP socket addresses the endpoint is bound to.
+    pub fn bound_sockets(&self) -> Vec<std::net::SocketAddr> {
+        self.endpoint.bound_sockets()
     }
 
     /// The URL of the home relay this node is currently connected to, if any.

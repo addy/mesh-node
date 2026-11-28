@@ -198,7 +198,7 @@ You can add more seed peers here after initial setup — they'll be used on the 
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `bind_addr` | `None` | Optional fixed UDP port to pin (`None` = ephemeral) |
+| `bind_addr` | `None` | Optional fixed UDP socket (`None` = ephemeral). A port-only bind (`0.0.0.0:P`, what `--port P` does) pins P on both IPv4 and IPv6 (IPv6 best-effort) |
 | `relay_mode` | `RelayMode::Default` | Relay servers for WAN/NAT traversal (`Disabled` = LAN/direct-only, `Custom(RelayMap)` = your relays; build it with `netcfg::RelaySettings::to_relay_mode`) |
 | `address_lookup` | `AddressLookupMode::N0` | NodeId → address lookup: `N0` (n0 DNS/pkarr), `Custom { pkarr_relay, dns_origin }`, `None`. Independent of `relay_mode` |
 | `relay_ca_tls` | `None` | TLS roots for relays / pkarr (`None` = embedded web PKI roots; tests use a self-signed relay) |
@@ -439,7 +439,7 @@ cargo test --test relay
 cargo test
 ```
 
-Integration tests are hermetic (relays + mDNS + address lookup disabled, seed-based bootstrap on loopback) and run in parallel — no special flags needed. The relay tests run iroh's in-process test relay / pkarr servers (dev-dependency feature `iroh/test-utils`, which in test builds also points n0 presets at n0 *staging*; production builds are unaffected). iroh requires Rust 1.91+.
+Integration tests are hermetic (relays + mDNS + address lookup disabled, seed-based bootstrap on loopback) and run in parallel — no special flags needed. The relay tests run iroh's in-process test relay / pkarr servers (dev-dependency features `iroh/test-utils`, `iroh-relay/server`; production builds are unaffected). iroh requires Rust 1.91+.
 
 ### Test coverage
 

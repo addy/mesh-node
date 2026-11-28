@@ -179,6 +179,11 @@ impl MeshNode {
         self.tcp.endpoint_addr()
     }
 
+    /// The local UDP socket addresses the node's endpoint is bound to.
+    pub fn bound_sockets(&self) -> Vec<std::net::SocketAddr> {
+        self.tcp.bound_sockets()
+    }
+
     /// The home relay this node is connected to right now, if any.
     pub fn home_relay(&self) -> Option<iroh::RelayUrl> {
         self.tcp.home_relay()

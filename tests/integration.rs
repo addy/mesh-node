@@ -644,16 +644,10 @@ async fn simultaneous_dial_keeps_link() {
 
 // ── Real-network smoke test (n0 relays) ────────────────────────────
 
-/// Wait up to `timeout` for `node`'s address to include a home relay URL.
+/// Wait up to `timeout` for `node` to be *connected* to a home relay. (Not
+/// `endpoint_addr().relay_urls()`: that keeps listing a relay that refused us.)
 async fn wait_for_relay(node: &MeshNode, timeout: Duration) -> Option<String> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(url) = node.endpoint_addr().relay_urls().next() {
-            return Some(url.to_string());
-        }
-        sleep(Duration::from_millis(200)).await;
-    }
-    None
+    node.wait_home_relay(timeout).await.map(|url| url.to_string())
 }
 
 /// Exercises the `presets::N0` branch: n0 relays + DNS/pkarr, real network.
@@ -664,6 +658,7 @@ async fn n0_relay_smoke() {
     let relay_config = || MeshConfig {
         bind_addr: None,
         relay_mode: RelayMode::Default,
+        address_lookup: AddressLookupMode::N0,
         enable_mdns: false,
         connect_timeout: Duration::from_secs(15),
         startup_readiness_timeout: Duration::from_secs(5),
@@ -721,4 +716,37 @@ async fn n0_relay_smoke() {
 
     node_b.shutdown().await.unwrap();
     node_a.shutdown().await.unwrap();
+}
+
+/// A port-only bind (`--port P`, i.e. an unspecified-IP `bind_addr`) must bind
+/// both 0.0.0.0:P and [::]:P, so a bootstrap node is reachable directly over v6
+/// too (iroh otherwise leaves the v6 socket on an ephemeral port).
+#[tokio::test]
+async fn port_only_bind_uses_port_on_both_families() {
+    let port = {
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let v6_available = std::net::UdpSocket::bind(("::", port)).is_ok();
+
+    let node = MeshNode::start(MeshConfig {
+        bind_addr: Some(std::net::SocketAddr::from(([0, 0, 0, 0], port))),
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let sockets = node.bound_sockets();
+    assert!(
+        sockets.iter().any(|s| s.is_ipv4() && s.port() == port),
+        "v4 should be bound on {port}: {sockets:?}"
+    );
+    if v6_available {
+        assert!(
+            sockets.iter().any(|s| s.is_ipv6() && s.port() == port),
+            "v6 should be bound on {port} too: {sockets:?}"
+        );
+    } else {
+        eprintln!("IPv6 unavailable on this host; only checked v4");
+    }
+    node.shutdown().await.unwrap();
 }
