@@ -13,6 +13,8 @@ pub enum MeshError {
     DiscoveryFailed,
     Shutdown,
     ActorStopped,
+    /// Invalid user-supplied configuration (relay / discovery settings, ...).
+    Config(String),
 }
 
 impl fmt::Display for MeshError {
@@ -28,6 +30,7 @@ impl fmt::Display for MeshError {
             Self::DiscoveryFailed => write!(f, "Discovery failed after max retries"),
             Self::Shutdown => write!(f, "Node is shutting down"),
             Self::ActorStopped => write!(f, "Actor has stopped"),
+            Self::Config(e) => write!(f, "Config error: {e}"),
         }
     }
 }
