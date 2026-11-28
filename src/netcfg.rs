@@ -36,7 +36,9 @@ pub enum RelayChoice {
     /// n0's public relays.
     #[default]
     Default,
-    /// No relays: LAN / direct connections only.
+    /// No relays: direct paths only. Address lookup is separate (see
+    /// [`DiscoveryChoice`]): with the default `n0` lookup this node's direct IPs
+    /// are still published to n0's DNS/pkarr.
     Disabled,
     /// The relays listed in `RelaySettings::urls`.
     Custom,
@@ -226,7 +228,9 @@ pub struct NetArgs {
     /// custom relay set). Token: env MESH_RELAY_TOKEN.
     #[arg(long = "relay", value_name = "URL", conflicts_with = "no_relay")]
     pub relay: Vec<String>,
-    /// Disable relays (LAN / direct connections only).
+    /// Disable relays: peers connect only over direct paths. This node's direct
+    /// IPs are still published to n0's DNS/pkarr unless you also pass
+    /// --discovery none.
     #[arg(long)]
     pub no_relay: bool,
     /// UDP port of the custom relays' QUIC address discovery (default 7842).
@@ -660,6 +664,16 @@ mod tests {
             let mut argv = vec!["test"];
             argv.extend_from_slice(args);
             Cli::try_parse_from(argv).map(|c| c.net)
+        }
+
+        #[test]
+        fn no_relay_help_says_addresses_are_still_published() {
+            use clap::CommandFactory;
+            let cmd = Cli::command();
+            let arg = cmd.get_arguments().find(|a| a.get_id() == "no_relay").unwrap();
+            let help = arg.get_help().unwrap().to_string();
+            assert!(!help.contains("LAN / direct connections only"), "{help}");
+            assert!(help.contains("--discovery none"), "{help}");
         }
 
         #[test]

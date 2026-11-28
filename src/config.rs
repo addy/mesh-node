@@ -34,7 +34,8 @@ pub struct MeshConfig {
     /// not socket address).
     pub bind_addr: Option<SocketAddr>,
     /// Relay configuration. `RelayMode::Default` uses n0's public relays for NAT
-    /// traversal / fallback; `RelayMode::Disabled` is LAN/direct-only.
+    /// traversal / fallback; `RelayMode::Disabled` uses direct paths only (address
+    /// lookup is separate: see `address_lookup`).
     pub relay_mode: RelayMode,
     /// Global address lookup (publishing + resolving NodeId -> addresses).
     pub address_lookup: AddressLookupMode,

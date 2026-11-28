@@ -139,7 +139,7 @@ iroh hole-punches a direct QUIC connection between the peers, falling back to n0
 
 ### Any routable network
 
-With relays enabled (the default, `RelayMode::Default`), even NAT'd peers connect — iroh resolves the NodeId to a network path and traverses NATs automatically. With relays disabled (`RelayMode::Disabled`), connectivity is LAN/direct-only. You can also run your own relay (optionally token-gated) and DNS server — see [Custom relay](#custom-relay).
+With relays enabled (the default, `RelayMode::Default`), even NAT'd peers connect — iroh resolves the NodeId to a network path and traverses NATs automatically. With relays disabled (`RelayMode::Disabled`), connections use direct paths only; the node still publishes its direct IPs to n0's DNS/pkarr unless address lookup is also off (`AddressLookupMode::None`, `--discovery none`). You can also run your own relay (optionally token-gated) and DNS server — see [Custom relay](#custom-relay).
 
 ---
 
@@ -181,7 +181,7 @@ Optional `[relay]` and `[discovery]` tables (every key optional; a config withou
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `relay.mode` | `"default"` | `"default"` (n0 public relays), `"disabled"` (LAN/direct only), `"custom"` (`relay.urls`) |
+| `relay.mode` | `"default"` | `"default"` (n0 public relays), `"disabled"` (no relays, direct paths only; direct IPs are still published to n0 unless `discovery.mode = "none"`), `"custom"` (`relay.urls`) |
 | `relay.urls` | `[]` | Relay URLs for `custom` (at least one; a bad URL is an error, never a silent fallback) |
 | `relay.auth_token` | none | Bearer token sent to the custom relays; env `MESH_RELAY_TOKEN` overrides it (both are trimmed; blank = unset) |
 | `relay.quic_port` | `7842` | UDP port of the relays' QUIC address discovery (QAD) |
@@ -199,7 +199,7 @@ You can add more seed peers here after initial setup — they'll be used on the 
 | Field | Default | Description |
 |-------|---------|-------------|
 | `bind_addr` | `None` | Optional fixed UDP socket (`None` = ephemeral). A port-only bind (`0.0.0.0:P`, what `--port P` does) pins P on both IPv4 and IPv6; if P is taken on the other family, that family falls back to an ephemeral port (with a warning) |
-| `relay_mode` | `RelayMode::Default` | Relay servers for WAN/NAT traversal (`Disabled` = LAN/direct-only, `Custom(RelayMap)` = your relays; build it with `netcfg::RelaySettings::to_relay_mode`) |
+| `relay_mode` | `RelayMode::Default` | Relay servers for WAN/NAT traversal (`Disabled` = direct paths only; lookup still follows `address_lookup`, `Custom(RelayMap)` = your relays; build it with `netcfg::RelaySettings::to_relay_mode`) |
 | `address_lookup` | `AddressLookupMode::N0` | NodeId → address lookup: `N0` (n0 DNS/pkarr), `Custom { pkarr_relay, dns_origin }`, `None`. Independent of `relay_mode` |
 | `relay_ca_tls` | `None` | TLS roots for relays / pkarr (`None` = embedded web PKI roots; tests use a self-signed relay) |
 | `enable_mdns` | `true` | mDNS LAN auto-discovery |
@@ -253,7 +253,7 @@ mesh-node --identity-file /var/lib/mesh-node/identity.key \
 | Flag | Meaning |
 |------|---------|
 | `--relay <URL>` | Use this relay (repeatable; implies custom relay mode) |
-| `--no-relay` | Disable relays (conflicts with `--relay`) |
+| `--no-relay` | Disable relays: direct paths only. Direct IPs are still published to n0's DNS/pkarr unless you also pass `--discovery none` (conflicts with `--relay`) |
 | `--relay-quic-port <PORT>` | QAD port of the custom relays (default 7842; needs `--relay`) |
 | `--discovery <n0\|custom\|none>` | Address lookup (default `n0`) |
 | `--pkarr-relay <URL>` | Pkarr relay for `--discovery custom` |
