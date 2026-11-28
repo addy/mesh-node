@@ -1,11 +1,11 @@
 //! Custom relay + address-lookup tests against in-process servers (no internet):
 //! a token-gated iroh-relay and a local pkarr relay.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iroh::tls::CaTlsConfig;
-use iroh::{EndpointAddr, RelayMap, RelayMode, RelayUrl, TransportAddr};
+use iroh::{EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, TransportAddr};
 use iroh_relay::server::{Access, AccessControl, ClientRequest, Server};
 use iroh_tickets::endpoint::EndpointTicket;
 use mesh_node::config::AddressLookupMode;
@@ -15,13 +15,18 @@ use tokio::time::sleep;
 
 const TOKEN: &str = "test-shared-token";
 
+/// Every (endpoint, presented token) a relay's access control saw.
+type Attempts = Arc<Mutex<Vec<(EndpointId, Option<String>)>>>;
+
 /// Admits a client only if it presents the expected bearer token (what
-/// iroh-relay's `access.shared_token` does).
+/// iroh-relay's `access.shared_token` does), recording every attempt.
 #[derive(Debug)]
-struct TokenAccess(&'static str);
+struct TokenAccess(&'static str, Attempts);
 
 impl AccessControl for TokenAccess {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
+        let token = request.auth_token().map(|t| t.to_string());
+        self.1.lock().unwrap().push((request.endpoint_id(), token));
         if request.auth_token().as_deref() == Some(self.0) {
             Access::Allow
         } else {
@@ -33,22 +38,25 @@ impl AccessControl for TokenAccess {
 struct TestRelay {
     url: RelayUrl,
     quic_port: Option<u16>,
+    /// Connect attempts seen by the gated relay (empty for open relays).
+    attempts: Attempts,
     _server: Server,
 }
 
 async fn gated_relay() -> TestRelay {
-    let (map, url, server) =
-        iroh::test_utils::run_relay_server_with_access(true, Arc::new(TokenAccess(TOKEN)))
-            .await
-            .expect("relay server");
-    TestRelay { quic_port: quic_port_of(&map), url, _server: server }
+    let attempts = Attempts::default();
+    let access = Arc::new(TokenAccess(TOKEN, attempts.clone()));
+    let (map, url, server) = iroh::test_utils::run_relay_server_with_access(true, access)
+        .await
+        .expect("relay server");
+    TestRelay { quic_port: quic_port_of(&map), url, attempts, _server: server }
 }
 
 async fn open_relay() -> TestRelay {
     let (map, url, server) = iroh::test_utils::run_relay_server_with(true)
         .await
         .expect("relay server");
-    TestRelay { quic_port: quic_port_of(&map), url, _server: server }
+    TestRelay { quic_port: quic_port_of(&map), url, attempts: Attempts::default(), _server: server }
 }
 
 fn quic_port_of(map: &RelayMap) -> Option<u16> {
@@ -167,15 +175,34 @@ async fn wrong_token_is_refused_by_relay() {
         None,
         "the gated relay must refuse a wrong token"
     );
-    assert!(node_c.connections().await.is_empty(), "C must not reach A without relay access");
+    assert!(
+        !connects_within(&node_c, LINK_WINDOW).await,
+        "C must not reach A without relay access"
+    );
 
     node_c.shutdown().await.unwrap();
     node_a.shutdown().await.unwrap();
 }
 
+/// How long the item-6 pair (refused / control) waits for D to reach A. The
+/// open control connects in well under a second; same window for both.
+const LINK_WINDOW: Duration = Duration::from_secs(10);
+
+/// Poll until `node` has a connection or `window` passes; returns whether it did.
+async fn connects_within(node: &MeshNode, window: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + window;
+    while tokio::time::Instant::now() < deadline {
+        if !node.connections().await.is_empty() {
+            return true;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
 /// Brief item 6: tickets don't carry tokens. A node whose own relay map does
-/// not contain the gated relay dials the ticket's relay URL without a token and
-/// is refused, so every node in a gated mesh must configure relay + token.
+/// not contain the gated relay dials the ticket's relay URL *without a token*
+/// and is refused, so every node in a gated mesh must configure relay + token.
 #[tokio::test]
 async fn ticket_relay_outside_own_map_gets_no_token() {
     let gated = gated_relay().await;
@@ -188,23 +215,36 @@ async fn ticket_relay_outside_own_map_gets_no_token() {
     // D has its own (open) relay and knows nothing about the gated one.
     let node_d = MeshNode::start(MeshConfig {
         seed_peers: vec![ticket],
-        connect_timeout: Duration::from_secs(3),
         ..relay_config(relay_mode(&other, None))
     })
     .await
     .unwrap();
-    assert_eq!(node_d.wait_home_relay(Duration::from_secs(10)).await.as_ref(), Some(&other.url));
     assert!(
-        node_d.connections().await.is_empty(),
+        !connects_within(&node_d, LINK_WINDOW).await,
         "D must not reach A through the gated relay without the token"
     );
+
+    // The gated relay saw D dial it (from the ticket's relay URL), every time
+    // with no token at all.
+    let d_id = node_d.endpoint_addr().id;
+    let tokens: Vec<Option<String>> = gated
+        .attempts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(id, _)| *id == d_id)
+        .map(|(_, token)| token.clone())
+        .collect();
+    assert!(!tokens.is_empty(), "D should have tried the ticket's relay");
+    assert!(tokens.iter().all(Option::is_none), "D sent a token: {tokens:?}");
 
     node_d.shutdown().await.unwrap();
     node_a.shutdown().await.unwrap();
 }
 
-/// Control for the test above: with an *open* relay in the ticket, the same
-/// cross-relay dial succeeds, so the failure above is the missing token.
+/// Control for the test above, with identical timing: with an *open* relay in
+/// the ticket the same cross-relay dial succeeds, so the refusal above is the
+/// missing token.
 #[tokio::test]
 async fn ticket_relay_outside_own_map_works_when_relay_is_open() {
     let a_relay = open_relay().await;
@@ -220,11 +260,10 @@ async fn ticket_relay_outside_own_map_works_when_relay_is_open() {
     })
     .await
     .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while node_d.connections().await.is_empty() {
-        assert!(tokio::time::Instant::now() < deadline, "D should reach A via A's open relay");
-        sleep(Duration::from_millis(100)).await;
-    }
+    assert!(
+        connects_within(&node_d, LINK_WINDOW).await,
+        "D should reach A via A's open relay"
+    );
 
     node_d.shutdown().await.unwrap();
     node_a.shutdown().await.unwrap();

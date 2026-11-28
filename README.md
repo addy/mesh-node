@@ -261,9 +261,11 @@ mesh-node --identity-file /var/lib/mesh-node/identity.key \
 | `--no-mdns` | Disable mDNS LAN discovery |
 | `--identity-file <PATH>` | `mesh-node` only: read the 32-byte identity seed, or create one if missing (stable NodeId/ticket, e.g. for a bootstrap node; conflicts with `--keypair-seed`) |
 
+Address lookup is independent of the relay choice: `--no-relay` (or `mode = "disabled"`) still publishes to / resolves via n0's DNS unless you also pass `--discovery none` (`[discovery] mode = "none"`). Settings that would otherwise be silently ignored are errors: relay `urls` with mode `"default"`, or `pkarr_relay` / `dns_origin` with discovery mode `"n0"` (e.g. `--pkarr-relay` without `--discovery custom`).
+
 Both binaries print the node's home relay next to its ticket at startup; the TUI shows it in the status bar and in the identity popup (Ctrl+E). Invalid relay/discovery settings are an error at startup, never a silent fallback to n0.
 
-**Tickets don't carry tokens.** A ticket includes the peer's home relay URL. When a node dials that URL and the relay is *not* in its own relay map, iroh opens a connection to it with no token: `start_active_relay` (iroh `socket/transports/relay/actor.rs`) looks the token up only in the node's own relay map. A token-gated relay refuses that connection, so the relay path fails, and only a direct path can still work. In practice, every node in a mesh that uses a gated relay must configure that relay and its token. `tests/relay.rs` covers this case, plus a control case showing that the same cross-relay dial works against an open relay.
+**Tickets don't carry tokens.** A ticket includes the peer's home relay URL. When a node dials that URL and the relay is *not* in its own relay map, iroh opens a connection to it with no token: `start_active_relay` (iroh `socket/transports/relay/actor.rs`) looks the token up only in the node's own relay map. A token-gated relay refuses that connection, so the relay path fails, and only a direct path can still work. In practice, every node in a mesh that uses a gated relay must configure that relay and its token. `tests/relay.rs` covers this: the gated relay records the dialer's attempts, all of them with no token, while a control with an open relay and identical timing connects.
 
 **Server side** — a minimal `iroh-relay` config (`iroh-relay --config-path relay.toml`) with token access and QAD:
 
@@ -441,10 +443,10 @@ Integration tests are hermetic (relays + mDNS + address lookup disabled, seed-ba
 
 ### Test coverage
 
-- 62 unit tests: crypto roundtrips, sign/verify, invitation create/verify/tamper, Scuttlebutt anti-entropy, phi accrual detector, Plumtree state machine, protocol codec, message routing
+- 95 library unit tests: crypto roundtrips, sign/verify, invitation create/verify/tamper, Scuttlebutt anti-entropy, phi accrual detector, Plumtree state machine, protocol codec, message routing
 - 13 integration tests: single node lifecycle, two-node bootstrap (seed ticket), three-node cluster formation, Plumtree broadcast delivery, graceful leave, encrypted broadcast chat, direct message delivery, invitation accept/reject, history sync on join
 - 5 relay tests: right token → two nodes connect via a relay-only ticket and chat; wrong token → refused; ticket relay outside the node's own map gets no token → refused (and the open-relay control connects); custom address lookup publishes to a local pkarr server
-- netcfg unit tests: seed parsing, relay/discovery settings → iroh config (errors, env token override, QAD port), TOML round-trips, CLI flags, identity file, token redaction in Debug; TUI tests: old-format config.toml, parse errors without secrets, setup wizard relay steps
+- (included above) netcfg unit tests: seed parsing, relay/discovery settings → iroh config (errors, env token override, QAD port), TOML round-trips, CLI flags, identity file, token redaction in Debug; 13 TUI tests: old-format config.toml, parse errors without secrets, setup wizard relay steps, TestBackend render checks (masked token, relay in status bar / identity popup, wrapped error popup)
 
 ---
 

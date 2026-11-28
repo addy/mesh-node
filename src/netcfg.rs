@@ -65,6 +65,10 @@ impl RelaySettings {
     /// Like [`Self::to_relay_mode`], with the env token passed in (testable).
     pub fn to_relay_mode_with_env_token(&self, env_token: Option<&str>) -> Result<RelayMode> {
         match self.mode {
+            RelayChoice::Default if !self.urls.is_empty() => Err(MeshError::Config(
+                "relay URLs are set but relay mode is \"default\"; set mode = \"custom\" to use them"
+                    .into(),
+            )),
             RelayChoice::Default => Ok(RelayMode::Default),
             RelayChoice::Disabled => Ok(RelayMode::Disabled),
             RelayChoice::Custom => {
@@ -153,7 +157,15 @@ impl Default for DiscoverySettings {
 impl DiscoverySettings {
     /// Validate into the [`AddressLookupMode`] carried by [`MeshConfig`].
     pub fn to_address_lookup(&self) -> Result<AddressLookupMode> {
+        let set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
         match self.mode {
+            DiscoveryChoice::N0 if set(&self.pkarr_relay) || set(&self.dns_origin) => {
+                Err(MeshError::Config(
+                    "pkarr_relay / dns_origin are set but discovery mode is \"n0\"; \
+                     use discovery mode \"custom\" (--discovery custom) to use them"
+                        .into(),
+                ))
+            }
             DiscoveryChoice::N0 => Ok(AddressLookupMode::N0),
             DiscoveryChoice::None => Ok(AddressLookupMode::None),
             DiscoveryChoice::Custom => {
@@ -429,6 +441,38 @@ mod tests {
     }
 
     #[test]
+    fn relay_urls_without_custom_mode_is_error() {
+        // `[relay] urls = [...]` with mode omitted must not silently use n0.
+        let s = RelaySettings {
+            urls: vec!["https://relay.example.com".into()],
+            ..Default::default()
+        };
+        let err = s.to_relay_mode_with_env_token(None).unwrap_err();
+        assert!(err.to_string().contains("custom"), "{err}");
+        // An explicit "disabled" may keep its urls around.
+        let s = RelaySettings { mode: RelayChoice::Disabled, ..s };
+        assert!(matches!(s.to_relay_mode_with_env_token(None).unwrap(), RelayMode::Disabled));
+    }
+
+    #[test]
+    fn discovery_custom_keys_with_n0_mode_is_error() {
+        for d in [
+            DiscoverySettings { pkarr_relay: Some("https://dns.example.com/pkarr".into()), ..Default::default() },
+            DiscoverySettings { dns_origin: Some("dns.example.com".into()), ..Default::default() },
+        ] {
+            let err = d.to_address_lookup().unwrap_err();
+            assert!(err.to_string().contains("custom"), "{err}");
+        }
+        // An explicit "none" may keep them around.
+        let d = DiscoverySettings {
+            mode: DiscoveryChoice::None,
+            pkarr_relay: Some("https://dns.example.com/pkarr".into()),
+            ..Default::default()
+        };
+        assert_eq!(d.to_address_lookup().unwrap(), AddressLookupMode::None);
+    }
+
+    #[test]
     fn relay_settings_debug_redacts_token() {
         let s = RelaySettings {
             auth_token: Some("super-secret-token".into()),
@@ -659,6 +703,9 @@ mod tests {
             );
             assert_eq!(parse(&["--discovery", "none"]).unwrap().discovery_settings().mode, DiscoveryChoice::None);
             assert!(parse(&["--discovery", "bogus"]).is_err());
+            // --pkarr-relay / --dns-origin without --discovery custom: error, not ignored.
+            let net = parse(&["--pkarr-relay", "https://dns.example.com/pkarr"]).unwrap();
+            assert!(net.apply(&mut MeshConfig::default()).is_err());
             // Validation happens on apply.
             let net = parse(&["--discovery", "custom"]).unwrap();
             assert!(net.apply(&mut MeshConfig::default()).is_err());

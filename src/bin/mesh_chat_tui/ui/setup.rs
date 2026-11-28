@@ -145,7 +145,31 @@ pub fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::display_input;
+    use super::{display_input, render};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn draw(step: u8, input: &str, error: Option<&str>) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(70, 24)).unwrap();
+        terminal
+            .draw(|f| render(f, &[1u8; 32], step, input, input.chars().count(), error))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        buf.content().iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn relay_steps_render_prompts_and_mask_token() {
+        let screen = draw(2, "https://relay.example.com", Some("Config error: bad"));
+        assert!(screen.contains("Relay URL (Enter = n0 public relays)"), "{screen}");
+        assert!(screen.contains("https://relay.example.com"));
+        assert!(screen.contains("Config error: bad"));
+
+        let screen = draw(3, "s3cret", None);
+        assert!(screen.contains("Relay token (Enter = none)"), "{screen}");
+        assert!(!screen.contains("s3cret"), "token must be masked");
+        assert!(screen.contains("••••••"));
+    }
 
     #[test]
     fn token_step_is_masked() {

@@ -174,3 +174,41 @@ fn format_time(timestamp_ms: u64) -> String {
     let m = (secs % 3600) / 60;
     format!("{h:02}:{m:02}")
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::app::{App, Popup};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn screen(app: &App, width: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        terminal
+            .draw(|f| {
+                super::render(f, app);
+                if let Some(ref popup) = app.popup {
+                    super::super::popup::render(f, popup, app);
+                }
+            })
+            .unwrap();
+        terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn status_bar_and_identity_show_relay() {
+        let mut app = App::new();
+        app.relay_label = "https://relay.example.com/".into();
+        assert!(screen(&app, 160).contains("relay: https://relay.example.com/"));
+        app.popup = Some(Popup::Identity);
+        assert!(screen(&app, 160).contains("Relay:   https://relay.example.com/"));
+    }
+
+    #[test]
+    fn long_error_popup_wraps_instead_of_truncating() {
+        let mut app = App::new();
+        let msg = "Invalid config (line 3: invalid auth_token value). The file was not changed; fix it and restart. END";
+        app.popup = Some(Popup::Error(msg.into()));
+        let text = screen(&app, 60);
+        assert!(text.contains("END"), "the end of a long error must be visible");
+    }
+}
