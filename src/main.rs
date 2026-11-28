@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -5,7 +6,7 @@ use std::time::Duration;
 use clap::Parser;
 use mesh_node::crypto;
 use mesh_node::netcfg::{describe_home_relay, load_or_create_identity, parse_seed, NetArgs};
-use mesh_node::{MeshConfig, MeshEvent, MeshNode};
+use mesh_node::{MeshConfig, MeshEvent, MeshNode, NodeId};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -94,6 +95,10 @@ async fn main() -> anyhow::Result<()> {
     let relay_mode = config.relay_mode.clone();
 
     let node = MeshNode::start(config).await?;
+    // Subscribe before anything else awaits: peers that joined while start()
+    // was blocked on its readiness wait emitted NodeJoined with no listener,
+    // so the snapshot covers them and the receiver covers everything after.
+    let (mut events, initial_members) = node.subscribe_with_members().await;
     let home_relay = node.wait_home_relay(Duration::from_secs(5)).await;
     info!(
         "Node {} running (pub_key: {})",
@@ -103,18 +108,34 @@ async fn main() -> anyhow::Result<()> {
     info!("Home relay: {}", describe_home_relay(home_relay.as_ref(), &relay_mode));
     info!("Share this ticket so peers can connect: {}", node.ticket());
 
-    let mut events = node.subscribe();
-
     // Print events until Ctrl+C
     let node_id = node.id();
+    // NodeJoined fires from both topology (link up) and membership (first
+    // state seen), so log each peer's join once until it leaves or dies.
+    let mut seen_nodes: HashSet<NodeId> = HashSet::new();
+    for m in &initial_members {
+        if seen_nodes.insert(m.node_id) {
+            info!("[{node_id}] Node joined: {}", m.node_id);
+        }
+    }
     tokio::select! {
         _ = async {
             loop {
                 match events.recv().await {
                     Ok(event) => match event {
-                        MeshEvent::NodeJoined(id) => info!("[{node_id}] Node joined: {id}"),
-                        MeshEvent::NodeLeft(id) => info!("[{node_id}] Node left: {id}"),
-                        MeshEvent::NodeDied(id) => warn!("[{node_id}] Node died: {id}"),
+                        MeshEvent::NodeJoined(id) => {
+                            if seen_nodes.insert(id) {
+                                info!("[{node_id}] Node joined: {id}");
+                            }
+                        }
+                        MeshEvent::NodeLeft(id) => {
+                            seen_nodes.remove(&id);
+                            info!("[{node_id}] Node left: {id}");
+                        }
+                        MeshEvent::NodeDied(id) => {
+                            seen_nodes.remove(&id);
+                            warn!("[{node_id}] Node died: {id}");
+                        }
                         MeshEvent::ConnectionEstablished(id) => info!("[{node_id}] Connected to: {id}"),
                         MeshEvent::ConnectionLost(id) => warn!("[{node_id}] Connection lost: {id}"),
                         MeshEvent::BroadcastReceived { from, origin, payload } => {
