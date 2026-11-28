@@ -9,6 +9,19 @@ use crate::identity::NodeId;
 /// node is declared dead.
 ///
 /// Reference: Hayashibara et al., "The phi accrual failure detector" (2004).
+/// Floor for the inter-arrival standard deviation (ms). Without it a window of
+/// near-identical intervals (or a burst of samples arriving together) yields a
+/// ~0 std-dev, and any later delay at all reads as certain death. 100 ms is
+/// Akka's default `min-std-deviation`.
+const MIN_STD_DEV_MS: f64 = 100.0;
+
+/// Inter-arrival samples needed before phi gives a verdict. Small windows
+/// badly underestimate the std-dev (in simulation, 4-5 jittered samples killed
+/// ~4% of healthy peers). Trade-off: no phi verdict during a peer's first ~10
+/// heartbeats, i.e. about 10 s on LAN defaults and up to ~50 s on WAN defaults.
+/// For direct neighbours, the QUIC connection closing still reports a loss.
+const MIN_SAMPLES: usize = 10;
+
 pub struct PhiAccrualDetector {
     /// Per-node sliding window of heartbeat inter-arrival intervals (ms).
     windows: HashMap<NodeId, SampleWindow>,
@@ -53,25 +66,16 @@ impl PhiAccrualDetector {
     }
 
     /// Compute the phi value for a node.
-    /// Returns `None` if fewer than 3 samples (treated as alive by caller).
+    /// Returns `None` if fewer than [`MIN_SAMPLES`] samples (treated as alive by caller).
     /// `now_ms` is the current monotonic time in milliseconds.
     pub fn phi(&self, node: &NodeId, now_ms: f64) -> Option<f64> {
         let window = self.windows.get(node)?;
-        if window.intervals.len() < 3 {
+        if window.intervals.len() < MIN_SAMPLES {
             return None;
         }
 
         let (mean, std_dev) = mean_stddev(&window.intervals);
-        if std_dev < 1e-9 {
-            // All intervals identical — use a tiny stddev to avoid div-by-zero
-            // but still produce a meaningful phi.
-            let elapsed = now_ms - window.last_heartbeat_ms;
-            if elapsed <= mean * 1.1 {
-                return Some(0.0);
-            } else {
-                return Some(f64::MAX);
-            }
-        }
+        let std_dev = std_dev.max(MIN_STD_DEV_MS);
 
         let elapsed = now_ms - window.last_heartbeat_ms;
         let y = (elapsed - mean) / std_dev;
@@ -219,6 +223,101 @@ mod tests {
         let now = t + 700.0;
         let phi = detector.phi(&node, now).unwrap();
         assert!(phi < 8.0, "phi should be below threshold for slight delay, got {phi}");
+    }
+
+    /// Feed heartbeats at `arrivals` (ms) and return the max phi seen, checking
+    /// every 100 ms from the first arrival until `end_ms`.
+    fn max_phi(arrivals: &[f64], end_ms: f64, threshold: f64) -> (f64, bool) {
+        let mut detector = PhiAccrualDetector::new(threshold, 200);
+        let node = nid();
+        let mut next = 0;
+        let mut t = arrivals[0];
+        let (mut max_phi, mut died) = (0.0f64, false);
+        while t <= end_ms {
+            while next < arrivals.len() && arrivals[next] <= t {
+                detector.record_heartbeat(node, arrivals[next]);
+                next += 1;
+            }
+            if let Some(phi) = detector.phi(&node, t) {
+                max_phi = max_phi.max(phi);
+            }
+            died |= detector.is_dead(&node, t);
+            t += 100.0;
+        }
+        (max_phi, died)
+    }
+
+    /// Heartbeat arrival times with intervals uniform in [lo, hi] ms.
+    fn jittered(seed: u64, lo: f64, hi: f64, until_ms: f64) -> Vec<f64> {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        let mut t = 0.0;
+        let mut out = vec![t];
+        while t < until_ms {
+            t += rng.gen_range(lo..=hi);
+            out.push(t);
+        }
+        out
+    }
+
+    #[test]
+    fn burst_then_short_silence_not_dead() {
+        // Samples arriving within a millisecond (one gossip exchange), then
+        // 200 ms of quiet: must not be read as death. Three samples (below
+        // MIN_SAMPLES) and a full window of burst samples (std-dev floor).
+        for burst in [3, 12] {
+            let mut detector = PhiAccrualDetector::new(8.0, 200);
+            let node = nid();
+            for i in 0..=burst {
+                detector.record_heartbeat(node, i as f64 * 0.05);
+            }
+            let now = burst as f64 * 0.05 + 200.0;
+            assert!(!detector.is_dead(&node, now), "burst {burst}: phi={:?}", detector.phi(&node, now));
+        }
+    }
+
+    #[test]
+    fn steady_lan_heartbeats_then_silence_dead_within_2s() {
+        let mut detector = PhiAccrualDetector::new(8.0, 200);
+        let node = nid();
+        for i in 0..20 {
+            detector.record_heartbeat(node, i as f64 * 1000.0);
+        }
+        let now = 19_000.0 + 2_000.0;
+        assert!(detector.is_dead(&node, now), "phi={:?}", detector.phi(&node, now));
+    }
+
+    #[test]
+    fn steady_then_long_silence_dead() {
+        let mut detector = PhiAccrualDetector::new(8.0, 200);
+        let node = nid();
+        for i in 0..20 {
+            detector.record_heartbeat(node, i as f64 * 1000.0);
+        }
+        let now = 19_000.0 + 5_000.0;
+        assert!(detector.is_dead(&node, now), "phi={:?}", detector.phi(&node, now));
+    }
+
+    #[test]
+    fn jittered_lan_heartbeats_never_dead() {
+        // Heartbeats every 1-3 s for 60 simulated seconds, threshold 8.
+        for seed in 0..500 {
+            let arrivals = jittered(seed, 1000.0, 3000.0, 60_000.0);
+            let end = *arrivals.last().unwrap();
+            let (phi, died) = max_phi(&arrivals, end, 8.0);
+            assert!(!died, "seed {seed}: died, max phi {phi:.2}");
+        }
+    }
+
+    #[test]
+    fn jittered_wan_heartbeats_never_dead() {
+        // WAN defaults (heartbeat 2 s, gossip 5 s, threshold 16): 2-10 s jitter.
+        for seed in 0..500 {
+            let arrivals = jittered(seed, 2000.0, 10_000.0, 300_000.0);
+            let end = *arrivals.last().unwrap();
+            let (phi, died) = max_phi(&arrivals, end, 16.0);
+            assert!(!died, "seed {seed}: died, max phi {phi:.2}");
+        }
     }
 
     #[test]

@@ -153,9 +153,6 @@ impl MembershipActor {
             Message::ScuttlebuttDigest { from, digests } => {
                 debug!("ScuttlebuttDigest from {from}");
 
-                // Record heartbeat for phi detection
-                self.phi.record_heartbeat(from, self.now_ms());
-
                 // Track if this is a new node
                 let was_known = self.state.contains_node(&from);
 
@@ -190,10 +187,28 @@ impl MembershipActor {
 
             Message::ScuttlebuttDelta { from, deltas } => {
                 debug!("ScuttlebuttDelta from {from} with {} entries", deltas.len());
-                self.phi.record_heartbeat(from, self.now_ms());
+
+                // Phi samples a node only when its heartbeat version advances,
+                // whoever relayed it. Message arrival times say nothing about
+                // the node's liveness (a single exchange delivers several).
+                let heartbeat_version = |state: &ScuttlebuttState, node: &NodeId| {
+                    state.get(node, "heartbeat").map_or(0, |(_, v)| *v)
+                };
+                let hb_before: Vec<(NodeId, u64)> = deltas
+                    .iter()
+                    .filter(|(_, key, _, _)| key == "heartbeat")
+                    .map(|(node, ..)| (*node, heartbeat_version(&self.state, node)))
+                    .collect();
 
                 let previously_known: Vec<NodeId> = self.state.known_nodes();
                 let changed = self.state.apply_deltas(&deltas);
+
+                let now_ms = self.now_ms();
+                for (node, before) in hb_before {
+                    if heartbeat_version(&self.state, &node) > before {
+                        self.phi.record_heartbeat(node, now_ms);
+                    }
+                }
 
                 for node_id in &changed {
                     if !previously_known.contains(node_id) {
