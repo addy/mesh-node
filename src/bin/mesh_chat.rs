@@ -402,7 +402,14 @@ async fn main() -> anyhow::Result<()> {
 
             event = events.recv() => {
                 match event {
-                    Ok(MeshEvent::ChatMessageReceived { sender_pub_key, sender_node_id, channel, plaintext, .. }) => {
+                    Ok(MeshEvent::ChatMessageReceived {
+                        msg_id: _,
+                        sender_pub_key,
+                        sender_node_id,
+                        channel,
+                        plaintext,
+                        ..
+                    }) => {
                         // Don't echo our own messages
                         if sender_pub_key == our_pub_key {
                             continue;
@@ -421,6 +428,12 @@ async fn main() -> anyhow::Result<()> {
                         let text = sanitize_terminal_text(&String::from_utf8_lossy(&plaintext));
                         match channel {
                             Channel::Direct(_) => println!("[DM from {}] {}", sender_display, text),
+                            Channel::Room(ref room) => println!(
+                                "[#{}] [{}] {}",
+                                sanitize_terminal_text(room),
+                                sender_display,
+                                text
+                            ),
                             Channel::Broadcast => println!("[{}] {}", sender_display, text),
                         }
                     }

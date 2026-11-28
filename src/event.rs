@@ -48,12 +48,14 @@ pub enum MeshEvent {
         peer: NodeId,
         nick: Option<String>,
     },
-    /// An encrypted chat message was received and decrypted.
+    /// An encrypted chat message was received, authenticated, and decrypted.
     ChatMessageReceived {
+        msg_id: [u8; 16],
         sender_pub_key: [u8; 32],
         sender_node_id: Option<NodeId>,
         channel: Channel,
         plaintext: Vec<u8>,
         timestamp_ms: u64,
+        author_sig: [u8; 64],
     },
 }

@@ -1,10 +1,14 @@
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
 use ed25519_dalek::SigningKey;
 use rand::RngCore;
 use sha2::{Digest, Sha256, Sha512};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
+
+const SHA256_BLOCK_LEN: usize = 64;
+const SHA256_HASH_LEN: usize = 32;
+const DEFAULT_ECIES_INFO: &[u8] = b"mesh-ecies-v2";
 
 #[derive(Debug)]
 pub enum CryptoError {
@@ -94,10 +98,146 @@ pub fn pub_key_to_x25519(ed25519_pub: &[u8; 32]) -> Result<X25519PublicKey, Cryp
     Ok(X25519PublicKey::from(montgomery.to_bytes()))
 }
 
-/// ECIES: ephemeral X25519 DH + SHA-256 KDF + ChaCha20-Poly1305.
-/// Output: [32-byte ephemeral pub][12-byte nonce][ciphertext + 16-byte tag]
-pub fn encrypt_for(
+/// Pure-Rust RFC 2104 HMAC-SHA256 over multiple input slices, zeroizing all
+/// intermediate key blocks and hash buffers.
+fn hmac_sha256_slices(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; SHA256_HASH_LEN]> {
+    let mut key_block = Zeroizing::new([0u8; SHA256_BLOCK_LEN]);
+    if key.len() > SHA256_BLOCK_LEN {
+        let mut digest = Sha256::digest(key);
+        key_block[..SHA256_HASH_LEN].copy_from_slice(&digest);
+        digest.as_mut_slice().zeroize();
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = Zeroizing::new([0x36u8; SHA256_BLOCK_LEN]);
+    let mut opad = Zeroizing::new([0x5cu8; SHA256_BLOCK_LEN]);
+    for i in 0..SHA256_BLOCK_LEN {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(&*ipad);
+    for part in parts {
+        inner.update(part);
+    }
+    let mut inner_digest = inner.finalize();
+    let mut inner_hash = Zeroizing::new([0u8; SHA256_HASH_LEN]);
+    inner_hash.copy_from_slice(&inner_digest);
+    inner_digest.as_mut_slice().zeroize();
+
+    let mut outer = Sha256::new();
+    outer.update(&*opad);
+    outer.update(&*inner_hash);
+    let mut outer_digest = outer.finalize();
+    let mut out = Zeroizing::new([0u8; SHA256_HASH_LEN]);
+    out.copy_from_slice(&outer_digest);
+    outer_digest.as_mut_slice().zeroize();
+    out
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256.
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Zeroizing<[u8; 32]> {
+    hmac_sha256_slices(key, &[data])
+}
+
+/// RFC 5869 HKDF-Extract(salt, IKM) using HMAC-SHA256.
+/// If `salt` is empty, uses a string of `HashLen` (32) zero bytes per RFC 5869 §2.2.
+pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; 32]> {
+    if salt.is_empty() {
+        hmac_sha256(&[0u8; SHA256_HASH_LEN], ikm)
+    } else {
+        hmac_sha256(salt, ikm)
+    }
+}
+
+/// RFC 5869 HKDF-Expand(PRK, info, L) using HMAC-SHA256.
+/// Returns `Err(CryptoError::InvalidData)` if `okm.len() > 255 * 32`.
+pub fn hkdf_expand(prk: &[u8], info: &[u8], okm: &mut [u8]) -> Result<(), CryptoError> {
+    if okm.len() > 255 * SHA256_HASH_LEN {
+        return Err(CryptoError::InvalidData);
+    }
+    if okm.is_empty() {
+        return Ok(());
+    }
+
+    let n = okm.len().div_ceil(SHA256_HASH_LEN);
+    let mut prev = Zeroizing::new([0u8; SHA256_HASH_LEN]);
+    let mut offset = 0usize;
+
+    for i in 1..=n {
+        let counter = [i as u8];
+        let block = if i == 1 {
+            hmac_sha256_slices(prk, &[info, &counter])
+        } else {
+            hmac_sha256_slices(prk, &[&*prev, info, &counter])
+        };
+        let to_copy = (okm.len() - offset).min(SHA256_HASH_LEN);
+        okm[offset..offset + to_copy].copy_from_slice(&block[..to_copy]);
+        offset += to_copy;
+        prev.copy_from_slice(&*block);
+    }
+
+    Ok(())
+}
+
+/// RFC 5869 HKDF-SHA256 deriving a 32-byte key from `(salt, ikm, info)`.
+pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
+    let prk = hkdf_extract(salt, ikm);
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hkdf_expand(&*prk, info, &mut *okm).expect("32 <= 255 * 32");
+    okm
+}
+
+/// Encrypt `plaintext` with ChaCha20-Poly1305 binding associated data `aad`.
+pub fn aead_encrypt(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|_| CryptoError::InvalidData)?;
+    let nonce = chacha20poly1305::Nonce::from_slice(nonce);
+    cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| CryptoError::InvalidData)
+}
+
+/// Decrypt `ciphertext` with ChaCha20-Poly1305 verifying associated data `aad`.
+pub fn aead_decrypt(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|_| CryptoError::InvalidData)?;
+    let nonce = chacha20poly1305::Nonce::from_slice(nonce);
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|_| CryptoError::DecryptionFailed)
+}
+
+/// Domain-separated ECIES: ephemeral X25519 DH + HKDF-SHA256 + ChaCha20-Poly1305 with AAD.
+/// Salt binds `ephemeral_pub || recipient_x25519_pub`, info is `kdf_info`, and AEAD
+/// authenticates `aad`.
+/// Output: `[32-byte ephemeral pub][12-byte nonce][ciphertext + 16-byte tag]`
+pub fn encrypt_for_aad(
     recipient_x25519_pub: &X25519PublicKey,
+    kdf_info: &[u8],
+    aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
     let ephemeral_secret = x25519_dalek::EphemeralSecret::random_from_rng(rand::rngs::OsRng);
@@ -107,18 +247,15 @@ pub fn encrypt_for(
     if !shared_secret.was_contributory() {
         return Err(CryptoError::InvalidData);
     }
-    let mut digest = Sha256::digest(shared_secret.as_bytes());
-    let mut key = Zeroizing::new([0u8; 32]);
-    key.copy_from_slice(&digest);
-    digest.as_mut_slice().zeroize();
 
-    let cipher = ChaCha20Poly1305::new_from_slice(&*key).map_err(|_| CryptoError::InvalidData)?;
+    let mut salt = [0u8; 64];
+    salt[..32].copy_from_slice(ephemeral_public.as_bytes());
+    salt[32..].copy_from_slice(recipient_x25519_pub.as_bytes());
+    let key = hkdf_sha256(&salt, shared_secret.as_bytes(), kdf_info);
+
     let mut nonce_bytes = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = chacha20poly1305::Nonce::from_slice(&nonce_bytes);
-    let ciphertext = cipher
-        .encrypt(nonce, plaintext)
-        .map_err(|_| CryptoError::InvalidData)?;
+    let ciphertext = aead_encrypt(&key, &nonce_bytes, aad, plaintext)?;
 
     let mut output = Vec::with_capacity(32 + 12 + ciphertext.len());
     output.extend_from_slice(ephemeral_public.as_bytes());
@@ -127,9 +264,11 @@ pub fn encrypt_for(
     Ok(output)
 }
 
-/// Decrypt ECIES ciphertext using our X25519 secret.
-pub fn decrypt_for(
+/// Decrypt domain-separated ECIES ciphertext with HKDF-SHA256 and AAD verification.
+pub fn decrypt_for_aad(
     our_x25519_secret: &StaticSecret,
+    kdf_info: &[u8],
+    aad: &[u8],
     data: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
     // Minimum: 32 ephemeral pub + 12 nonce + 16 tag
@@ -146,16 +285,31 @@ pub fn decrypt_for(
     if !shared_secret.was_contributory() {
         return Err(CryptoError::InvalidData);
     }
-    let mut digest = Sha256::digest(shared_secret.as_bytes());
-    let mut key = Zeroizing::new([0u8; 32]);
-    key.copy_from_slice(&digest);
-    digest.as_mut_slice().zeroize();
 
-    let cipher = ChaCha20Poly1305::new_from_slice(&*key).map_err(|_| CryptoError::InvalidData)?;
-    let nonce = chacha20poly1305::Nonce::from_slice(&nonce_bytes);
-    cipher
-        .decrypt(nonce, ciphertext)
-        .map_err(|_| CryptoError::DecryptionFailed)
+    let recipient_x25519_pub = X25519PublicKey::from(our_x25519_secret);
+    let mut salt = [0u8; 64];
+    salt[..32].copy_from_slice(&ephemeral_pub_bytes);
+    salt[32..].copy_from_slice(recipient_x25519_pub.as_bytes());
+    let key = hkdf_sha256(&salt, shared_secret.as_bytes(), kdf_info);
+
+    aead_decrypt(&key, &nonce_bytes, aad, ciphertext)
+}
+
+/// ECIES with default domain label `mesh-ecies-v2` and empty AAD.
+/// Output: `[32-byte ephemeral pub][12-byte nonce][ciphertext + 16-byte tag]`
+pub fn encrypt_for(
+    recipient_x25519_pub: &X25519PublicKey,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    encrypt_for_aad(recipient_x25519_pub, DEFAULT_ECIES_INFO, b"", plaintext)
+}
+
+/// Decrypt default-domain ECIES ciphertext using our X25519 secret.
+pub fn decrypt_for(
+    our_x25519_secret: &StaticSecret,
+    data: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    decrypt_for_aad(our_x25519_secret, DEFAULT_ECIES_INFO, b"", data)
 }
 
 pub fn to_hex(bytes: &[u8]) -> String {
@@ -284,5 +438,112 @@ mod tests {
         // Ciphertext with all-zero ephemeral public key must fail contributory check.
         let fake_ct = vec![0u8; 64];
         assert!(decrypt_for(&secret, &fake_ct).is_err());
+    }
+
+    #[test]
+    fn hkdf_sha256_rfc5869_test_case_1() {
+        let ikm = [0x0bu8; 22];
+        let salt = from_hex("000102030405060708090a0b0c").unwrap();
+        let info = from_hex("f0f1f2f3f4f5f6f7f8f9").unwrap();
+
+        let prk = hkdf_extract(&salt, &ikm);
+        assert_eq!(
+            to_hex(&*prk),
+            "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+        );
+
+        let mut okm = [0u8; 42];
+        hkdf_expand(&*prk, &info, &mut okm).unwrap();
+        assert_eq!(
+            to_hex(&okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+
+        let key32 = hkdf_sha256(&salt, &ikm, &info);
+        assert_eq!(&*key32, &okm[..32]);
+    }
+
+    #[test]
+    fn hkdf_sha256_rfc5869_test_case_2() {
+        let ikm: Vec<u8> = (0x00u8..=0x4f).collect();
+        let salt: Vec<u8> = (0x60u8..=0xaf).collect();
+        let info: Vec<u8> = (0xb0u8..=0xff).collect();
+
+        let prk = hkdf_extract(&salt, &ikm);
+        assert_eq!(
+            to_hex(&*prk),
+            "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244"
+        );
+
+        let mut okm = [0u8; 82];
+        hkdf_expand(&*prk, &info, &mut okm).unwrap();
+        assert_eq!(
+            to_hex(&okm),
+            "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c\
+             59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71\
+             cc30c58179ec3e87c14c01d5c1f3434f1d87"
+        );
+    }
+
+    #[test]
+    fn hkdf_sha256_rfc5869_test_case_3() {
+        let ikm = [0x0bu8; 22];
+        let prk = hkdf_extract(b"", &ikm);
+        assert_eq!(
+            to_hex(&*prk),
+            "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04"
+        );
+
+        let mut okm = [0u8; 42];
+        hkdf_expand(&*prk, b"", &mut okm).unwrap();
+        assert_eq!(
+            to_hex(&okm),
+            "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+        );
+
+        // Output length > 255 * 32 must fail cleanly.
+        let mut too_long = vec![0u8; 255 * 32 + 1];
+        assert!(hkdf_expand(&*prk, b"", &mut too_long).is_err());
+    }
+
+    #[test]
+    fn encrypt_decrypt_for_aad_enforces_aad_info_key_and_integrity() {
+        let kp1 = Keypair::generate();
+        let kp2 = Keypair::generate();
+        let pub1 = pub_key_to_x25519(&kp1.pub_key_bytes()).unwrap();
+        let sec1 = kp1.x25519_secret();
+        let sec2 = kp2.x25519_secret();
+
+        let info = b"mesh-chat-dek-wrap-v2";
+        let aad = b"mesh-id|msg-id|sender|recipient";
+        let pt = b"32-byte-symmetric-dek-material!!";
+
+        let ct = encrypt_for_aad(&pub1, info, aad, pt).unwrap();
+        assert_eq!(decrypt_for_aad(&sec1, info, aad, &ct).unwrap(), pt);
+
+        // Wrong AAD fails.
+        assert!(decrypt_for_aad(&sec1, info, b"wrong-aad", &ct).is_err());
+        // Wrong kdf_info fails.
+        assert!(decrypt_for_aad(&sec1, b"wrong-info", aad, &ct).is_err());
+        // Wrong recipient secret fails.
+        assert!(decrypt_for_aad(&sec2, info, aad, &ct).is_err());
+        // Tampered ciphertext fails.
+        let mut tampered = ct.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(decrypt_for_aad(&sec1, info, aad, &tampered).is_err());
+        // Tampered ephemeral pubkey fails (changes DH + HKDF salt).
+        let mut tampered_eph = ct.clone();
+        tampered_eph[0] ^= 0x01;
+        assert!(decrypt_for_aad(&sec1, info, aad, &tampered_eph).is_err());
+    }
+
+    #[test]
+    fn aead_encrypt_decrypt_enforces_aad() {
+        let key = [0x42u8; 32];
+        let nonce = [0x24u8; 12];
+        let ct = aead_encrypt(&key, &nonce, b"header-aad", b"secret body").unwrap();
+        assert_eq!(aead_decrypt(&key, &nonce, b"header-aad", &ct).unwrap(), b"secret body");
+        assert!(aead_decrypt(&key, &nonce, b"wrong-aad", &ct).is_err());
     }
 }

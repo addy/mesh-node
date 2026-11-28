@@ -153,11 +153,39 @@ fn write_private_replace_with_tmp(path: &Path, tmp: &Path, data: &[u8]) -> io::R
     result
 }
 
-// ── Chat history persistence ───────────────────────────────────────
+// ── Chat history persistence (MCH2 encrypted at rest) ──────────────
 
-/// Legacy on-disk format (v1, before `dm_target_nick` was added).
+const HISTORY_MAGIC: &[u8; 4] = b"MCH2";
+const HISTORY_SALT: &[u8] = b"mesh-chat-history-salt-v2";
+const HISTORY_INFO: &[u8] = b"mesh-chat-history-v2";
+const MAX_HISTORY_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const COMPACT_KEEP_MESSAGES: usize = 5_000;
+const MAX_HISTORY_FRAME_LEN: usize = 256 * 1024;
+
+mod serde_opt_sig64 {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &Option<[u8; 64]>, s: S) -> Result<S::Ok, S::Error> {
+        val.map(|b| b.to_vec()).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 64]>, D::Error> {
+        let opt = Option::<Vec<u8>>::deserialize(d)?;
+        match opt {
+            None => Ok(None),
+            Some(v) => {
+                let arr: [u8; 64] = v
+                    .try_into()
+                    .map_err(|_| serde::de::Error::custom("author_sig must be 64 bytes"))?;
+                Ok(Some(arr))
+            }
+        }
+    }
+}
+
+/// Legacy plaintext on-disk format (original v1, before `dm_target_nick`).
 #[derive(Deserialize)]
-struct StoredMsgV1 {
+struct LegacyStoredMsgV1 {
     sender_nick: String,
     sender_pub_key: [u8; 32],
     is_self: bool,
@@ -167,53 +195,178 @@ struct StoredMsgV1 {
     timestamp_ms: u64,
 }
 
-/// On-disk message format (append-only, length-prefixed bincode records).
+/// Legacy plaintext on-disk format (Wave 1, with `dm_target_nick`).
+#[derive(Deserialize)]
+struct LegacyStoredMsgV1WithTarget {
+    sender_nick: String,
+    sender_pub_key: [u8; 32],
+    is_self: bool,
+    is_dm: bool,
+    is_system: bool,
+    text: String,
+    timestamp_ms: u64,
+    #[serde(default)]
+    dm_target_nick: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredMsg {
+pub enum StoredChannel {
+    Broadcast,
+    Room(String),
+    Direct {
+        peer_id: Option<[u8; 32]>,
+        peer_nick: Option<String>,
+    },
+}
+
+/// Encrypted on-disk message format (v2, inside `MCH2` ChaCha20-Poly1305 frames).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredMsgV2 {
+    pub msg_id: [u8; 16],
     pub sender_nick: String,
     pub sender_pub_key: [u8; 32],
     pub is_self: bool,
-    pub is_dm: bool,
     pub is_system: bool,
+    pub channel: StoredChannel,
     pub text: String,
     pub timestamp_ms: u64,
-    #[serde(default)]
-    pub dm_target_nick: Option<String>,
+    #[serde(with = "serde_opt_sig64")]
+    pub author_sig: Option<[u8; 64]>,
 }
 
-fn history_path() -> PathBuf {
-    config_dir().join("history.bin")
+fn derive_history_key(keypair_seed: &[u8; 32]) -> zeroize::Zeroizing<[u8; 32]> {
+    mesh_node::crypto::hkdf_sha256(HISTORY_SALT, keypair_seed, HISTORY_INFO)
 }
 
-pub fn load_history() -> Vec<StoredMsg> {
-    load_history_from(&history_path())
+fn synthetic_legacy_msg_id(
+    sender_pub_key: &[u8; 32],
+    timestamp_ms: u64,
+    is_dm: bool,
+    is_system: bool,
+    is_self: bool,
+    text: &str,
+) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"mesh-chat-legacy-v1:");
+    h.update(sender_pub_key);
+    h.update(timestamp_ms.to_be_bytes());
+    h.update([is_dm as u8, is_system as u8, is_self as u8]);
+    h.update(text.as_bytes());
+    let digest = h.finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    id
 }
 
-fn load_history_from(path: &Path) -> Vec<StoredMsg> {
-    let Ok(data) = std::fs::read(path) else {
-        return Vec::new();
-    };
+fn encode_mch2_frame(key: &[u8; 32], msg: &StoredMsgV2) -> io::Result<Vec<u8>> {
+    use rand::RngCore;
+    let plaintext = bincode::serialize(msg).map_err(io::Error::other)?;
+    let mut nonce = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let ciphertext = mesh_node::crypto::aead_encrypt(key, &nonce, HISTORY_MAGIC, &plaintext)
+        .map_err(|_| io::Error::other("history encryption failed"))?;
+    let frame_len = 12usize
+        .checked_add(ciphertext.len())
+        .ok_or_else(|| io::Error::other("history frame overflow"))?;
+    if frame_len > MAX_HISTORY_FRAME_LEN {
+        return Err(io::Error::other("history frame exceeds maximum size"));
+    }
+    let mut out = Vec::with_capacity(4 + frame_len);
+    out.extend_from_slice(&(frame_len as u32).to_be_bytes());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+fn write_encrypted_history(
+    path: &Path,
+    keypair_seed: &[u8; 32],
+    msgs: &[StoredMsgV2],
+) -> io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        ensure_private_dir(dir)?;
+    }
+    let key = derive_history_key(keypair_seed);
+    let mut buf = Vec::with_capacity(4 + msgs.len() * 128);
+    buf.extend_from_slice(HISTORY_MAGIC);
+    for msg in msgs {
+        let frame = encode_mch2_frame(&key, msg)?;
+        buf.extend_from_slice(&frame);
+    }
+    write_private_replace(path, &buf)
+}
+
+fn parse_legacy_plaintext_history(data: &[u8]) -> Vec<StoredMsgV2> {
+    use bincode::Options;
     let mut msgs = Vec::new();
-    let mut cursor = &data[..];
+    let mut cursor = data;
     while cursor.len() >= 4 {
         let len = u32::from_be_bytes([cursor[0], cursor[1], cursor[2], cursor[3]]) as usize;
         cursor = &cursor[4..];
-        if cursor.len() < len {
+        if len > MAX_HISTORY_FRAME_LEN || cursor.len() < len {
             break;
         }
         let record = &cursor[..len];
-        if let Ok(msg) = bincode::deserialize::<StoredMsg>(record) {
-            msgs.push(msg);
-        } else if let Ok(v1) = bincode::deserialize::<StoredMsgV1>(record) {
-            msgs.push(StoredMsg {
+        let opts = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .with_limit(MAX_HISTORY_FRAME_LEN as u64);
+        if let Ok(v1) = opts.deserialize::<LegacyStoredMsgV1WithTarget>(record) {
+            let msg_id = synthetic_legacy_msg_id(
+                &v1.sender_pub_key,
+                v1.timestamp_ms,
+                v1.is_dm,
+                v1.is_system,
+                v1.is_self,
+                &v1.text,
+            );
+            let channel = if v1.is_dm {
+                StoredChannel::Direct {
+                    peer_id: None,
+                    peer_nick: v1.dm_target_nick,
+                }
+            } else {
+                StoredChannel::Broadcast
+            };
+            msgs.push(StoredMsgV2 {
+                msg_id,
                 sender_nick: v1.sender_nick,
                 sender_pub_key: v1.sender_pub_key,
                 is_self: v1.is_self,
-                is_dm: v1.is_dm,
                 is_system: v1.is_system,
+                channel,
                 text: v1.text,
                 timestamp_ms: v1.timestamp_ms,
-                dm_target_nick: None,
+                author_sig: None,
+            });
+        } else if let Ok(v1) = opts.deserialize::<LegacyStoredMsgV1>(record) {
+            let msg_id = synthetic_legacy_msg_id(
+                &v1.sender_pub_key,
+                v1.timestamp_ms,
+                v1.is_dm,
+                v1.is_system,
+                v1.is_self,
+                &v1.text,
+            );
+            let channel = if v1.is_dm {
+                StoredChannel::Direct {
+                    peer_id: None,
+                    peer_nick: None,
+                }
+            } else {
+                StoredChannel::Broadcast
+            };
+            msgs.push(StoredMsgV2 {
+                msg_id,
+                sender_nick: v1.sender_nick,
+                sender_pub_key: v1.sender_pub_key,
+                is_self: v1.is_self,
+                is_system: v1.is_system,
+                channel,
+                text: v1.text,
+                timestamp_ms: v1.timestamp_ms,
+                author_sig: None,
             });
         }
         cursor = &cursor[len..];
@@ -221,18 +374,143 @@ fn load_history_from(path: &Path) -> Vec<StoredMsg> {
     msgs
 }
 
-pub fn append_history(msg: &StoredMsg) {
-    append_history_to(&history_path(), msg);
+fn history_path() -> PathBuf {
+    config_dir().join("history.bin")
 }
 
-fn append_history_to(path: &Path, msg: &StoredMsg) {
-    let Ok(data) = bincode::serialize(msg) else {
-        return;
-    };
-    let len = (data.len() as u32).to_be_bytes();
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        let _ = ensure_private_dir(dir);
+/// Load encrypted `MCH2` history (or migrate legacy plaintext v1 history atomically).
+/// Returns an `Err` if the file is `MCH2` encrypted with a different key or tampered.
+pub fn try_load_history(keypair_seed: &[u8; 32]) -> Result<Vec<StoredMsgV2>, String> {
+    try_load_history_from(&history_path(), keypair_seed)
+}
+
+/// Convenience wrapper returning an empty vec on error (logging a warning).
+#[allow(dead_code)]
+pub fn load_history(keypair_seed: &[u8; 32]) -> Vec<StoredMsgV2> {
+    match try_load_history(keypair_seed) {
+        Ok(msgs) => msgs,
+        Err(e) => {
+            tracing::warn!("Could not load encrypted chat history: {e}");
+            Vec::new()
+        }
     }
+}
+
+fn try_load_history_from(
+    path: &Path,
+    keypair_seed: &[u8; 32],
+) -> Result<Vec<StoredMsgV2>, String> {
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if data.starts_with(HISTORY_MAGIC) {
+        use bincode::Options;
+        let key = derive_history_key(keypair_seed);
+        let mut msgs = Vec::new();
+        let mut cursor = &data[HISTORY_MAGIC.len()..];
+        while cursor.len() >= 4 {
+            let frame_len =
+                u32::from_be_bytes([cursor[0], cursor[1], cursor[2], cursor[3]]) as usize;
+            cursor = &cursor[4..];
+            if !(28..=MAX_HISTORY_FRAME_LEN).contains(&frame_len) {
+                return Err("corrupted history frame header".into());
+            }
+            if cursor.len() < frame_len {
+                // Truncated tail from an interrupted append: skip safely.
+                break;
+            }
+            let frame = &cursor[..frame_len];
+            let nonce: [u8; 12] = frame[..12].try_into().unwrap();
+            let ciphertext = &frame[12..];
+            let plaintext =
+                mesh_node::crypto::aead_decrypt(&key, &nonce, HISTORY_MAGIC, ciphertext).map_err(
+                    |_| "history decryption failed (wrong identity key or tampered file)".to_string(),
+                )?;
+            let msg: StoredMsgV2 = bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .reject_trailing_bytes()
+                .with_limit(MAX_HISTORY_FRAME_LEN as u64)
+                .deserialize(&plaintext)
+                .map_err(|e| format!("corrupted history record: {e}"))?;
+            msgs.push(msg);
+            cursor = &cursor[frame_len..];
+        }
+        Ok(msgs)
+    } else {
+        // Legacy plaintext v1 history.bin: parse, upgrade to StoredMsgV2, and
+        // atomically rewrite on disk in encrypted MCH2 format.
+        let migrated = parse_legacy_plaintext_history(&data);
+        write_encrypted_history(path, keypair_seed, &migrated)
+            .map_err(|e| format!("failed to migrate legacy history: {e}"))?;
+        Ok(migrated)
+    }
+}
+
+pub fn append_history(keypair_seed: &[u8; 32], msg: &StoredMsgV2) {
+    if let Err(e) = append_history_to_with_cap(
+        &history_path(),
+        keypair_seed,
+        msg,
+        MAX_HISTORY_FILE_BYTES,
+        COMPACT_KEEP_MESSAGES,
+    ) {
+        tracing::warn!("Failed to append encrypted chat history: {e}");
+    }
+}
+
+fn append_history_to_with_cap(
+    path: &Path,
+    keypair_seed: &[u8; 32],
+    msg: &StoredMsgV2,
+    max_file_bytes: u64,
+    keep_messages: usize,
+) -> io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        ensure_private_dir(dir)?;
+    }
+
+    let existing_len = match std::fs::metadata(path) {
+        Ok(meta) => Some(meta.len()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+
+    // If file already exceeds cap, compact to the last `keep_messages` atomically.
+    if let Some(len) = existing_len {
+        if len >= max_file_bytes {
+            let mut msgs = try_load_history_from(path, keypair_seed)
+                .map_err(io::Error::other)?;
+            msgs.push(msg.clone());
+            if msgs.len() > keep_messages {
+                let drop_count = msgs.len() - keep_messages;
+                msgs.drain(..drop_count);
+            }
+            return write_encrypted_history(path, keypair_seed, &msgs);
+        }
+        if len > 0 {
+            // If an unmigrated legacy plaintext file is present, migrate it before appending.
+            let mut magic = [0u8; 4];
+            if let Ok(mut f) = std::fs::File::open(path) {
+                use std::io::Read;
+                if f.read_exact(&mut magic).is_ok() && &magic != HISTORY_MAGIC {
+                    let mut msgs = try_load_history_from(path, keypair_seed)
+                        .map_err(io::Error::other)?;
+                    msgs.push(msg.clone());
+                    return write_encrypted_history(path, keypair_seed, &msgs);
+                }
+            }
+        }
+    }
+
+    let key = derive_history_key(keypair_seed);
+    let frame = encode_mch2_frame(&key, msg)?;
+
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -240,10 +518,12 @@ fn append_history_to(path: &Path, msg: &StoredMsg) {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    if let Ok(mut f) = opts.open(path) {
-        let _ = f.write_all(&len);
-        let _ = f.write_all(&data);
+    let mut f = opts.open(path)?;
+    if existing_len.unwrap_or(0) == 0 {
+        f.write_all(HISTORY_MAGIC)?;
     }
+    f.write_all(&frame)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -441,9 +721,109 @@ mdns = false
     }
 
     #[test]
-    fn history_reads_both_v1_and_v2_records() {
+    fn encrypted_history_uses_mch2_hides_plaintext_and_rejects_wrong_key_or_tamper() {
+        let dir = temp_dir("hist-mch2");
+        let path = dir.join("history.bin");
+        let seed = [0x11u8; 32];
+        let wrong_seed = [0x22u8; 32];
+
+        let msg1 = StoredMsgV2 {
+            msg_id: [0xA1; 16],
+            sender_nick: "alice".into(),
+            sender_pub_key: [1u8; 32],
+            is_self: false,
+            is_system: false,
+            channel: StoredChannel::Broadcast,
+            text: "SUPER_SECRET_BROADCAST_PAYLOAD".into(),
+            timestamp_ms: 1000,
+            author_sig: Some([0x55; 64]),
+        };
+        let msg2 = StoredMsgV2 {
+            msg_id: [0xB2; 16],
+            sender_nick: "bob".into(),
+            sender_pub_key: [2u8; 32],
+            is_self: true,
+            is_system: false,
+            channel: StoredChannel::Direct {
+                peer_id: Some([3u8; 32]),
+                peer_nick: Some("carol".into()),
+            },
+            text: "PRIVATE_DM_BODY".into(),
+            timestamp_ms: 2000,
+            author_sig: Some([0x66; 64]),
+        };
+        let msg3 = StoredMsgV2 {
+            msg_id: [0xC3; 16],
+            sender_nick: "alice".into(),
+            sender_pub_key: [1u8; 32],
+            is_self: false,
+            is_system: false,
+            channel: StoredChannel::Room("ops".into()),
+            text: "OPS_ROOM_ALERT".into(),
+            timestamp_ms: 3000,
+            author_sig: Some([0x77; 64]),
+        };
+
+        append_history_to_with_cap(&path, &seed, &msg1, MAX_HISTORY_FILE_BYTES, COMPACT_KEEP_MESSAGES).unwrap();
+        append_history_to_with_cap(&path, &seed, &msg2, MAX_HISTORY_FILE_BYTES, COMPACT_KEEP_MESSAGES).unwrap();
+        append_history_to_with_cap(&path, &seed, &msg3, MAX_HISTORY_FILE_BYTES, COMPACT_KEEP_MESSAGES).unwrap();
+
+        let raw = std::fs::read(&path).unwrap();
+        assert!(raw.starts_with(b"MCH2"), "history.bin must start with MCH2 magic");
+        assert!(
+            !raw.windows(b"SUPER_SECRET_BROADCAST_PAYLOAD".len())
+                .any(|w| w == b"SUPER_SECRET_BROADCAST_PAYLOAD"),
+            "plaintext broadcast must not appear on disk"
+        );
+        assert!(
+            !raw.windows(b"PRIVATE_DM_BODY".len())
+                .any(|w| w == b"PRIVATE_DM_BODY"),
+            "plaintext DM must not appear on disk"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+        }
+
+        // Round-trip with correct seed.
+        let loaded = try_load_history_from(&path, &seed).unwrap();
+        assert_eq!(loaded, vec![msg1.clone(), msg2.clone(), msg3.clone()]);
+
+        // Wrong keypair seed must fail decryption.
+        assert!(
+            try_load_history_from(&path, &wrong_seed).is_err(),
+            "wrong keypair seed must fail to decrypt history"
+        );
+
+        // Tampered ciphertext frame must fail AEAD verification.
+        let mut tampered = raw.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        let tampered_path = dir.join("tampered.bin");
+        std::fs::write(&tampered_path, &tampered).unwrap();
+        assert!(
+            try_load_history_from(&tampered_path, &seed).is_err(),
+            "tampered ciphertext frame must fail AEAD"
+        );
+
+        // Truncated tail frame is skipped safely while earlier frames survive.
+        let mut truncated = raw.clone();
+        truncated.truncate(truncated.len() - 5);
+        let trunc_path = dir.join("trunc.bin");
+        std::fs::write(&trunc_path, &truncated).unwrap();
+        let recovered = try_load_history_from(&trunc_path, &seed).unwrap();
+        assert_eq!(recovered, vec![msg1, msg2]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_history_migrates_to_encrypted_mch2() {
         #[derive(Serialize)]
-        struct LegacyMsg {
+        struct LegacyMsgV1 {
             sender_nick: String,
             sender_pub_key: [u8; 32],
             is_self: bool,
@@ -452,44 +832,114 @@ mdns = false
             text: String,
             timestamp_ms: u64,
         }
+        #[derive(Serialize)]
+        struct LegacyMsgV1Target {
+            sender_nick: String,
+            sender_pub_key: [u8; 32],
+            is_self: bool,
+            is_dm: bool,
+            is_system: bool,
+            text: String,
+            timestamp_ms: u64,
+            dm_target_nick: Option<String>,
+        }
 
-        let dir = temp_dir("hist");
+        let dir = temp_dir("hist-migrate");
         let path = dir.join("history.bin");
-        let legacy = LegacyMsg {
+        let seed = [0x33u8; 32];
+
+        let rec1 = bincode::serialize(&LegacyMsgV1 {
             sender_nick: "alice".into(),
             sender_pub_key: [1u8; 32],
             is_self: false,
             is_dm: false,
             is_system: false,
-            text: "old".into(),
+            text: "LEGACY_PLAINTEXT_BROADCAST".into(),
             timestamp_ms: 100,
-        };
-        let v1_bytes = bincode::serialize(&legacy).unwrap();
+        })
+        .unwrap();
+        let rec2 = bincode::serialize(&LegacyMsgV1Target {
+            sender_nick: "alice".into(),
+            sender_pub_key: [1u8; 32],
+            is_self: true,
+            is_dm: true,
+            is_system: false,
+            text: "LEGACY_PLAINTEXT_DM".into(),
+            timestamp_ms: 200,
+            dm_target_nick: Some("bob".into()),
+        })
+        .unwrap();
+
         let mut f = std::fs::File::create(&path).unwrap();
-        f.write_all(&(v1_bytes.len() as u32).to_be_bytes()).unwrap();
-        f.write_all(&v1_bytes).unwrap();
+        f.write_all(&(rec1.len() as u32).to_be_bytes()).unwrap();
+        f.write_all(&rec1).unwrap();
+        f.write_all(&(rec2.len() as u32).to_be_bytes()).unwrap();
+        f.write_all(&rec2).unwrap();
         drop(f);
 
-        append_history_to(
-            &path,
-            &StoredMsg {
-                sender_nick: "alice".into(),
-                sender_pub_key: [1u8; 32],
-                is_self: true,
-                is_dm: true,
-                is_system: false,
-                text: "new dm".into(),
-                timestamp_ms: 200,
-                dm_target_nick: Some("bob".into()),
-            },
+        // Loading migrates in place to encrypted MCH2 format.
+        let loaded = try_load_history_from(&path, &seed).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].text, "LEGACY_PLAINTEXT_BROADCAST");
+        assert_eq!(loaded[0].channel, StoredChannel::Broadcast);
+        assert_eq!(loaded[0].author_sig, None);
+        assert_eq!(loaded[1].text, "LEGACY_PLAINTEXT_DM");
+        assert_eq!(
+            loaded[1].channel,
+            StoredChannel::Direct {
+                peer_id: None,
+                peer_nick: Some("bob".into()),
+            }
+        );
+        assert_eq!(loaded[1].author_sig, None);
+
+        // On-disk file is now encrypted MCH2 with zero plaintext substrings.
+        let raw_after = std::fs::read(&path).unwrap();
+        assert!(raw_after.starts_with(b"MCH2"));
+        assert!(
+            !raw_after
+                .windows(b"LEGACY_PLAINTEXT_BROADCAST".len())
+                .any(|w| w == b"LEGACY_PLAINTEXT_BROADCAST")
+        );
+        assert!(
+            !raw_after
+                .windows(b"LEGACY_PLAINTEXT_DM".len())
+                .any(|w| w == b"LEGACY_PLAINTEXT_DM")
         );
 
-        let loaded = load_history_from(&path);
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[0].text, "old");
-        assert_eq!(loaded[0].dm_target_nick, None);
-        assert_eq!(loaded[1].text, "new dm");
-        assert_eq!(loaded[1].dm_target_nick.as_deref(), Some("bob"));
+        // Re-loading from encrypted MCH2 produces identical records (including synthetic msg_id).
+        let reloaded = try_load_history_from(&path, &seed).unwrap();
+        assert_eq!(reloaded, loaded);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_history_compacts_when_file_exceeds_cap() {
+        let dir = temp_dir("hist-compact");
+        let path = dir.join("history.bin");
+        let seed = [0x44u8; 32];
+
+        for i in 0u8..10 {
+            let msg = StoredMsgV2 {
+                msg_id: [i; 16],
+                sender_nick: "alice".into(),
+                sender_pub_key: [1u8; 32],
+                is_self: false,
+                is_system: false,
+                channel: StoredChannel::Broadcast,
+                text: format!("message {i}: {}", "x".repeat(64)),
+                timestamp_ms: i as u64 * 100,
+                author_sig: Some([0x99; 64]),
+            };
+            // Cap at 500 bytes, keep last 3 messages on compaction.
+            append_history_to_with_cap(&path, &seed, &msg, 500, 3).unwrap();
+        }
+
+        let loaded = try_load_history_from(&path, &seed).unwrap();
+        assert!(loaded.len() <= 5, "compaction should keep history bounded: {}", loaded.len());
+        assert_eq!(loaded.last().unwrap().msg_id, [9u8; 16]);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

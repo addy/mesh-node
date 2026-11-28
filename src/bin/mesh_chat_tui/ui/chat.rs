@@ -203,6 +203,12 @@ fn msg_to_line(msg: &ChatMsg) -> Line<'_> {
         ));
         spans.push(Span::styled(&msg.text, Style::new().fg(theme::FG).italic()));
     } else {
+        if let Some(ref room) = msg.room {
+            spans.push(Span::styled(
+                format!("[#{room}] "),
+                Style::new().fg(theme::ACCENT).bold(),
+            ));
+        }
         let color = if msg.is_self {
             theme::SELF_MSG
         } else {
@@ -306,25 +312,33 @@ mod tests {
         // Add several long messages that wrap onto multiple rows in a small terminal
         for i in 0..8 {
             app.messages.push(ChatMsg {
+                msg_id: [i as u8; 16],
                 sender_nick: "alice".into(),
                 sender_pub_key: [1u8; 32],
                 is_self: false,
                 is_dm: false,
+                room: None,
+                dm_peer_id: None,
                 dm_target_nick: None,
                 is_system: false,
                 text: format!("msg {i}: {}", "longword ".repeat(15)),
                 timestamp_ms: 1000 * i as u64,
+                author_sig: None,
             });
         }
         app.messages.push(ChatMsg {
+            msg_id: [9u8; 16],
             sender_nick: "bob".into(),
             sender_pub_key: [2u8; 32],
             is_self: false,
             is_dm: false,
+            room: None,
+            dm_peer_id: None,
             dm_target_nick: None,
             is_system: false,
             text: "NEWEST_TAIL_MARKER".into(),
             timestamp_ms: 9000,
+            author_sig: None,
         });
 
         let text = screen_with_size(&app, 60, 14);

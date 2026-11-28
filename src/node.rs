@@ -163,7 +163,8 @@ impl MeshNode {
         // ── Chat actor ───────────────────────────────────────────────
         let chat_actor = ChatActor::new(
             id,
-            &keypair,
+            mesh_id,
+            keypair.clone(),
             plumtree_cmd_tx.clone(),
             membership_query_tx.clone(),
             event_tx.clone(),
@@ -293,6 +294,12 @@ impl MeshNode {
 
     /// Send an encrypted broadcast chat message to all nodes.
     pub async fn send_chat(&self, plaintext: &[u8]) -> Result<()> {
+        self.send_chat_with_record(plaintext).await.map(|_| ())
+    }
+
+    /// Send an encrypted broadcast chat message and return the local signed record
+    /// (carrying `msg_id`, `timestamp_ms`, and `author_sig`) for persistence.
+    pub async fn send_chat_with_record(&self, plaintext: &[u8]) -> Result<DecryptedChatMessage> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.chat_cmd_tx
             .send(ChatCommand::SendBroadcast {
@@ -306,8 +313,46 @@ impl MeshNode {
             .map_err(|_| crate::error::MeshError::ActorStopped)?
     }
 
+    /// Send an encrypted room chat message (`Channel::Room(room)`) to all nodes.
+    pub async fn send_room_chat(&self, room: &str, plaintext: &[u8]) -> Result<()> {
+        self.send_room_chat_with_record(room, plaintext)
+            .await
+            .map(|_| ())
+    }
+
+    /// Send an encrypted room chat message and return the local signed record.
+    pub async fn send_room_chat_with_record(
+        &self,
+        room: &str,
+        plaintext: &[u8],
+    ) -> Result<DecryptedChatMessage> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.chat_cmd_tx
+            .send(ChatCommand::SendRoom {
+                room: room.to_string(),
+                plaintext: plaintext.to_vec(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+        reply_rx
+            .await
+            .map_err(|_| crate::error::MeshError::ActorStopped)?
+    }
+
     /// Send an encrypted direct chat message to a specific node.
     pub async fn send_direct_chat(&self, recipient: NodeId, plaintext: &[u8]) -> Result<()> {
+        self.send_direct_chat_with_record(recipient, plaintext)
+            .await
+            .map(|_| ())
+    }
+
+    /// Send an encrypted direct chat message and return the local signed record.
+    pub async fn send_direct_chat_with_record(
+        &self,
+        recipient: NodeId,
+        plaintext: &[u8],
+    ) -> Result<DecryptedChatMessage> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.chat_cmd_tx
             .send(ChatCommand::SendDirect {

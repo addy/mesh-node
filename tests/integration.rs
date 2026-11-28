@@ -1454,7 +1454,10 @@ async fn trust_records_survive_creator_leave_and_founder_reconnects() {
     // 3. Founder A gracefully leaves (`shutdown`) — its ephemeral Scuttlebutt state is forgotten by B!
     let a_id = node_a.id();
     node_a.shutdown().await.unwrap();
-    sleep(Duration::from_millis(800)).await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && node_b.members().await.iter().any(|m| m.node_id == a_id) {
+        sleep(Duration::from_millis(50)).await;
+    }
     assert!(
         !node_b.members().await.iter().any(|m| m.node_id == a_id),
         "B should have forgotten A's ephemeral Scuttlebutt namespace"
@@ -1622,6 +1625,270 @@ async fn direct_messages_never_flood_third_party_in_three_node_mesh() {
     }
 
     node_c.shutdown().await.unwrap();
+    node_b.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+}
+
+
+// ── Wave 2B: Chat v2 E2EE, Rooms, Deduplicated Authentic Sync ──────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn room_chat_roundtrip_validation_and_authentic_sync() {
+    use mesh_node::chat::message::{Channel, MAX_PLAINTEXT_LEN};
+    use mesh_node::MeshError;
+
+    let node_a = MeshNode::start(test_config()).await.unwrap();
+    let node_b = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let mut events_b = node_b.subscribe();
+    sleep(Duration::from_secs(2)).await;
+
+    // Input validation: empty/oversized room name and oversized plaintext fail cleanly.
+    assert!(matches!(
+        node_a.send_room_chat("", b"nope").await,
+        Err(MeshError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        node_a.send_room_chat(&"r".repeat(65), b"nope").await,
+        Err(MeshError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        node_a.send_chat(&vec![b'x'; MAX_PLAINTEXT_LEN + 1]).await,
+        Err(MeshError::InvalidInput(_))
+    ));
+
+    // Live send_room_chat roundtrip A -> B.
+    let sent = node_a
+        .send_room_chat_with_record("ops", b"deploy v2 now")
+        .await
+        .unwrap();
+    assert_eq!(sent.channel, Channel::Room("ops".into()));
+    assert!(sent.author_sig.is_some());
+
+    let mut b_received = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Ok(MeshEvent::ChatMessageReceived {
+            msg_id,
+            channel,
+            plaintext,
+            sender_pub_key,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(200), events_b.recv()).await
+        {
+            if plaintext == b"deploy v2 now" {
+                b_received = Some((msg_id, channel, sender_pub_key));
+                break;
+            }
+        }
+    }
+    let (rx_id, rx_chan, rx_sender) =
+        b_received.expect("B should receive encrypted Channel::Room(\"ops\") message");
+    assert_eq!(rx_id, sent.msg_id);
+    assert_eq!(rx_chan, Channel::Room("ops".into()));
+    assert_eq!(rx_sender, node_a.pub_key());
+
+    // C joins later and syncs from A -> receives the room message with verified author_sig.
+    let node_c = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    sleep(Duration::from_secs(2)).await;
+
+    node_c.sync_chat_from(node_a.id(), 0).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut c_hist = Vec::new();
+    while Instant::now() < deadline {
+        c_hist = node_c.chat_history(0).await;
+        if !c_hist.is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(c_hist.len(), 1);
+    assert_eq!(c_hist[0].msg_id, sent.msg_id);
+    assert_eq!(c_hist[0].channel, Channel::Room("ops".into()));
+    assert_eq!(c_hist[0].plaintext, b"deploy v2 now");
+    assert_eq!(c_hist[0].author_sig, sent.author_sig);
+
+    // Repeating sync after cooldown must NOT create duplicate history entries.
+    sleep(Duration::from_millis(1200)).await;
+    node_c.sync_chat_from(node_a.id(), 0).await.unwrap();
+    sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        node_c.chat_history(0).await.len(),
+        1,
+        "repeated sync must deduplicate by (sender_pub_key, msg_id)"
+    );
+
+    node_c.shutdown().await.unwrap();
+    node_b.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chat_v2_rejects_wire_impersonation_and_forged_sync_response() {
+    use futures::sink::SinkExt;
+    use futures::stream::StreamExt;
+    use mesh_node::chat::message::{
+        author_signing_bytes, content_aad, encode_wire_payload, envelope_signing_bytes, wrap_aad,
+        wrap_info, Channel, ChatMessage, ChatWireMessage, SyncedChatMessage, WrappedKey,
+    };
+    use mesh_node::crypto;
+    use mesh_node::identity::NodeInfo;
+    use mesh_node::protocol::messages::{Message, MessageId};
+
+    let node_a = MeshNode::start(test_config()).await.unwrap();
+    let node_b = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    sleep(Duration::from_secs(2)).await;
+
+    let mut events_a = node_a.subscribe();
+    let mesh_id = test_config().mesh_id();
+    let a_pub = node_a.pub_key();
+    let a_x25519 = crypto::pub_key_to_x25519(&a_pub).unwrap();
+    let b_pub = node_b.pub_key();
+
+    // Connect an adversarial admitted peer M to A.
+    let (ep_m, _conn_m, mut write_m, mut read_m) = raw_dial(&node_a).await;
+    let m_id = NodeId(ep_m.id());
+    let m_kp = Keypair::generate();
+    write_m
+        .send(Message::ConnectRequest {
+            from: NodeInfo { id: m_id },
+            nick: Some("mallory".into()),
+            join_token: None,
+        })
+        .await
+        .unwrap();
+    let accept = tokio::time::timeout(Duration::from_secs(3), read_m.next())
+        .await
+        .expect("expected ConnectAccept");
+    assert!(
+        matches!(accept, Some(Ok(Message::ConnectAccept { .. }))),
+        "expected ConnectAccept for open mesh, got {accept:?}"
+    );
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    // 1. Forged live ChatMessage claiming sender_pub_key = B, signed by Mallory.
+    let msg_id1 = [0xE1; 16];
+    let dek1 = [0x11; 32];
+    let nonce1 = [0x22; 12];
+    let aad1 = content_aad(&mesh_id, &msg_id1, &b_pub, &Channel::Broadcast, now_ms);
+    let ct1 = crypto::aead_encrypt(&dek1, &nonce1, &aad1, b"impersonated B").unwrap();
+    let w_aad1 = wrap_aad(&mesh_id, &msg_id1, &b_pub, &a_pub);
+    let wrapped1 = crypto::encrypt_for_aad(&a_x25519, wrap_info(), &w_aad1, &dek1).unwrap();
+    let bad_author_sig = m_kp
+        .sign(&author_signing_bytes(
+            &mesh_id,
+            &msg_id1,
+            &b_pub,
+            &Channel::Broadcast,
+            now_ms,
+            b"impersonated B",
+        ))
+        .to_vec();
+    let bad_env_sig = m_kp
+        .sign(&envelope_signing_bytes(
+            &mesh_id,
+            &msg_id1,
+            &b_pub,
+            &Channel::Broadcast,
+            now_ms,
+            &nonce1,
+            &ct1,
+            &bad_author_sig,
+        ))
+        .to_vec();
+    let forged_live = ChatMessage {
+        msg_id: msg_id1,
+        sender_pub_key: b_pub,
+        channel: Channel::Broadcast,
+        timestamp_ms: now_ms,
+        nonce: nonce1,
+        ciphertext: ct1,
+        wrapped_keys: vec![WrappedKey {
+            recipient_pub_key: a_pub,
+            wrapped_dek: wrapped1,
+        }],
+        author_sig: bad_author_sig.clone(),
+        envelope_sig: bad_env_sig,
+    };
+    write_m
+        .send(Message::Gossip {
+            message_id: MessageId::new(),
+            from: m_id,
+            origin: m_id,
+            payload: forged_live.to_plumtree_payload().unwrap(),
+        })
+        .await
+        .unwrap();
+
+    // 2. Forged SyncResponse over Message::Direct claiming sender_pub_key = B.
+    let msg_id2 = [0xE2; 16];
+    let dek2 = [0x33; 32];
+    let nonce2 = [0x44; 12];
+    let aad2 = content_aad(&mesh_id, &msg_id2, &b_pub, &Channel::Broadcast, now_ms);
+    let ct2 = crypto::aead_encrypt(&dek2, &nonce2, &aad2, b"forged history").unwrap();
+    let w_aad2 = wrap_aad(&mesh_id, &msg_id2, &b_pub, &a_pub);
+    let wrapped2 = crypto::encrypt_for_aad(&a_x25519, wrap_info(), &w_aad2, &dek2).unwrap();
+    let forged_sync = encode_wire_payload(&ChatWireMessage::SyncResponse {
+        messages: vec![SyncedChatMessage {
+            msg_id: msg_id2,
+            sender_pub_key: b_pub,
+            channel: Channel::Broadcast,
+            timestamp_ms: now_ms,
+            nonce: nonce2,
+            ciphertext: ct2,
+            wrapped_dek: wrapped2,
+            author_sig: bad_author_sig,
+        }],
+        has_more: false,
+        next_after_ms: now_ms,
+    })
+    .unwrap();
+    write_m
+        .send(Message::Direct {
+            from: m_id,
+            payload: forged_sync,
+        })
+        .await
+        .unwrap();
+
+    sleep(Duration::from_millis(600)).await;
+    while let Ok(ev) = events_a.try_recv() {
+        assert!(
+            !matches!(ev, MeshEvent::ChatMessageReceived { .. }),
+            "A must reject forged live and synced chat messages: {ev:?}"
+        );
+    }
+    assert!(
+        node_a.chat_history(0).await.is_empty(),
+        "forged messages must not enter A's history"
+    );
+
+    // 3. Genuine message from B still arrives normally!
+    node_b.send_chat(b"genuine from B").await.unwrap();
+    assert!(
+        wait_for_chat(&mut events_a, b"genuine from B", Duration::from_secs(5)).await,
+        "A should still receive genuine signed messages from B"
+    );
+
+    ep_m.close().await;
     node_b.shutdown().await.unwrap();
     node_a.shutdown().await.unwrap();
 }

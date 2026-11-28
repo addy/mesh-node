@@ -38,14 +38,18 @@ pub enum Popup {
 
 #[derive(Debug, Clone)]
 pub struct ChatMsg {
+    pub msg_id: [u8; 16],
     pub sender_nick: String,
     pub sender_pub_key: [u8; 32],
     pub is_self: bool,
     pub is_dm: bool,
+    pub room: Option<String>,
+    pub dm_peer_id: Option<[u8; 32]>,
     pub dm_target_nick: Option<String>,
     pub is_system: bool,
     pub text: String,
     pub timestamp_ms: u64,
+    pub author_sig: Option<[u8; 64]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +103,8 @@ pub struct App {
 
     pending_join_logs: Vec<(NodeId, Instant)>,
     seen_nodes: std::collections::HashSet<NodeId>,
+    seen_msg_ids: std::collections::HashSet<([u8; 32], [u8; 16])>,
+    persist_history: bool,
     has_synced_history: bool,
 }
 
@@ -133,6 +139,8 @@ impl App {
             pending_actions: Vec::new(),
             pending_join_logs: Vec::new(),
             seen_nodes: std::collections::HashSet::new(),
+            seen_msg_ids: std::collections::HashSet::new(),
+            persist_history: false,
             has_synced_history: false,
         }
     }
@@ -170,18 +178,47 @@ impl App {
             }
         }
 
-        // Load persisted chat history from disk
-        for stored in config::load_history() {
-            self.messages.push(ChatMsg {
-                sender_nick: sanitize_text(&stored.sender_nick),
-                sender_pub_key: stored.sender_pub_key,
-                is_self: stored.is_self,
-                is_dm: stored.is_dm,
-                dm_target_nick: stored.dm_target_nick.map(|s| sanitize_text(&s)),
-                is_system: stored.is_system,
-                text: sanitize_text(&stored.text),
-                timestamp_ms: stored.timestamp_ms,
-            });
+        // Load encrypted persisted chat history from disk (migrating legacy v1 automatically).
+        self.persist_history = true;
+        match config::try_load_history(&self.keypair_seed) {
+            Ok(records) => {
+                for stored in records {
+                    if !stored.is_system
+                        && !self
+                            .seen_msg_ids
+                            .insert((stored.sender_pub_key, stored.msg_id))
+                    {
+                        continue;
+                    }
+                    let (is_dm, room, dm_peer_id, dm_target_nick) = match stored.channel {
+                        config::StoredChannel::Broadcast => (false, None, None, None),
+                        config::StoredChannel::Room(r) => (false, Some(sanitize_text(&r)), None, None),
+                        config::StoredChannel::Direct { peer_id, peer_nick } => (
+                            true,
+                            None,
+                            peer_id,
+                            peer_nick.map(|s| sanitize_text(&s)),
+                        ),
+                    };
+                    self.messages.push(ChatMsg {
+                        msg_id: stored.msg_id,
+                        sender_nick: sanitize_text(&stored.sender_nick),
+                        sender_pub_key: stored.sender_pub_key,
+                        is_self: stored.is_self,
+                        is_dm,
+                        room,
+                        dm_peer_id,
+                        dm_target_nick,
+                        is_system: stored.is_system,
+                        text: sanitize_text(&stored.text),
+                        timestamp_ms: stored.timestamp_ms,
+                        author_sig: stored.author_sig,
+                    });
+                }
+            }
+            Err(e) => {
+                self.set_status(format!("History unreadable: {e}"));
+            }
         }
 
         // If we have config, start node immediately
@@ -299,24 +336,23 @@ impl App {
             .await
             .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
 
-        // Seed ChatActor with persisted history so it can serve sync requests.
-        // DM channel targets aren't preserved on disk, so use a single throwaway
-        // placeholder id (never used for routing — only marks the message as a DM).
-        let dm_placeholder = NodeId::random();
+        // Seed ChatActor with persisted signed Broadcast/Room history ONLY so it
+        // can serve authentic sync responses (NEVER load DMs or unsigned legacy records!).
         let persisted: Vec<mesh_node::chat::message::DecryptedChatMessage> = self
             .messages
             .iter()
-            .filter(|m| !m.is_system)
+            .filter(|m| !m.is_system && !m.is_dm && m.author_sig.is_some())
             .map(|m| mesh_node::chat::message::DecryptedChatMessage {
+                msg_id: m.msg_id,
                 sender_pub_key: m.sender_pub_key,
                 sender_node_id: None,
-                channel: if m.is_dm {
-                    Channel::Direct(dm_placeholder)
-                } else {
-                    Channel::Broadcast
+                channel: match &m.room {
+                    Some(r) => Channel::Room(r.clone()),
+                    None => Channel::Broadcast,
                 },
                 timestamp_ms: m.timestamp_ms,
                 plaintext: m.text.as_bytes().to_vec(),
+                author_sig: m.author_sig,
             })
             .collect();
         if !persisted.is_empty() {
@@ -363,22 +399,44 @@ impl App {
         match action {
             Action::SendBroadcast(text) => {
                 let res = match &self.node {
-                    Some(node) => Some(node.send_chat(text.as_bytes()).await),
+                    Some(node) => Some(node.send_chat_with_record(text.as_bytes()).await),
                     None => None,
                 };
                 match res {
-                    Some(Ok(())) => self.push_own_msg(&text, false, None),
+                    Some(Ok(rec)) => {
+                        self.push_own_msg(
+                            rec.msg_id,
+                            &text,
+                            false,
+                            None,
+                            None,
+                            None,
+                            rec.timestamp_ms,
+                            rec.author_sig,
+                        );
+                    }
                     Some(Err(e)) => self.set_status(format!("Send failed: {e}")),
                     None => self.set_status("Not connected to mesh".into()),
                 }
             }
             Action::SendDM(target, target_nick, text) => {
                 let res = match &self.node {
-                    Some(node) => Some(node.send_direct_chat(target, text.as_bytes()).await),
+                    Some(node) => Some(node.send_direct_chat_with_record(target, text.as_bytes()).await),
                     None => None,
                 };
                 match res {
-                    Some(Ok(())) => self.push_own_msg(&text, true, Some(target_nick)),
+                    Some(Ok(rec)) => {
+                        self.push_own_msg(
+                            rec.msg_id,
+                            &text,
+                            true,
+                            None,
+                            Some(*target.as_bytes()),
+                            Some(target_nick),
+                            rec.timestamp_ms,
+                            rec.author_sig,
+                        );
+                    }
                     Some(Err(e)) => self.set_status(format!("DM failed: {e}")),
                     None => self.set_status("Not connected to mesh".into()),
                 }
@@ -473,7 +531,7 @@ impl App {
                 }
             }
             Action::SyncHistory(peer_id) => {
-                let after_ms = self.last_non_system_timestamp_ms();
+                let after_ms = self.last_non_system_timestamp_ms().saturating_sub(60_000);
                 let result = if let Some(node) = &self.node {
                     node.sync_chat_from(peer_id, after_ms).await
                 } else {
@@ -499,27 +557,39 @@ impl App {
     fn handle_mesh_event(&mut self, event: MeshEvent) {
         match event {
             MeshEvent::ChatMessageReceived {
+                msg_id,
                 sender_pub_key,
                 sender_node_id,
                 channel,
                 plaintext,
                 timestamp_ms,
+                author_sig,
             } => {
-                if sender_pub_key == self.our_pub_key {
-                    return;
-                }
-                let nick = sanitize_text(&self.resolve_nick(&sender_pub_key, sender_node_id));
-                let is_dm = matches!(channel, Channel::Direct(_));
+                let is_self = sender_pub_key == self.our_pub_key;
+                let nick = if is_self {
+                    self.our_nick.clone()
+                } else {
+                    sanitize_text(&self.resolve_nick(&sender_pub_key, sender_node_id))
+                };
+                let (is_dm, room, dm_peer_id) = match channel {
+                    Channel::Broadcast => (false, None, None),
+                    Channel::Room(r) => (false, Some(sanitize_text(&r)), None),
+                    Channel::Direct(_) => (true, None, Some(sender_pub_key)),
+                };
                 let text = sanitize_text(&String::from_utf8_lossy(&plaintext));
                 self.push_msg(ChatMsg {
+                    msg_id,
                     sender_nick: nick,
                     sender_pub_key,
-                    is_self: false,
+                    is_self,
                     is_dm,
+                    room,
+                    dm_peer_id,
                     dm_target_nick: None,
                     is_system: false,
                     text,
                     timestamp_ms,
+                    author_sig: Some(author_sig),
                 });
                 if self.auto_scroll {
                     self.scroll_offset = 0;
@@ -1057,15 +1127,8 @@ impl App {
     }
 
     fn push_msg(&mut self, msg: ChatMsg) {
-        // Deduplicate non-system messages by (sender_pub_key, timestamp_ms, text)
-        if !msg.is_system
-            && self.messages.iter().any(|existing| {
-                !existing.is_system
-                    && existing.sender_pub_key == msg.sender_pub_key
-                    && existing.timestamp_ms == msg.timestamp_ms
-                    && existing.text == msg.text
-            })
-        {
+        // O(1) deduplication of non-system messages by (sender_pub_key, msg_id) (ERG-11).
+        if !msg.is_system && !self.seen_msg_ids.insert((msg.sender_pub_key, msg.msg_id)) {
             return;
         }
 
@@ -1078,42 +1141,77 @@ impl App {
             }
         }
 
-        config::append_history(&config::StoredMsg {
-            sender_nick: msg.sender_nick.clone(),
-            sender_pub_key: msg.sender_pub_key,
-            is_self: msg.is_self,
-            is_dm: msg.is_dm,
-            is_system: msg.is_system,
-            text: msg.text.clone(),
-            timestamp_ms: msg.timestamp_ms,
-            dm_target_nick: msg.dm_target_nick.clone(),
-        });
+        if self.persist_history {
+            let channel = if msg.is_dm {
+                config::StoredChannel::Direct {
+                    peer_id: msg.dm_peer_id,
+                    peer_nick: msg.dm_target_nick.clone(),
+                }
+            } else if let Some(ref room) = msg.room {
+                config::StoredChannel::Room(room.clone())
+            } else {
+                config::StoredChannel::Broadcast
+            };
+            config::append_history(
+                &self.keypair_seed,
+                &config::StoredMsgV2 {
+                    msg_id: msg.msg_id,
+                    sender_nick: msg.sender_nick.clone(),
+                    sender_pub_key: msg.sender_pub_key,
+                    is_self: msg.is_self,
+                    is_system: msg.is_system,
+                    channel,
+                    text: msg.text.clone(),
+                    timestamp_ms: msg.timestamp_ms,
+                    author_sig: msg.author_sig,
+                },
+            );
+        }
         self.messages.push(msg);
     }
 
-    fn push_own_msg(&mut self, text: &str, is_dm: bool, dm_target_nick: Option<String>) {
+    #[allow(clippy::too_many_arguments)]
+    fn push_own_msg(
+        &mut self,
+        msg_id: [u8; 16],
+        text: &str,
+        is_dm: bool,
+        room: Option<String>,
+        dm_peer_id: Option<[u8; 32]>,
+        dm_target_nick: Option<String>,
+        timestamp_ms: u64,
+        author_sig: Option<[u8; 64]>,
+    ) {
         self.push_msg(ChatMsg {
+            msg_id,
             sender_nick: self.our_nick.clone(),
             sender_pub_key: self.our_pub_key,
             is_self: true,
             is_dm,
+            room,
+            dm_peer_id,
             dm_target_nick,
             is_system: false,
             text: text.to_string(),
-            timestamp_ms: now_ms(),
+            timestamp_ms,
+            author_sig,
         });
     }
 
     fn push_system_msg(&mut self, text: String) {
         self.push_msg(ChatMsg {
+            msg_id: rand::random(),
             sender_nick: String::new(),
             sender_pub_key: [0u8; 32],
             is_self: false,
             is_dm: false,
+            room: None,
+            dm_peer_id: None,
             dm_target_nick: None,
             is_system: true,
             text,
             timestamp_ms: now_ms(),
+            author_sig: None,
         });
     }
 
@@ -1424,19 +1522,41 @@ mod tests {
     fn history_deduplicates_and_tracks_last_timestamp() {
         let mut app = App::new();
         let msg = ChatMsg {
+            msg_id: [0xAB; 16],
             sender_nick: "bob".into(),
             sender_pub_key: [7u8; 32],
             is_self: false,
             is_dm: false,
+            room: None,
+            dm_peer_id: None,
             dm_target_nick: None,
             is_system: false,
             text: "hello".into(),
             timestamp_ms: 42_000,
+            author_sig: Some([0x11; 64]),
         };
         app.push_msg(msg.clone());
         app.push_msg(msg);
         assert_eq!(app.messages.len(), 1);
         assert_eq!(app.last_non_system_timestamp_ms(), 42_000);
+
+        // Same text & timestamp with a different msg_id is NOT dropped.
+        let msg2 = ChatMsg {
+            msg_id: [0xCD; 16],
+            sender_nick: "bob".into(),
+            sender_pub_key: [7u8; 32],
+            is_self: false,
+            is_dm: false,
+            room: None,
+            dm_peer_id: None,
+            dm_target_nick: None,
+            is_system: false,
+            text: "hello".into(),
+            timestamp_ms: 42_000,
+            author_sig: Some([0x22; 64]),
+        };
+        app.push_msg(msg2);
+        assert_eq!(app.messages.len(), 2);
     }
 
     #[test]

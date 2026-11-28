@@ -17,6 +17,8 @@ pub enum MeshError {
     Config(String),
     /// Caller lacks trust authority for the requested action (e.g. invite/revoke).
     Unauthorized(String),
+    /// Invalid caller input (e.g. oversized plaintext or malformed room name).
+    InvalidInput(String),
 }
 
 impl fmt::Display for MeshError {
@@ -34,6 +36,7 @@ impl fmt::Display for MeshError {
             Self::ActorStopped => write!(f, "Actor has stopped"),
             Self::Config(e) => write!(f, "Config error: {e}"),
             Self::Unauthorized(e) => write!(f, "Unauthorized: {e}"),
+            Self::InvalidInput(e) => write!(f, "Invalid input: {e}"),
         }
     }
 }
