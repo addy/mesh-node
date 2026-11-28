@@ -7,6 +7,7 @@ pub mod event;
 pub mod identity;
 pub mod invitation;
 pub mod membership;
+pub mod netcfg;
 pub mod node;
 pub mod plumtree;
 pub mod protocol;

@@ -1,31 +1,19 @@
-use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
 use futures::StreamExt;
-use iroh::EndpointAddr;
-use iroh_tickets::endpoint::EndpointTicket;
 use mesh_node::chat::message::Channel;
 use mesh_node::crypto;
 use mesh_node::event::MeshEvent;
 use mesh_node::identity::NodeId;
 use mesh_node::membership::actor::MemberInfo;
+use mesh_node::netcfg::parse_seed;
 use mesh_node::{MeshConfig, MeshNode};
 use ratatui::DefaultTerminal;
 use tokio::sync::broadcast;
 
 use crate::config::{self, ChatConfig};
 use crate::ui;
-
-/// Parse a seed string as either a full node ticket or a bare NodeId.
-fn parse_seed(s: &str) -> Option<EndpointTicket> {
-    if let Ok(ticket) = EndpointTicket::from_str(s) {
-        return Some(ticket);
-    }
-    NodeId::from_str(s)
-        .ok()
-        .map(|id| EndpointTicket::new(EndpointAddr::new(id.0)))
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Screen {

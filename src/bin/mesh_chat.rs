@@ -1,22 +1,10 @@
 use std::net::SocketAddr;
-use std::str::FromStr;
 
 use clap::Parser;
-use iroh::EndpointAddr;
-use iroh_tickets::endpoint::EndpointTicket;
 use mesh_node::crypto;
-use mesh_node::{MeshConfig, MeshEvent, MeshNode, NodeId};
+use mesh_node::netcfg::parse_seed;
+use mesh_node::{MeshConfig, MeshEvent, MeshNode};
 use tokio::io::{AsyncBufReadExt, BufReader};
-
-/// Parse a seed string as either a full node ticket or a bare NodeId.
-fn parse_seed(s: &str) -> Option<EndpointTicket> {
-    if let Ok(ticket) = EndpointTicket::from_str(s) {
-        return Some(ticket);
-    }
-    NodeId::from_str(s)
-        .ok()
-        .map(|id| EndpointTicket::new(EndpointAddr::new(id.0)))
-}
 
 #[derive(Parser, Debug)]
 #[command(name = "mesh-chat", about = "Encrypted P2P chat over mesh-node")]

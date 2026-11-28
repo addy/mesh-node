@@ -1,11 +1,9 @@
 use std::net::SocketAddr;
-use std::str::FromStr;
 
 use clap::Parser;
-use iroh::EndpointAddr;
-use iroh_tickets::endpoint::EndpointTicket;
 use mesh_node::crypto;
-use mesh_node::{MeshConfig, MeshEvent, MeshNode, NodeId};
+use mesh_node::netcfg::parse_seed;
+use mesh_node::{MeshConfig, MeshEvent, MeshNode};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -32,16 +30,6 @@ struct Args {
     /// Hex-encoded 32-byte seed for deterministic identity (64 hex chars)
     #[arg(long)]
     keypair_seed: Option<String>,
-}
-
-/// Parse a seed string as either a full node ticket or a bare NodeId.
-fn parse_seed(s: &str) -> Option<EndpointTicket> {
-    if let Ok(ticket) = EndpointTicket::from_str(s) {
-        return Some(ticket);
-    }
-    NodeId::from_str(s)
-        .ok()
-        .map(|id| EndpointTicket::new(EndpointAddr::new(id.0)))
 }
 
 #[tokio::main]
