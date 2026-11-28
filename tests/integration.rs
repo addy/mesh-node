@@ -638,3 +638,84 @@ async fn simultaneous_dial_keeps_link() {
     node_b.shutdown().await.unwrap();
     node_a.shutdown().await.unwrap();
 }
+
+// ── Real-network smoke test (n0 relays) ────────────────────────────
+
+/// Wait up to `timeout` for `node`'s address to include a home relay URL.
+async fn wait_for_relay(node: &MeshNode, timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(url) = node.endpoint_addr().relay_urls().next() {
+            return Some(url.to_string());
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    None
+}
+
+/// Exercises the `presets::N0` branch: n0 relays + DNS/pkarr, real network.
+/// Run with: `cargo test -- --ignored n0_relay_smoke`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs internet access to n0 relays"]
+async fn n0_relay_smoke() {
+    let relay_config = || MeshConfig {
+        bind_addr: None,
+        relay_mode: RelayMode::Default,
+        enable_mdns: false,
+        connect_timeout: Duration::from_secs(15),
+        startup_readiness_timeout: Duration::from_secs(5),
+        ..test_config()
+    };
+
+    let node_a = MeshNode::start(relay_config()).await.unwrap();
+    let relay_a = wait_for_relay(&node_a, Duration::from_secs(15))
+        .await
+        .expect("A should get a home relay within 15 s");
+    let ticket_a = seed_to(&node_a);
+    assert!(
+        ticket_a.endpoint_addr().relay_urls().next().is_some(),
+        "A's ticket should carry its relay URL"
+    );
+
+    let node_b = MeshNode::start(MeshConfig {
+        seed_peers: vec![ticket_a],
+        ..relay_config()
+    })
+    .await
+    .unwrap();
+    let relay_b = wait_for_relay(&node_b, Duration::from_secs(15))
+        .await
+        .expect("B should get a home relay within 15 s");
+    println!("A relay: {relay_a}, B relay: {relay_b}");
+
+    let mut events_a = node_a.subscribe();
+    let mut events_b = node_b.subscribe();
+
+    // Connected (both sides see the edge) within 15 s.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let a = node_a.connections().await;
+        let b = node_b.connections().await;
+        if a.contains(&node_b.id()) && b.contains(&node_a.id()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "nodes should connect: A {a:?}, B {b:?}");
+        sleep(Duration::from_millis(200)).await;
+    }
+    // Let membership learn each other's ids (chat needs the recipient's key).
+    sleep(Duration::from_secs(2)).await;
+
+    node_a.send_chat(b"relay a to b").await.unwrap();
+    assert!(
+        wait_for_chat(&mut events_b, b"relay a to b", Duration::from_secs(10)).await,
+        "B should receive A's chat"
+    );
+    node_b.send_chat(b"relay b to a").await.unwrap();
+    assert!(
+        wait_for_chat(&mut events_a, b"relay b to a", Duration::from_secs(10)).await,
+        "A should receive B's chat"
+    );
+
+    node_b.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+}
