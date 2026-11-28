@@ -752,3 +752,79 @@ async fn port_only_bind_uses_port_on_both_families() {
     }
     node.shutdown().await.unwrap();
 }
+
+
+/// A free UDP port on both 0.0.0.0 and [::] (None if this host has no IPv6).
+fn free_dual_port() -> Option<u16> {
+    for _ in 0..20 {
+        let v4 = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = v4.local_addr().unwrap().port();
+        if std::net::UdpSocket::bind(("::", port)).is_ok() {
+            return Some(port);
+        }
+    }
+    None
+}
+
+/// `--port P` with [::]:P already taken (by a v6-only socket) must keep IPv6 on
+/// an ephemeral port instead of losing it: iroh drops its own [::]:0 default
+/// once we add a user-defined v6 bind, so a failed [::]:P would leave no v6.
+#[tokio::test]
+async fn port_only_bind_keeps_ipv6_ephemeral_when_v6_port_taken() {
+    let Some(port) = free_dual_port() else {
+        eprintln!("IPv6 unavailable on this host; skipping");
+        return;
+    };
+    let holder = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None).unwrap();
+    holder.set_only_v6(true).unwrap();
+    holder
+        .bind(&std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())
+        .unwrap();
+
+    let node = MeshNode::start(MeshConfig {
+        bind_addr: Some(std::net::SocketAddr::from(([0, 0, 0, 0], port))),
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let sockets = node.bound_sockets();
+    assert!(
+        sockets.iter().any(|s| s.is_ipv4() && s.port() == port),
+        "v4 should be bound on {port}: {sockets:?}"
+    );
+    assert!(
+        sockets.iter().any(|s| s.is_ipv6() && s.port() != 0 && s.port() != port),
+        "v6 should fall back to an ephemeral port: {sockets:?}"
+    );
+    node.shutdown().await.unwrap();
+    drop(holder);
+}
+
+/// Library mirror: `bind_addr = [::]:P` with 0.0.0.0:P taken keeps IPv4 on an
+/// ephemeral port.
+#[tokio::test]
+async fn port_only_v6_bind_keeps_ipv4_ephemeral_when_v4_port_taken() {
+    let Some(port) = free_dual_port() else {
+        eprintln!("IPv6 unavailable on this host; skipping");
+        return;
+    };
+    let holder = std::net::UdpSocket::bind(("0.0.0.0", port)).unwrap();
+
+    let node = MeshNode::start(MeshConfig {
+        bind_addr: Some(std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port))),
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let sockets = node.bound_sockets();
+    assert!(
+        sockets.iter().any(|s| s.is_ipv6() && s.port() == port),
+        "v6 should be bound on {port}: {sockets:?}"
+    );
+    assert!(
+        sockets.iter().any(|s| s.is_ipv4() && s.port() != 0 && s.port() != port),
+        "v4 should fall back to an ephemeral port: {sockets:?}"
+    );
+    node.shutdown().await.unwrap();
+    drop(holder);
+}

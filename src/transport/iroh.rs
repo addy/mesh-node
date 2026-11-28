@@ -58,6 +58,24 @@ static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(0);
 /// must not treat this as the peer going away.
 const DUPLICATE_CONN: VarInt = VarInt::from_u32(1);
 
+/// The other-family address for a port-only bind: `other` itself if its port is
+/// free, else the same IP on port 0 (with a warning). The probe socket is closed
+/// before iroh binds, so a race can still lose the port; that is reported after
+/// the bind.
+fn other_family_bind_addr(family: &str, other: SocketAddr) -> SocketAddr {
+    match std::net::UdpSocket::bind(other) {
+        Ok(_probe) => other,
+        Err(e) => {
+            let fallback = SocketAddr::new(other.ip(), 0);
+            warn!(
+                "port {} is not available for {family} ({e}); binding {family} on an ephemeral port",
+                other.port()
+            );
+            fallback
+        }
+    }
+}
+
 /// Manages iroh QUIC connections: accepting, dialing, sending, and receiving.
 ///
 /// This mirrors the surface the actors expect from the old TCP transport
@@ -127,18 +145,26 @@ impl IrohTransport {
         // families: a `bind_addr` only replaces the default socket of its own
         // family, which would leave the other one on an ephemeral port. The
         // other family is best-effort (hosts without IPv6).
+        //
+        // Once we add a user-defined bind for the other family, iroh drops its
+        // own ephemeral default for that family, so a failed bind of P there
+        // would leave the node with no socket of that family at all. Probe P
+        // first and fall back to an ephemeral port if it is taken.
         let dual_stack = bind_addr.filter(|a| a.ip().is_unspecified() && a.port() != 0);
         if let Some(addr) = bind_addr {
             builder = builder
                 .bind_addr(addr)
                 .map_err(|e| MeshError::Transport(format!("invalid bind addr: {e}")))?;
         }
-        if let Some(addr) = dual_stack {
-            let other: SocketAddr = if addr.is_ipv4() {
-                (Ipv6Addr::UNSPECIFIED, addr.port()).into()
+        let other_family = dual_stack.map(|addr| {
+            let (family, other): (&str, SocketAddr) = if addr.is_ipv4() {
+                ("IPv6", (Ipv6Addr::UNSPECIFIED, addr.port()).into())
             } else {
-                (Ipv4Addr::UNSPECIFIED, addr.port()).into()
+                ("IPv4", (Ipv4Addr::UNSPECIFIED, addr.port()).into())
             };
+            other_family_bind_addr(family, other)
+        });
+        if let Some(other) = other_family {
             builder = builder
                 .bind_addr_with_opts(other, BindOpts::default().set_is_required(false))
                 .map_err(|e| MeshError::Transport(format!("invalid bind addr: {e}")))?;
@@ -147,15 +173,14 @@ impl IrohTransport {
             .bind()
             .await
             .map_err(|e| MeshError::Transport(format!("endpoint bind failed: {e}")))?;
-        if let Some(addr) = dual_stack {
+        if let Some(other) = other_family {
             let sockets = endpoint.bound_sockets();
-            if !sockets.iter().any(|s| s.is_ipv4() != addr.is_ipv4() && s.port() == addr.port()) {
-                warn!(
-                    "could not bind port {} for {}; continuing on {} only (bound: {sockets:?})",
-                    addr.port(),
-                    if addr.is_ipv4() { "IPv6" } else { "IPv4" },
-                    if addr.is_ipv4() { "IPv4" } else { "IPv6" },
-                );
+            let family = if other.is_ipv6() { "IPv6" } else { "IPv4" };
+            let bound = sockets.iter().any(|s| {
+                s.is_ipv6() == other.is_ipv6() && (other.port() == 0 || s.port() == other.port())
+            });
+            if !bound {
+                warn!("could not bind {other} for {family}; continuing without {family} (bound: {sockets:?})");
             }
         }
 

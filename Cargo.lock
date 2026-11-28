@@ -2737,6 +2737,7 @@ dependencies = [
  "ratatui",
  "serde",
  "sha2 0.10.9",
+ "socket2",
  "stateright",
  "tokio",
  "tokio-stream",

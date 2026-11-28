@@ -198,7 +198,7 @@ You can add more seed peers here after initial setup — they'll be used on the 
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `bind_addr` | `None` | Optional fixed UDP socket (`None` = ephemeral). A port-only bind (`0.0.0.0:P`, what `--port P` does) pins P on both IPv4 and IPv6 (IPv6 best-effort) |
+| `bind_addr` | `None` | Optional fixed UDP socket (`None` = ephemeral). A port-only bind (`0.0.0.0:P`, what `--port P` does) pins P on both IPv4 and IPv6; if P is taken on the other family, that family falls back to an ephemeral port (with a warning) |
 | `relay_mode` | `RelayMode::Default` | Relay servers for WAN/NAT traversal (`Disabled` = LAN/direct-only, `Custom(RelayMap)` = your relays; build it with `netcfg::RelaySettings::to_relay_mode`) |
 | `address_lookup` | `AddressLookupMode::N0` | NodeId → address lookup: `N0` (n0 DNS/pkarr), `Custom { pkarr_relay, dns_origin }`, `None`. Independent of `relay_mode` |
 | `relay_ca_tls` | `None` | TLS roots for relays / pkarr (`None` = embedded web PKI roots; tests use a self-signed relay) |
