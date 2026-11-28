@@ -59,16 +59,7 @@ impl MeshNode {
 
         // ── iroh transport (endpoint + accept router + mDNS) ─────────
         let tcp = Arc::new(
-            IrohTransport::new(
-                secret_key,
-                config.bind_addr,
-                config.relay_mode.clone(),
-                config.enable_mdns,
-                incoming_tx,
-                disconnect_tx.clone(),
-                config.connect_timeout,
-            )
-            .await?,
+            IrohTransport::new(secret_key, &config, incoming_tx, disconnect_tx.clone()).await?,
         );
 
         // ── Actor channels ───────────────────────────────────────────
@@ -186,6 +177,17 @@ impl MeshNode {
     /// This node's full iroh address (id + home relay + direct addrs).
     pub fn endpoint_addr(&self) -> iroh::EndpointAddr {
         self.tcp.endpoint_addr()
+    }
+
+    /// The home relay this node is connected to right now, if any.
+    pub fn home_relay(&self) -> Option<iroh::RelayUrl> {
+        self.tcp.home_relay()
+    }
+
+    /// Wait up to `timeout` for a connected home relay. Returns `None` when
+    /// relays are disabled or the relay could not be reached / refused us.
+    pub async fn wait_home_relay(&self, timeout: Duration) -> Option<iroh::RelayUrl> {
+        self.tcp.wait_home_relay(timeout).await
     }
 
     /// A shareable ticket encoding this node's address, for bootstrapping peers.

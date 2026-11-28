@@ -1,20 +1,21 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::sink::SinkExt;
 use futures::stream::StreamExt;
+use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
 use iroh::endpoint::presets;
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
+use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey, Watcher};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::codec::{FramedRead, FramedWrite};
 use tracing::{debug, warn};
 
+use crate::config::{AddressLookupMode, MeshConfig};
 use crate::error::{MeshError, Result};
 use crate::identity::NodeId;
 use crate::protocol::codec::MessageCodec;
@@ -73,6 +74,7 @@ pub struct IrohTransport {
     connections: Connections,
     incoming_tx: mpsc::Sender<(NodeId, Message)>,
     connect_timeout: Duration,
+    relay_disabled: bool,
 }
 
 impl IrohTransport {
@@ -84,26 +86,42 @@ impl IrohTransport {
     ///   [`IrohTransport::connect`].
     pub async fn new(
         secret_key: SecretKey,
-        bind_addr: Option<SocketAddr>,
-        relay_mode: RelayMode,
-        enable_mdns: bool,
+        config: &MeshConfig,
         incoming_tx: mpsc::Sender<(NodeId, Message)>,
         disconnect_tx: mpsc::Sender<NodeId>,
-        connect_timeout: Duration,
     ) -> Result<Self> {
-        // Pick a preset based on the relay decision. `presets::N0` wires up n0's
-        // DNS/pkarr discovery + default relays (for WAN/NAT). When relays are
-        // disabled we use `presets::Minimal` instead, which avoids any dependency
-        // on n0 infrastructure — direct/LAN only (hermetic for tests).
-        let builder = if matches!(relay_mode, RelayMode::Disabled) {
-            Endpoint::builder(presets::Minimal)
-        } else {
-            Endpoint::builder(presets::N0)
-        };
-        let mut builder = builder
+        let bind_addr = config.bind_addr;
+        let relay_disabled = matches!(config.relay_mode, RelayMode::Disabled);
+        let enable_mdns = config.enable_mdns;
+        let connect_timeout = config.connect_timeout;
+        // Start from `presets::Minimal` (crypto provider only) and add relays and
+        // address lookups explicitly, so the relay choice and the discovery choice
+        // are independent. Relay `Default` + lookup `N0` is exactly `presets::N0`.
+        let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(secret_key)
             .alpns(vec![MESH_ALPN.to_vec()])
-            .relay_mode(relay_mode);
+            .relay_mode(config.relay_mode.clone());
+        builder = match &config.address_lookup {
+            AddressLookupMode::N0 => builder
+                .address_lookup(PkarrPublisher::n0_dns())
+                .address_lookup(DnsAddressLookup::n0_dns()),
+            AddressLookupMode::Custom {
+                pkarr_relay,
+                dns_origin,
+            } => {
+                let builder = builder
+                    .address_lookup(PkarrPublisher::builder(pkarr_relay.clone()))
+                    .address_lookup(PkarrResolver::builder(pkarr_relay.clone()));
+                match dns_origin {
+                    Some(origin) => builder.address_lookup(DnsAddressLookup::builder(origin.clone())),
+                    None => builder,
+                }
+            }
+            AddressLookupMode::None => builder,
+        };
+        if let Some(tls) = &config.relay_ca_tls {
+            builder = builder.ca_tls_config(tls.clone());
+        }
         if let Some(addr) = bind_addr {
             builder = builder
                 .bind_addr(addr)
@@ -155,6 +173,7 @@ impl IrohTransport {
             connections,
             incoming_tx,
             connect_timeout,
+            relay_disabled,
         })
     }
 
@@ -167,6 +186,27 @@ impl IrohTransport {
     /// encoding into a shareable ticket.
     pub fn endpoint_addr(&self) -> EndpointAddr {
         self.endpoint.addr()
+    }
+
+    /// The URL of the home relay this node is currently connected to, if any.
+    pub fn home_relay(&self) -> Option<RelayUrl> {
+        self.endpoint
+            .home_relay_status()
+            .get()
+            .into_iter()
+            .find(|status| status.is_connected())
+            .map(|status| status.url().clone())
+    }
+
+    /// Wait up to `timeout` for a connected home relay; `None` if relays are
+    /// disabled or none connected in time (e.g. the relay refused our token).
+    pub async fn wait_home_relay(&self, timeout: Duration) -> Option<RelayUrl> {
+        if self.relay_disabled {
+            return None;
+        }
+        // Bounded: with a refused token the endpoint never comes online.
+        let _ = tokio::time::timeout(timeout, self.endpoint.online()).await;
+        self.home_relay()
     }
 
     /// Dial a peer by its [`NodeId`]. iroh resolves the id to network paths via its

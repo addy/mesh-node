@@ -1,11 +1,33 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use iroh::tls::CaTlsConfig;
 use iroh::RelayMode;
 use iroh_tickets::endpoint::EndpointTicket;
+use url::Url;
+
+/// How the node publishes its address and looks up peers' addresses by NodeId
+/// (iroh "address lookup", a.k.a. discovery). Independent of the relay choice.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AddressLookupMode {
+    /// n0's public DNS / pkarr servers (what `presets::N0` uses).
+    #[default]
+    N0,
+    /// A self-hosted iroh-dns-server: publish + resolve via the pkarr relay over
+    /// HTTP, plus DNS lookups under `dns_origin` when that is set.
+    Custom {
+        pkarr_relay: Url,
+        dns_origin: Option<String>,
+    },
+    /// No global address lookup (tickets / mDNS only).
+    None,
+}
 
 /// Configuration for a mesh node.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is hand-written so relay auth tokens and the identity seed never
+/// end up in logs.
+#[derive(Clone)]
 pub struct MeshConfig {
     /// Optional fixed UDP socket to bind the iroh endpoint to. `None` lets iroh
     /// pick an ephemeral port (the usual choice — peers are addressed by NodeId,
@@ -14,6 +36,11 @@ pub struct MeshConfig {
     /// Relay configuration. `RelayMode::Default` uses n0's public relays for NAT
     /// traversal / fallback; `RelayMode::Disabled` is LAN/direct-only.
     pub relay_mode: RelayMode,
+    /// Global address lookup (publishing + resolving NodeId -> addresses).
+    pub address_lookup: AddressLookupMode,
+    /// TLS roots used for relays / pkarr / DNS-over-HTTPS. `None` = iroh's
+    /// default (embedded web PKI roots). Mostly for tests with self-signed relays.
+    pub relay_ca_tls: Option<CaTlsConfig>,
     /// Enable LAN auto-discovery via mDNS. Disable for hermetic environments
     /// (e.g. tests) that bootstrap purely via seeds.
     pub enable_mdns: bool,
@@ -70,11 +97,43 @@ pub struct MeshConfig {
     pub require_invitation: bool,
 }
 
+impl std::fmt::Debug for MeshConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MeshConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("relay_mode", &crate::netcfg::describe_relay_mode(&self.relay_mode))
+            .field("address_lookup", &self.address_lookup)
+            .field("relay_ca_tls", &self.relay_ca_tls.as_ref().map(|_| "<custom>"))
+            .field("enable_mdns", &self.enable_mdns)
+            .field("min_degree", &self.min_degree)
+            .field("max_degree", &self.max_degree)
+            .field("rebalance_interval", &self.rebalance_interval)
+            .field("seed_peers", &self.seed_peers)
+            .field("max_discovery_retries", &self.max_discovery_retries)
+            .field("recovery_base_delay", &self.recovery_base_delay)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("startup_readiness_timeout", &self.startup_readiness_timeout)
+            .field("gossip_interval", &self.gossip_interval)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("phi_check_interval", &self.phi_check_interval)
+            .field("phi_threshold", &self.phi_threshold)
+            .field("phi_max_samples", &self.phi_max_samples)
+            .field("ihave_timeout", &self.ihave_timeout)
+            .field("ihave_check_interval", &self.ihave_check_interval)
+            .field("max_cached_messages", &self.max_cached_messages)
+            .field("keypair_seed", &self.keypair_seed.map(|_| "<redacted>"))
+            .field("require_invitation", &self.require_invitation)
+            .finish()
+    }
+}
+
 impl Default for MeshConfig {
     fn default() -> Self {
         Self {
             bind_addr: None,
             relay_mode: RelayMode::Default,
+            address_lookup: AddressLookupMode::N0,
+            relay_ca_tls: None,
             enable_mdns: true,
 
             min_degree: 2,

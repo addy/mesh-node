@@ -7,6 +7,7 @@ use iroh::{EndpointAddr, RelayConfig, RelayMap, RelayMode, RelayUrl};
 use iroh_tickets::endpoint::EndpointTicket;
 use serde::{Deserialize, Serialize};
 
+use crate::config::{AddressLookupMode, MeshConfig};
 use crate::error::{MeshError, Result};
 use crate::identity::NodeId;
 
@@ -106,6 +107,112 @@ impl std::fmt::Debug for RelaySettings {
             .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
             .field("quic_port", &self.quic_port)
             .finish()
+    }
+}
+
+/// How nodes find each other's current addresses from a NodeId.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum DiscoveryChoice {
+    /// n0's public DNS / pkarr servers.
+    #[default]
+    N0,
+    /// A self-hosted iroh-dns-server (`pkarr_relay`, optional `dns_origin`).
+    Custom,
+    /// No global address lookup (tickets / mDNS only).
+    None,
+}
+
+/// Address-lookup settings as written in config.toml / given on the command line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoverySettings {
+    pub mode: DiscoveryChoice,
+    /// Pkarr relay URL (e.g. `https://dns.example.com/pkarr`): used to publish
+    /// and to resolve over HTTP. Required for `custom`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pkarr_relay: Option<String>,
+    /// DNS origin domain for DNS-based lookup (needs NS delegation). Optional.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_origin: Option<String>,
+    /// LAN auto-discovery via mDNS.
+    pub mdns: bool,
+}
+
+impl Default for DiscoverySettings {
+    fn default() -> Self {
+        Self {
+            mode: DiscoveryChoice::N0,
+            pkarr_relay: None,
+            dns_origin: None,
+            mdns: true,
+        }
+    }
+}
+
+impl DiscoverySettings {
+    /// Validate into the [`AddressLookupMode`] carried by [`MeshConfig`].
+    pub fn to_address_lookup(&self) -> Result<AddressLookupMode> {
+        match self.mode {
+            DiscoveryChoice::N0 => Ok(AddressLookupMode::N0),
+            DiscoveryChoice::None => Ok(AddressLookupMode::None),
+            DiscoveryChoice::Custom => {
+                let raw = self
+                    .pkarr_relay
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        MeshError::Config(
+                            "discovery mode is \"custom\" but pkarr_relay is not set".into(),
+                        )
+                    })?;
+                let pkarr_relay = url::Url::parse(raw).map_err(|e| {
+                    MeshError::Config(format!("invalid pkarr_relay URL '{raw}': {e}"))
+                })?;
+                let dns_origin = self
+                    .dns_origin
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                Ok(AddressLookupMode::Custom {
+                    pkarr_relay,
+                    dns_origin,
+                })
+            }
+        }
+    }
+}
+
+/// Apply relay + discovery settings to a [`MeshConfig`].
+pub fn apply_settings(
+    config: &mut MeshConfig,
+    relay: &RelaySettings,
+    discovery: &DiscoverySettings,
+) -> Result<()> {
+    config.relay_mode = relay.to_relay_mode()?;
+    config.address_lookup = discovery.to_address_lookup()?;
+    config.enable_mdns = discovery.mdns;
+    Ok(())
+}
+
+/// A short human-readable description of a relay mode (never includes tokens).
+pub fn describe_relay_mode(mode: &RelayMode) -> String {
+    match mode {
+        RelayMode::Default => "n0 default".into(),
+        RelayMode::Disabled => "disabled".into(),
+        RelayMode::Staging => "n0 staging".into(),
+        RelayMode::Custom(map) => {
+            let relays: Vec<std::sync::Arc<RelayConfig>> = map.relays();
+            let urls: Vec<String> = relays.iter().map(|r| r.url.to_string()).collect();
+            let token = if relays.iter().any(|r| r.auth_token.is_some()) {
+                " (token set)"
+            } else {
+                ""
+            };
+            format!("custom: {}{token}", urls.join(", "))
+        }
     }
 }
 
@@ -217,6 +324,127 @@ mod tests {
             ..custom(&["https://relay.example.com"])
         };
         let dbg = format!("{s:?} {s:#?}");
+        assert!(!dbg.contains("super-secret-token"), "{dbg}");
+        assert!(dbg.contains("relay.example.com"), "{dbg}");
+    }
+
+    #[test]
+    fn discovery_defaults_are_n0_with_mdns() {
+        let d = DiscoverySettings::default();
+        assert_eq!(d.mode, DiscoveryChoice::N0);
+        assert!(d.mdns);
+        let parsed: DiscoverySettings = toml::from_str("").unwrap();
+        assert_eq!(parsed, d);
+        assert_eq!(d.to_address_lookup().unwrap(), AddressLookupMode::N0);
+    }
+
+    #[test]
+    fn discovery_none_gives_no_lookup() {
+        let d = DiscoverySettings { mode: DiscoveryChoice::None, ..Default::default() };
+        assert_eq!(d.to_address_lookup().unwrap(), AddressLookupMode::None);
+    }
+
+    #[test]
+    fn discovery_custom_requires_pkarr_relay() {
+        let d = DiscoverySettings { mode: DiscoveryChoice::Custom, ..Default::default() };
+        let err = d.to_address_lookup().unwrap_err();
+        assert!(err.to_string().contains("pkarr_relay"), "{err}");
+    }
+
+    #[test]
+    fn discovery_custom_rejects_bad_pkarr_url() {
+        let d = DiscoverySettings {
+            mode: DiscoveryChoice::Custom,
+            pkarr_relay: Some("::nope".into()),
+            ..Default::default()
+        };
+        let err = d.to_address_lookup().unwrap_err();
+        assert!(err.to_string().contains("::nope"), "{err}");
+    }
+
+    #[test]
+    fn discovery_custom_with_pkarr_and_dns_origin() {
+        let d = DiscoverySettings {
+            mode: DiscoveryChoice::Custom,
+            pkarr_relay: Some("https://dns.example.com/pkarr".into()),
+            dns_origin: Some("dns.example.com".into()),
+            mdns: false,
+        };
+        assert_eq!(
+            d.to_address_lookup().unwrap(),
+            AddressLookupMode::Custom {
+                pkarr_relay: "https://dns.example.com/pkarr".parse().unwrap(),
+                dns_origin: Some("dns.example.com".into()),
+            }
+        );
+        // An empty dns_origin counts as unset.
+        let d = DiscoverySettings { dns_origin: Some(String::new()), ..d };
+        assert!(matches!(
+            d.to_address_lookup().unwrap(),
+            AddressLookupMode::Custom { dns_origin: None, .. }
+        ));
+    }
+
+    #[test]
+    fn discovery_settings_toml_round_trip() {
+        let d = DiscoverySettings {
+            mode: DiscoveryChoice::Custom,
+            pkarr_relay: Some("https://dns.example.com/pkarr".into()),
+            dns_origin: Some("dns.example.com".into()),
+            mdns: false,
+        };
+        let back: DiscoverySettings = toml::from_str(&toml::to_string(&d).unwrap()).unwrap();
+        assert_eq!(back, d);
+        let parsed: DiscoverySettings = toml::from_str("mode = \"none\"").unwrap();
+        assert_eq!(parsed.mode, DiscoveryChoice::None);
+        assert!(parsed.mdns, "mdns defaults to true when omitted");
+    }
+
+    #[test]
+    fn apply_settings_sets_relay_lookup_and_mdns() {
+        let mut config = MeshConfig::default();
+        let relay = RelaySettings { mode: RelayChoice::Disabled, ..Default::default() };
+        let discovery = DiscoverySettings {
+            mode: DiscoveryChoice::None,
+            mdns: false,
+            ..Default::default()
+        };
+        apply_settings(&mut config, &relay, &discovery).unwrap();
+        assert!(matches!(config.relay_mode, RelayMode::Disabled));
+        assert_eq!(config.address_lookup, AddressLookupMode::None);
+        assert!(!config.enable_mdns);
+        // Invalid settings are an error.
+        assert!(apply_settings(&mut config, &custom(&[]), &discovery).is_err());
+    }
+
+    #[test]
+    fn describe_relay_mode_never_shows_token() {
+        assert_eq!(describe_relay_mode(&RelayMode::Default), "n0 default");
+        assert_eq!(describe_relay_mode(&RelayMode::Disabled), "disabled");
+        let mode = RelaySettings {
+            auth_token: Some("super-secret-token".into()),
+            ..custom(&["https://relay.example.com"])
+        }
+        .to_relay_mode_with_env_token(None)
+        .unwrap();
+        let text = describe_relay_mode(&mode);
+        assert!(text.contains("relay.example.com"), "{text}");
+        assert!(text.contains("token"), "{text}");
+        assert!(!text.contains("super-secret-token"), "{text}");
+    }
+
+    #[test]
+    fn mesh_config_debug_redacts_relay_token() {
+        let config = MeshConfig {
+            relay_mode: RelaySettings {
+                auth_token: Some("super-secret-token".into()),
+                ..custom(&["https://relay.example.com"])
+            }
+            .to_relay_mode_with_env_token(None)
+            .unwrap(),
+            ..MeshConfig::default()
+        };
+        let dbg = format!("{config:?} {config:#?}");
         assert!(!dbg.contains("super-secret-token"), "{dbg}");
         assert!(dbg.contains("relay.example.com"), "{dbg}");
     }

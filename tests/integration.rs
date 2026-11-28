@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use iroh::{EndpointAddr, RelayMode, TransportAddr};
 use iroh_tickets::endpoint::EndpointTicket;
 use mesh_node::crypto::Keypair;
+use mesh_node::config::AddressLookupMode;
 use mesh_node::{MeshConfig, MeshEvent, MeshNode, NodeId};
 use tokio::time::sleep;
 
@@ -14,6 +15,8 @@ fn test_config() -> MeshConfig {
     MeshConfig {
         bind_addr: Some("127.0.0.1:0".parse().unwrap()),
         relay_mode: RelayMode::Disabled,
+        address_lookup: AddressLookupMode::None,
+        relay_ca_tls: None,
         // Bootstrap purely via seeds; disable mDNS so parallel tests on one
         // machine don't cross-discover each other's nodes.
         enable_mdns: false,

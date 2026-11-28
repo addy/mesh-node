@@ -18,6 +18,7 @@ tokio-util = { version = "0.7", features = ["codec"] }
 futures = "0.3"
 tokio-stream = "0.1"
 anyhow = "1"
+url = "2"                         # pkarr relay URLs for custom address lookup
 
 # ── Iroh QUIC P2P transport (replaces the raw-TCP transport + Tailscale) ──
 iroh = "1.0"                      # QUIC + relay + n0 DNS/pkarr discovery (all in default features)
@@ -35,6 +36,13 @@ color-eyre = "0.6"
 toml = "0.8"
 dirs = "6"
 stateright = { version = "0.31", optional = true }
+
+[dev-dependencies]
+# In-process relay + pkarr test servers for tests/relay.rs. Note: iroh's
+# `test-utils` also switches presets/n0_dns() to n0 *staging* infra in test
+# builds; production builds don't see dev-dependency features.
+iroh = { version = "1.0", features = ["test-utils"] }
+iroh-relay = { version = "1.0", features = ["server", "test-utils"] }
 
 [features]
 model-check = ["stateright"]
