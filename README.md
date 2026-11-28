@@ -48,8 +48,9 @@ On first launch, the app:
 1. **Generates a keypair** — saved to `~/.config/mesh-chat/identity.key` (reused on every future launch)
 2. **Asks for a nickname** — e.g. `alice`
 3. **Asks for a seed peer** — Alice presses Enter (no seed — she's starting the network)
-4. **Saves config** to `~/.config/mesh-chat/config.toml`
-5. **Starts the mesh node** and enters the chat view
+4. **Asks for a relay URL** — Enter keeps n0's public relays; if a URL is given it then asks for the relay token (input masked, Enter = none). See [Custom relay](#custom-relay)
+5. **Saves config** to `~/.config/mesh-chat/config.toml`
+6. **Starts the mesh node** and enters the chat view
 
 Alice sees her identity:
 ```
@@ -138,7 +139,7 @@ iroh hole-punches a direct QUIC connection between the peers, falling back to n0
 
 ### Any routable network
 
-With relays enabled (the default, `RelayMode::Default`), even NAT'd peers connect — iroh resolves the NodeId to a network path and traverses NATs automatically. With relays disabled (`RelayMode::Disabled`), connectivity is LAN/direct-only.
+With relays enabled (the default, `RelayMode::Default`), even NAT'd peers connect — iroh resolves the NodeId to a network path and traverses NATs automatically. With relays disabled (`RelayMode::Disabled`), connectivity is LAN/direct-only. You can also run your own relay (optionally token-gated) and DNS server — see [Custom relay](#custom-relay).
 
 ---
 
@@ -161,7 +162,7 @@ The revocation propagates to all nodes via Scuttlebutt. The revoked key is perma
 | File | Purpose |
 |------|---------|
 | `~/.config/mesh-chat/identity.key` | 32-byte Ed25519 seed (binary). Your identity. **Back this up.** |
-| `~/.config/mesh-chat/config.toml` | Nickname, seed peers, network settings |
+| `~/.config/mesh-chat/config.toml` | Nickname, seed peers, network settings (may hold the relay token; saved `0600` on Unix) |
 
 ### config.toml
 
@@ -176,6 +177,21 @@ seed_peers = [
 
 `seed_peers` accepts node tickets (`endpoint…` strings) or bare NodeIds (hex/base32). There is no `port`, `discovery_port`, or `bind_addr` key anymore.
 
+Optional `[relay]` and `[discovery]` tables (every key optional; a config without them uses n0's relays + DNS and mDNS):
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `relay.mode` | `"default"` | `"default"` (n0 public relays), `"disabled"` (LAN/direct only), `"custom"` (`relay.urls`) |
+| `relay.urls` | `[]` | Relay URLs for `custom` (at least one; a bad URL is an error, never a silent fallback) |
+| `relay.auth_token` | none | Bearer token sent to the custom relays; env `MESH_RELAY_TOKEN` overrides it |
+| `relay.quic_port` | `7842` | UDP port of the relays' QUIC address discovery (QAD) |
+| `discovery.mode` | `"n0"` | Address lookup: `"n0"` (n0 DNS/pkarr), `"custom"` (your iroh-dns-server), `"none"` |
+| `discovery.pkarr_relay` | none | Pkarr relay URL for `custom`, e.g. `https://dns.example.com/pkarr` (publish + HTTP resolve; required) |
+| `discovery.dns_origin` | none | Also resolve via DNS under this origin domain (needs NS delegation; optional) |
+| `discovery.mdns` | `true` | mDNS LAN auto-discovery |
+
+If config.toml fails to parse, the TUI shows the error (line number + reason, never the token) and leaves the file untouched instead of re-running setup.
+
 You can add more seed peers here after initial setup — they'll be used on the next launch.
 
 ### MeshConfig (library)
@@ -183,7 +199,9 @@ You can add more seed peers here after initial setup — they'll be used on the 
 | Field | Default | Description |
 |-------|---------|-------------|
 | `bind_addr` | `None` | Optional fixed UDP port to pin (`None` = ephemeral) |
-| `relay_mode` | `RelayMode::Default` | Relay servers for WAN/NAT traversal (`Disabled` = LAN/direct-only) |
+| `relay_mode` | `RelayMode::Default` | Relay servers for WAN/NAT traversal (`Disabled` = LAN/direct-only, `Custom(RelayMap)` = your relays; build it with `netcfg::RelaySettings::to_relay_mode`) |
+| `address_lookup` | `AddressLookupMode::N0` | NodeId → address lookup: `N0` (n0 DNS/pkarr), `Custom { pkarr_relay, dns_origin }`, `None`. Independent of `relay_mode` |
+| `relay_ca_tls` | `None` | TLS roots for relays / pkarr (`None` = embedded web PKI roots; tests use a self-signed relay) |
 | `enable_mdns` | `true` | mDNS LAN auto-discovery |
 | `seed_peers` | `[]` | Bootstrap peers (`Vec<EndpointTicket>`) |
 | `min_degree` | `2` | Minimum connections per node |
@@ -199,6 +217,69 @@ You can add more seed peers here after initial setup — they'll be used on the 
 | `recovery_base_delay` | `500ms` | Base delay for exponential backoff recovery |
 | `connect_timeout` | `10s` | Outbound connect timeout |
 | `startup_readiness_timeout` | `8s` | Endpoint startup readiness timeout |
+
+---
+
+## Custom relay
+
+By default nodes use n0's public relays and n0's DNS/pkarr address lookup. You can point a mesh at your own [iroh-relay](https://github.com/n0-computer/iroh/tree/main/iroh-relay), optionally gated by a shared token, and optionally at a self-hosted iroh-dns-server. Relay and address lookup are configured independently.
+
+**config.toml** (TUI):
+
+```toml
+[relay]
+mode = "custom"                   # default | disabled | custom
+urls = ["https://relay.example.com"]
+auth_token = "…"                  # optional; env MESH_RELAY_TOKEN overrides
+quic_port = 7842                  # optional (QUIC address discovery)
+
+[discovery]
+mode = "n0"                       # n0 | custom | none
+# pkarr_relay = "https://dns.example.com/pkarr"   # required for custom
+# dns_origin = "dns.example.com"                  # optional, needs NS delegation
+mdns = true
+```
+
+**CLI** (`mesh-node` and `mesh-chat` take the same flags):
+
+```sh
+export MESH_RELAY_TOKEN='…'        # the token is never a flag (argv is visible in ps)
+mesh-chat --nick alice --relay https://relay.example.com
+mesh-node --identity-file /var/lib/mesh-node/identity.key \
+          --relay https://relay.example.com --relay-quic-port 7842 \
+          --discovery custom --pkarr-relay https://dns.example.com/pkarr --dns-origin dns.example.com
+```
+
+| Flag | Meaning |
+|------|---------|
+| `--relay <URL>` | Use this relay (repeatable; implies custom relay mode) |
+| `--no-relay` | Disable relays (conflicts with `--relay`) |
+| `--relay-quic-port <PORT>` | QAD port of the custom relays (default 7842; needs `--relay`) |
+| `--discovery <n0\|custom\|none>` | Address lookup (default `n0`) |
+| `--pkarr-relay <URL>` | Pkarr relay for `--discovery custom` |
+| `--dns-origin <DOMAIN>` | DNS origin for `--discovery custom` (optional) |
+| `--no-mdns` | Disable mDNS LAN discovery |
+| `--identity-file <PATH>` | `mesh-node` only: read the 32-byte identity seed, or create one if missing (stable NodeId/ticket, e.g. for a bootstrap node; conflicts with `--keypair-seed`) |
+
+Both binaries print the node's home relay next to its ticket at startup; the TUI shows it in the status bar and in the identity popup (Ctrl+E). Invalid relay/discovery settings are an error at startup, never a silent fallback to n0.
+
+**Tickets don't carry tokens.** A ticket includes the peer's home relay URL. When a node dials that URL and the relay is *not* in its own relay map, iroh opens a connection to it with no token: `start_active_relay` (iroh `socket/transports/relay/actor.rs`) looks the token up only in the node's own relay map. A token-gated relay refuses that connection, so the relay path fails, and only a direct path can still work. In practice, every node in a mesh that uses a gated relay must configure that relay and its token. `tests/relay.rs` covers this case, plus a control case showing that the same cross-relay dial works against an open relay.
+
+**Server side** — a minimal `iroh-relay` config (`iroh-relay --config-path relay.toml`) with token access and QAD:
+
+```toml
+enable_relay = true
+http_bind_addr = "[::]:80"
+enable_quic_addr_discovery = true      # UDP 7842 by default
+access.shared_token = ["change-me"]    # or env IROH_RELAY_ACCESS_TOKEN (overrides the list)
+
+[tls]
+cert_mode = "LetsEncrypt"
+hostname = "relay.example.com"
+contact = "admin@example.com"
+```
+
+Open TCP 80/443 and UDP 7842. Clients then use `--relay https://relay.example.com` with `MESH_RELAY_TOKEN=change-me`.
 
 ---
 
@@ -239,6 +320,9 @@ mesh-chat --nick alice --port 9000
 
 # With persistent identity
 mesh-chat --nick alice --keypair-seed $(cat ~/.config/mesh-chat/identity.key | xxd -p -c 64)
+
+# Through your own relay (token from the environment only)
+MESH_RELAY_TOKEN='…' mesh-chat --nick alice --relay https://relay.example.com
 
 # Invite-only mode, relaxed WAN timing
 mesh-chat --nick alice --invite-only --wan
@@ -346,16 +430,21 @@ cargo test --lib
 # Integration tests (multi-node bootstrap, broadcast, encrypted chat, invitations, history sync)
 cargo test --test integration
 
+# Custom relay tests (in-process token-gated relay + pkarr server)
+cargo test --test relay
+
 # All tests
 cargo test
 ```
 
-Integration tests are hermetic (relays + mDNS disabled, seed-based bootstrap on loopback) and run in parallel — no special flags needed. iroh requires Rust 1.91+.
+Integration tests are hermetic (relays + mDNS + address lookup disabled, seed-based bootstrap on loopback) and run in parallel — no special flags needed. The relay tests run iroh's in-process test relay / pkarr servers (dev-dependency feature `iroh/test-utils`, which in test builds also points n0 presets at n0 *staging*; production builds are unaffected). iroh requires Rust 1.91+.
 
 ### Test coverage
 
 - 62 unit tests: crypto roundtrips, sign/verify, invitation create/verify/tamper, Scuttlebutt anti-entropy, phi accrual detector, Plumtree state machine, protocol codec, message routing
 - 13 integration tests: single node lifecycle, two-node bootstrap (seed ticket), three-node cluster formation, Plumtree broadcast delivery, graceful leave, encrypted broadcast chat, direct message delivery, invitation accept/reject, history sync on join
+- 5 relay tests: right token → two nodes connect via a relay-only ticket and chat; wrong token → refused; ticket relay outside the node's own map gets no token → refused (and the open-relay control connects); custom address lookup publishes to a local pkarr server
+- netcfg unit tests: seed parsing, relay/discovery settings → iroh config (errors, env token override, QAD port), TOML round-trips, CLI flags, identity file, token redaction in Debug; TUI tests: old-format config.toml, parse errors without secrets, setup wizard relay steps
 
 ---
 
@@ -367,7 +456,8 @@ mesh-node/
 ├── src/
 │   ├── lib.rs                      # Public API re-exports
 │   ├── main.rs                     # mesh-node CLI binary
-│   ├── config.rs                   # MeshConfig
+│   ├── config.rs                   # MeshConfig, AddressLookupMode
+│   ├── netcfg.rs                   # Seed parsing, RelaySettings / DiscoverySettings, shared CLI flags, identity file
 │   ├── node.rs                     # MeshNode orchestrator
 │   ├── identity.rs                 # NodeId (= iroh EndpointId), NodeInfo { id }
 │   ├── event.rs                    # MeshEvent enum
@@ -406,7 +496,8 @@ mesh-node/
 │               ├── setup.rs        # First-run wizard
 │               └── popup.rs        # Invite, members, help, identity
 └── tests/
-    └── integration.rs              # Multi-node integration tests
+    ├── integration.rs              # Multi-node integration tests
+    └── relay.rs                    # Custom relay / token / pkarr tests (in-process servers)
 ```
 
 ---
