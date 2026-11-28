@@ -114,6 +114,8 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled(" members ", theme::dim()),
         Span::styled("^H", Style::new().fg(theme::FG).bold()),
         Span::styled(" help ", theme::dim()),
+        Span::styled(" | relay: ", theme::dim()),
+        Span::styled(&app.relay_label, Style::new().fg(theme::FG)),
     ];
 
     if let Some((ref msg, _)) = app.status {

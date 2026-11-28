@@ -7,7 +7,8 @@ use mesh_node::crypto;
 use mesh_node::event::MeshEvent;
 use mesh_node::identity::NodeId;
 use mesh_node::membership::actor::MemberInfo;
-use mesh_node::netcfg::parse_seed;
+use mesh_node::netcfg::{self, describe_home_relay, parse_seed, RelayChoice, RelaySettings};
+use iroh::RelayMode;
 use mesh_node::{MeshConfig, MeshNode};
 use ratatui::DefaultTerminal;
 use tokio::sync::broadcast;
@@ -56,6 +57,8 @@ pub struct App {
     pub screen: Screen,
     pub setup_step: u8,
     pub setup_input: String,
+    /// Validation error shown under the current setup step.
+    pub setup_error: Option<String>,
 
     pub keypair_seed: [u8; 32],
     pub our_pub_key: [u8; 32],
@@ -76,6 +79,9 @@ pub struct App {
 
     pub status: Option<(String, Instant)>,
     pub connection_count: usize,
+    /// Active home relay, or "n0 default" / "disabled" / "custom: … (not connected)".
+    pub relay_label: String,
+    relay_mode: Option<RelayMode>,
 
     pub config: ChatConfig,
     pub pending_actions: Vec<Action>,
@@ -91,6 +97,7 @@ impl App {
             screen: Screen::Setup,
             setup_step: 0,
             setup_input: String::new(),
+            setup_error: None,
             keypair_seed: [0u8; 32],
             our_pub_key: [0u8; 32],
             our_nick: String::new(),
@@ -105,6 +112,8 @@ impl App {
             popup_input: String::new(),
             status: None,
             connection_count: 0,
+            relay_label: "starting…".into(),
+            relay_mode: None,
             config: ChatConfig::default(),
             pending_actions: Vec::new(),
             seen_nodes: std::collections::HashSet::new(),
@@ -118,13 +127,25 @@ impl App {
         let kp = crypto::Keypair::from_seed(self.keypair_seed);
         self.our_pub_key = kp.pub_key_bytes();
 
-        // Load config or enter setup
-        if let Some(cfg) = config::load_config() {
-            self.our_nick = cfg.nick.clone();
-            self.config = cfg;
-            self.screen = Screen::Chat;
-        } else {
-            self.screen = Screen::Setup;
+        // Load config or enter setup. An invalid config.toml is reported on
+        // screen and left untouched (never fall through to setup, which would
+        // overwrite it).
+        let mut start_now = false;
+        match config::load_config() {
+            Ok(Some(cfg)) => {
+                self.our_nick = cfg.nick.clone();
+                self.config = cfg;
+                self.screen = Screen::Chat;
+                start_now = true;
+            }
+            Ok(None) => self.screen = Screen::Setup,
+            Err(e) => {
+                self.screen = Screen::Chat;
+                self.relay_label = "config error".into();
+                self.popup = Some(Popup::Error(format!(
+                    "Invalid config ({e}). The file was not changed; fix it and restart."
+                )));
+            }
         }
 
         // Load persisted chat history from disk
@@ -142,11 +163,11 @@ impl App {
 
         // If we have config, start node immediately
         let mut mesh_rx: Option<broadcast::Receiver<MeshEvent>> = None;
-        if self.screen == Screen::Chat {
+        if start_now {
             match self.start_node().await {
                 Ok(rx) => mesh_rx = Some(rx),
                 Err(e) => {
-                    self.set_status(format!("Start failed: {e}"));
+                    self.popup = Some(Popup::Error(format!("Start failed: {e}")));
                 }
             }
         }
@@ -232,7 +253,7 @@ impl App {
             (base.max_discovery_retries, base.recovery_base_delay)
         };
 
-        let config = MeshConfig {
+        let mut config = MeshConfig {
             bind_addr: None,
             seed_peers,
             keypair_seed: Some(self.keypair_seed),
@@ -241,6 +262,10 @@ impl App {
             recovery_base_delay: base_delay,
             ..base
         };
+        netcfg::apply_settings(&mut config, &self.config.relay, &self.config.discovery)
+            .map_err(|e| color_eyre::eyre::eyre!("{e} (check [relay] / [discovery] in config.toml)"))?;
+        let relay_mode = config.relay_mode.clone();
+        self.relay_label = describe_home_relay(None, &relay_mode);
 
         let node = MeshNode::start(config)
             .await
@@ -273,6 +298,8 @@ impl App {
             let _ = node.load_chat_history(persisted).await;
         }
 
+        self.relay_label = describe_home_relay(node.home_relay().as_ref(), &relay_mode);
+        self.relay_mode = Some(relay_mode);
         let rx = node.subscribe();
         self.node = Some(node);
         self.set_status("Connected to mesh".into());
@@ -325,6 +352,9 @@ impl App {
                 if let Some(node) = &self.node {
                     self.members = node.members().await;
                     self.connection_count = node.connections().await.len();
+                    if let Some(mode) = &self.relay_mode {
+                        self.relay_label = describe_home_relay(node.home_relay().as_ref(), mode);
+                    }
                 }
             }
             Action::SyncHistory(peer_id) => {
@@ -411,7 +441,8 @@ impl App {
                     &self.our_pub_key,
                     self.setup_step,
                     &self.setup_input,
-                    self.setup_input.len(),
+                    self.setup_input.chars().count(),
+                    self.setup_error.as_deref(),
                 );
             }
             Screen::Chat => {
@@ -448,24 +479,67 @@ impl App {
         }
     }
 
+/// Apply one submitted setup line. Returns `true` when setup is complete.
+    /// Steps: 0 nick, 1 seed peer, 2 relay URL (empty = n0 relays), 3 relay token.
+    fn setup_submit(&mut self, val: String) -> bool {
+        self.setup_error = None;
+        match self.setup_step {
+            0 => {
+                if val.is_empty() {
+                    return false;
+                }
+                self.our_nick = val;
+                self.setup_step = 1;
+                false
+            }
+            1 => {
+                if !val.is_empty() {
+                    self.config.seed_peers.push(val);
+                }
+                self.setup_step = 2;
+                false
+            }
+            2 => {
+                if val.is_empty() {
+                    return true; // n0 public relays
+                }
+                let relay = RelaySettings {
+                    mode: RelayChoice::Custom,
+                    urls: vec![val],
+                    ..Default::default()
+                };
+                if let Err(e) = relay.to_relay_mode_with_env_token(None) {
+                    self.setup_error = Some(e.to_string());
+                    return false;
+                }
+                self.config.relay = relay;
+                self.setup_step = 3;
+                false
+            }
+            _ => {
+                if !val.is_empty() {
+                    self.config.relay.auth_token = Some(val);
+                }
+                true
+            }
+        }
+    }
+
     fn handle_setup_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Enter => {
                 let val = self.setup_input.trim().to_string();
-                if self.setup_step == 0 {
-                    if val.is_empty() {
-                        return;
-                    }
-                    self.our_nick = val;
+                let step = self.setup_step;
+                let done = self.setup_submit(val);
+                if self.setup_step != step || done {
                     self.setup_input.clear();
-                    self.setup_step = 1;
-                } else {
-                    if !val.is_empty() {
-                        self.config.seed_peers.push(val);
-                    }
+                }
+                if done {
                     self.config.nick = self.our_nick.clone();
-                    config::save_config(&self.config).expect("failed to save config");
-                    self.setup_step = 255; // signal transition
+                    match config::save_config(&self.config) {
+                        Ok(()) => self.setup_step = 255, // signal transition
+                        Err(e) => self.setup_error = Some(format!("Could not save config: {e}")),
+                    }
                 }
             }
             KeyCode::Backspace => {
@@ -731,4 +805,68 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn submit_all(app: &mut App, lines: &[&str]) -> bool {
+        let mut done = false;
+        for line in lines {
+            assert!(!done, "setup finished before all lines were submitted");
+            done = app.setup_submit(line.to_string());
+        }
+        done
+    }
+
+    #[test]
+    fn setup_without_relay_keeps_n0_default() {
+        let mut app = App::new();
+        assert!(submit_all(&mut app, &["alice", "", ""]));
+        assert_eq!(app.our_nick, "alice");
+        assert!(app.config.seed_peers.is_empty());
+        assert_eq!(app.config.relay, RelaySettings::default());
+    }
+
+    #[test]
+    fn setup_with_relay_and_token() {
+        let mut app = App::new();
+        assert!(submit_all(
+            &mut app,
+            &["alice", "endpointseed", "https://relay.example.com", "tok"]
+        ));
+        assert_eq!(app.config.seed_peers, vec!["endpointseed".to_string()]);
+        assert_eq!(app.config.relay.mode, RelayChoice::Custom);
+        assert_eq!(app.config.relay.urls, vec!["https://relay.example.com".to_string()]);
+        assert_eq!(app.config.relay.auth_token.as_deref(), Some("tok"));
+    }
+
+    #[test]
+    fn setup_with_relay_and_no_token() {
+        let mut app = App::new();
+        assert!(submit_all(&mut app, &["alice", "", "https://relay.example.com", ""]));
+        assert_eq!(app.config.relay.mode, RelayChoice::Custom);
+        assert_eq!(app.config.relay.auth_token, None);
+    }
+
+    #[test]
+    fn setup_rejects_bad_relay_url_and_stays_on_step() {
+        let mut app = App::new();
+        assert!(!submit_all(&mut app, &["alice", "", "not a url"]));
+        assert_eq!(app.setup_step, 2);
+        assert!(app.setup_error.is_some());
+        assert_eq!(app.config.relay, RelaySettings::default());
+        // A valid URL then proceeds to the token step and clears the error.
+        assert!(!app.setup_submit("https://relay.example.com".into()));
+        assert_eq!(app.setup_step, 3);
+        assert!(app.setup_error.is_none());
+    }
+
+    #[test]
+    fn setup_requires_nick() {
+        let mut app = App::new();
+        assert!(!app.setup_submit("  ".trim().to_string()));
+        assert_eq!(app.setup_step, 0);
+    }
 }

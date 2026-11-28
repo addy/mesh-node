@@ -4,7 +4,25 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use super::theme;
 
-pub fn render(frame: &mut Frame, pub_key: &[u8; 32], step: u8, input: &str, cursor: usize) {
+/// What the input line shows: the relay token step is masked.
+pub fn display_input(step: u8, input: &str) -> String {
+    if step == 3 {
+        "•".repeat(input.chars().count())
+    } else {
+        input.to_string()
+    }
+}
+
+pub fn render(
+    frame: &mut Frame,
+    pub_key: &[u8; 32],
+    step: u8,
+    input: &str,
+    cursor: usize,
+    error: Option<&str>,
+) {
+    let shown = display_input(step, input);
+    let input = shown.as_str();
     // Dim background
     frame.render_widget(
         Paragraph::new("").style(Style::new().bg(theme::BG)),
@@ -47,6 +65,34 @@ pub fn render(frame: &mut Frame, pub_key: &[u8; 32], step: u8, input: &str, curs
                 Style::new().fg(theme::DIM),
             )),
         ]
+    } else if step == 2 || step == 3 {
+        let (prompt, hint) = if step == 2 {
+            (
+                " Relay URL (Enter = n0 public relays):",
+                " e.g. https://relay.example.com",
+            )
+        } else {
+            (
+                " Relay token (Enter = none):",
+                " env MESH_RELAY_TOKEN overrides it",
+            )
+        };
+        vec![
+            Line::from(""),
+            Line::from(Span::styled(prompt, Style::new().fg(theme::FG))),
+            Line::from(""),
+            Line::from(Span::styled(hint, Style::new().fg(theme::DIM))),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled(" > ", theme::accent()),
+                Span::raw(input),
+            ]),
+            Line::from(""),
+            Line::from(Span::styled(
+                " [Enter] to continue",
+                Style::new().fg(theme::DIM),
+            )),
+        ]
     } else {
         vec![
             Line::from(""),
@@ -72,6 +118,12 @@ pub fn render(frame: &mut Frame, pub_key: &[u8; 32], step: u8, input: &str, curs
         ]
     };
 
+    let mut text = text;
+    if let Some(err) = error {
+        text.push(Line::from(""));
+        text.push(Line::from(Span::styled(format!(" {err}"), Style::new().fg(theme::ERROR))));
+    }
+
     let block = Block::bordered()
         .title(" mesh-chat ")
         .title_alignment(Alignment::Center)
@@ -88,5 +140,16 @@ pub fn render(frame: &mut Frame, pub_key: &[u8; 32], step: u8, input: &str, curs
     let cursor_x = area.x + 4 + cursor as u16;
     if cursor_x < area.right() && cursor_y < area.bottom() {
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_input;
+
+    #[test]
+    fn token_step_is_masked() {
+        assert_eq!(display_input(3, "s3cret"), "••••••");
+        assert_eq!(display_input(2, "https://r.example.com"), "https://r.example.com");
     }
 }

@@ -151,7 +151,7 @@ fn render_help(frame: &mut Frame) {
 }
 
 fn render_identity(frame: &mut Frame, app: &App) {
-    let area = super::centered_rect(52, 10, frame.area());
+    let area = super::centered_rect(52, 11, frame.area());
     frame.render_widget(Clear, area);
 
     let block = Block::bordered()
@@ -175,6 +175,10 @@ fn render_identity(frame: &mut Frame, app: &App) {
             Span::styled("          ", theme::dim()),
             Span::styled(&hex[32..], Style::new().fg(theme::FG)),
         ]),
+        Line::from(vec![
+            Span::styled(" Relay:   ", theme::dim()),
+            Span::styled(&app.relay_label, Style::new().fg(theme::FG)),
+        ]),
         Line::from(""),
         Line::from(Span::styled(
             " Share your pub key for others to invite you.",
@@ -189,7 +193,10 @@ fn render_identity(frame: &mut Frame, app: &App) {
 
 fn render_message(frame: &mut Frame, msg: &str, color: Color) {
     let w = (msg.len() as u16 + 6).min(frame.area().width.saturating_sub(4)).max(30);
-    let area = super::centered_rect(w, 5, frame.area());
+    // Long messages (e.g. config errors) wrap instead of being cut off.
+    let text_w = w.saturating_sub(3).max(1) as usize;
+    let rows = msg.chars().count().div_ceil(text_w) as u16;
+    let area = super::centered_rect(w, rows + 4, frame.area());
     frame.render_widget(Clear, area);
 
     let block = Block::bordered().border_style(Style::new().fg(color));
@@ -199,5 +206,5 @@ fn render_message(frame: &mut Frame, msg: &str, color: Color) {
         Line::from(""),
     ];
 
-    frame.render_widget(Paragraph::new(text).block(block), area);
+    frame.render_widget(Paragraph::new(text).block(block).wrap(Wrap { trim: false }), area);
 }
