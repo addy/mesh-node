@@ -183,7 +183,7 @@ Optional `[relay]` and `[discovery]` tables (every key optional; a config withou
 |-----|---------|-------------|
 | `relay.mode` | `"default"` | `"default"` (n0 public relays), `"disabled"` (LAN/direct only), `"custom"` (`relay.urls`) |
 | `relay.urls` | `[]` | Relay URLs for `custom` (at least one; a bad URL is an error, never a silent fallback) |
-| `relay.auth_token` | none | Bearer token sent to the custom relays; env `MESH_RELAY_TOKEN` overrides it |
+| `relay.auth_token` | none | Bearer token sent to the custom relays; env `MESH_RELAY_TOKEN` overrides it (both are trimmed; blank = unset) |
 | `relay.quic_port` | `7842` | UDP port of the relays' QUIC address discovery (QAD) |
 | `discovery.mode` | `"n0"` | Address lookup: `"n0"` (n0 DNS/pkarr), `"custom"` (your iroh-dns-server), `"none"` |
 | `discovery.pkarr_relay` | none | Pkarr relay URL for `custom`, e.g. `https://dns.example.com/pkarr` (publish + HTTP resolve; required) |

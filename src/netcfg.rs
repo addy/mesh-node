@@ -11,8 +11,8 @@ use crate::config::{AddressLookupMode, MeshConfig};
 use crate::error::{MeshError, Result};
 use crate::identity::NodeId;
 
-/// Environment variable holding the relay access token. When set and non-empty
-/// it overrides `RelaySettings::auth_token`. The CLIs read the token only from
+/// Environment variable holding the relay access token. When set and not empty
+/// or whitespace (surrounding whitespace is trimmed, as for `auth_token`) it overrides `RelaySettings::auth_token`. The CLIs read the token only from
 /// here (never from argv, which is visible in `ps`).
 pub const RELAY_TOKEN_ENV: &str = "MESH_RELAY_TOKEN";
 
@@ -56,7 +56,7 @@ pub struct RelaySettings {
 
 impl RelaySettings {
     /// Build the iroh [`RelayMode`]. The token comes from `MESH_RELAY_TOKEN` when
-    /// that is set and non-empty, else from `auth_token`.
+    /// that is set and not blank, else from `auth_token`; both are trimmed.
     pub fn to_relay_mode(&self) -> Result<RelayMode> {
         let env = std::env::var(RELAY_TOKEN_ENV).ok();
         self.to_relay_mode_with_env_token(env.as_deref())
@@ -91,9 +91,12 @@ impl RelaySettings {
                     configs.push(config);
                 }
                 let map: RelayMap = configs.into_iter().collect();
+                // Trim: a token read from a file often keeps its trailing newline
+                // (e.g. PowerShell `Get-Content -Raw`), which the relay rejects.
+                // Whitespace-only counts as unset.
                 let token = env_token
-                    .filter(|t| !t.is_empty())
-                    .or(self.auth_token.as_deref().filter(|t| !t.is_empty()));
+                    .and_then(non_blank)
+                    .or(self.auth_token.as_deref().and_then(non_blank));
                 Ok(RelayMode::Custom(match token {
                     Some(token) => map.with_auth_token(token),
                     None => map,
@@ -101,6 +104,11 @@ impl RelaySettings {
             }
         }
     }
+}
+
+/// `t` trimmed, or `None` if that leaves nothing.
+fn non_blank(t: &str) -> Option<&str> {
+    Some(t.trim()).filter(|t| !t.is_empty())
 }
 
 impl std::fmt::Debug for RelaySettings {
@@ -428,6 +436,27 @@ mod tests {
         // An empty env var does not count as set.
         let relays = relays_of(s.to_relay_mode_with_env_token(Some("")).unwrap());
         assert_eq!(relays[0].auth_token.as_deref(), Some("cfg-token"));
+    }
+
+    #[test]
+    fn relay_tokens_are_trimmed() {
+        // e.g. `$env:MESH_RELAY_TOKEN = Get-Content -Raw token` keeps the newline.
+        let s = RelaySettings { auth_token: Some(" cfg-token\n".into()), ..custom(&["https://relay.example.com"]) };
+        let relays = relays_of(s.to_relay_mode_with_env_token(Some("env-token\r\n")).unwrap());
+        assert_eq!(relays[0].auth_token.as_deref(), Some("env-token"));
+        let relays = relays_of(s.to_relay_mode_with_env_token(None).unwrap());
+        assert_eq!(relays[0].auth_token.as_deref(), Some("cfg-token"));
+    }
+
+    #[test]
+    fn relay_whitespace_only_tokens_are_unset() {
+        let s = RelaySettings { auth_token: Some("cfg-token".into()), ..custom(&["https://relay.example.com"]) };
+        let relays = relays_of(s.to_relay_mode_with_env_token(Some(" \n")).unwrap());
+        assert_eq!(relays[0].auth_token.as_deref(), Some("cfg-token"));
+
+        let s = RelaySettings { auth_token: Some("\t\n".into()), ..custom(&["https://relay.example.com"]) };
+        let relays = relays_of(s.to_relay_mode_with_env_token(Some("\r\n")).unwrap());
+        assert_eq!(relays[0].auth_token, None);
     }
 
     #[test]
