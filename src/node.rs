@@ -301,7 +301,7 @@ impl MeshNode {
     pub async fn invite(&self, invitee_pub_key: [u8; 32]) -> Result<()> {
         let inv = invitation::create_invitation(&self.keypair, invitee_pub_key);
         let key = invitation::scuttlebutt_key(&invitee_pub_key);
-        let value = bincode::serialize(&inv).map_err(|e| crate::error::MeshError::Codec(e))?;
+        let value = bincode::serialize(&inv).map_err(crate::error::MeshError::Codec)?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
         self.membership_query_tx
@@ -323,7 +323,7 @@ impl MeshNode {
         let rev = invitation::create_revocation(&self.keypair, revoked_pub_key);
         let key = invitation::scuttlebutt_revoke_key(&revoked_pub_key);
         let value =
-            bincode::serialize(&rev).map_err(|e| crate::error::MeshError::Codec(e))?;
+            bincode::serialize(&rev).map_err(crate::error::MeshError::Codec)?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
         self.membership_query_tx

@@ -62,7 +62,7 @@ impl TopologyGraph {
     }
 
     pub fn has_edge(&self, a: &NodeId, b: &NodeId) -> bool {
-        self.edges.get(a).map_or(false, |s| s.contains(b))
+        self.edges.get(a).is_some_and(|s| s.contains(b))
     }
 
     pub fn contains(&self, id: &NodeId) -> bool {

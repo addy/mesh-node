@@ -117,7 +117,7 @@ impl ScuttlebuttState {
             }
 
             let ns = self.entries.entry(*node).or_default();
-            let dominated = ns.get(key).map_or(true, |(_, v)| *version > *v);
+            let dominated = ns.get(key).is_none_or(|(_, v)| *version > *v);
             if dominated {
                 ns.insert(key.clone(), (value.clone(), *version));
                 if !changed.contains(node) {

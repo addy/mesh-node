@@ -92,7 +92,7 @@ impl PhiAccrualDetector {
     /// Returns `false` if phi is `None` (insufficient data — assume alive).
     pub fn is_dead(&self, node: &NodeId, now_ms: f64) -> bool {
         self.phi(node, now_ms)
-            .map_or(false, |phi| phi > self.threshold)
+            .is_some_and(|phi| phi > self.threshold)
     }
 
     /// Remove tracking state for a node.

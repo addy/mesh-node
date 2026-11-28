@@ -195,7 +195,7 @@ impl App {
             }
 
             // Drain pending actions
-            let actions: Vec<Action> = self.pending_actions.drain(..).collect();
+            let actions: Vec<Action> = std::mem::take(&mut self.pending_actions);
             for action in actions {
                 self.execute_action(action).await;
             }
