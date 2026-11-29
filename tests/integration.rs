@@ -2287,3 +2287,182 @@ async fn diagnostics_reports_sockets_direct_path_rtt_and_connected_seed() {
     node_b.shutdown().await.unwrap();
     node_a.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn dm_delivery_ack_emits_message_delivered_on_sender() {
+    let alice = MeshNode::start(test_config()).await.unwrap();
+    let bob = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&alice)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+
+    // Wait for mutual membership so Alice can wrap DEK for Bob.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let a_sees_b = alice.members().await.iter().any(|m| m.node_id == bob.id());
+        let b_sees_a = bob.members().await.iter().any(|m| m.node_id == alice.id());
+        if a_sees_b && b_sees_a {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Alice and Bob never discovered each other");
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let mut events_a = alice.subscribe();
+    let mut events_b = bob.subscribe();
+
+    let rec = alice
+        .send_direct_chat_with_record(bob.id(), b"ping with ack")
+        .await
+        .expect("send_direct_chat_with_record should succeed");
+
+    // Bob must receive the DM and Alice must receive MessageDelivered for rec.msg_id.
+    let mut bob_got_dm = false;
+    let mut alice_got_ack = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !(bob_got_dm && alice_got_ack) {
+        while let Ok(ev) = events_b.try_recv() {
+            if let MeshEvent::ChatMessageReceived {
+                msg_id, plaintext, ..
+            } = ev
+            {
+                if msg_id == rec.msg_id && plaintext == b"ping with ack" {
+                    bob_got_dm = true;
+                }
+            }
+        }
+        while let Ok(ev) = events_a.try_recv() {
+            if let MeshEvent::MessageDelivered { peer, msg_id } = ev {
+                if peer == bob.id() && msg_id == rec.msg_id {
+                    alice_got_ack = true;
+                }
+            }
+        }
+        sleep(Duration::from_millis(30)).await;
+    }
+
+    assert!(bob_got_dm, "Bob did not receive Alice's DM");
+    assert!(
+        alice_got_ack,
+        "Alice did not receive MeshEvent::MessageDelivered for DM"
+    );
+
+    bob.shutdown().await.unwrap();
+    alice.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn presence_status_propagates_via_scuttlebutt_and_rejects_oversized() {
+    let alice = MeshNode::start(test_config()).await.unwrap();
+    let bob = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&alice)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+
+    // Oversized status (>128 bytes) must be rejected cleanly with InvalidInput.
+    let too_long = "x".repeat(129);
+    assert!(matches!(
+        alice.set_status(&too_long).await,
+        Err(mesh_node::MeshError::InvalidInput(_))
+    ));
+
+    alice
+        .set_status("  away: lunch  ")
+        .await
+        .expect("set_status should succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut observed = None;
+    while Instant::now() < deadline {
+        if let Some(m) = bob
+            .members()
+            .await
+            .into_iter()
+            .find(|m| m.node_id == alice.id())
+        {
+            if m.status.as_deref() == Some("away: lunch") {
+                observed = m.status;
+                break;
+            }
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(
+        observed.as_deref(),
+        Some("away: lunch"),
+        "Bob must observe Alice's trimmed status via Scuttlebutt"
+    );
+
+    bob.shutdown().await.unwrap();
+    alice.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn typing_indicator_broadcasts_and_rate_limits_immediate_repeat() {
+    use mesh_node::chat::message::Channel;
+
+    let alice = MeshNode::start(test_config()).await.unwrap();
+    let bob = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&alice)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+
+    // Wait for direct connection so Plumtree broadcast tree is active.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !alice.connections().await.contains(&bob.id())
+        || !bob.connections().await.contains(&alice.id())
+    {
+        assert!(Instant::now() < deadline, "Alice and Bob never connected");
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let mut events_b = bob.subscribe();
+
+    // Send two immediate typing indicators on Broadcast; the 2nd must be rate-limited.
+    alice.send_typing(Channel::Broadcast).await.unwrap();
+    alice.send_typing(Channel::Broadcast).await.unwrap();
+
+    let mut typing_count = 0usize;
+    let first_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < first_deadline {
+        while let Ok(ev) = events_b.try_recv() {
+            if let MeshEvent::PeerTyping { peer, channel } = ev {
+                if peer == alice.id() && channel == Channel::Broadcast {
+                    typing_count += 1;
+                }
+            }
+        }
+        if typing_count >= 1 {
+            break;
+        }
+        sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(typing_count, 1, "Bob must receive Alice's typing indicator");
+
+    // Wait briefly to ensure no duplicate second typing event arrives from the immediate repeat.
+    sleep(Duration::from_millis(400)).await;
+    while let Ok(ev) = events_b.try_recv() {
+        if let MeshEvent::PeerTyping { peer, channel } = ev {
+            if peer == alice.id() && channel == Channel::Broadcast {
+                typing_count += 1;
+            }
+        }
+    }
+    assert_eq!(
+        typing_count, 1,
+        "Immediate second send_typing call must be rate-limited"
+    );
+
+    // Typing indicators must never enter chat history.
+    assert!(bob.chat_history(0).await.is_empty());
+
+    bob.shutdown().await.unwrap();
+    alice.shutdown().await.unwrap();
+}

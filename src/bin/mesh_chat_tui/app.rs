@@ -2435,11 +2435,13 @@ mod tests {
                 node_id: n1,
                 pub_key: pk1,
                 nick: Some("Alice".into()),
+                status: None,
             },
             MemberInfo {
                 node_id: n2,
                 pub_key: pk2,
                 nick: Some("alice".into()),
+                status: None,
             },
         ];
 

@@ -63,4 +63,14 @@ pub enum MeshEvent {
         timestamp_ms: u64,
         author_sig: [u8; 64],
     },
+    /// A direct chat message was decrypted and acknowledged by the recipient.
+    MessageDelivered {
+        peer: NodeId,
+        msg_id: [u8; 16],
+    },
+    /// A peer indicated they are actively typing in a channel (ephemeral).
+    PeerTyping {
+        peer: NodeId,
+        channel: Channel,
+    },
 }

@@ -488,16 +488,19 @@ mod tests {
                 node_id: bob_id,
                 pub_key: *bob_id.as_bytes(),
                 nick: Some("bob".into()),
+                status: None,
             },
             MemberInfo {
                 node_id: carol_id,
                 pub_key: *carol_id.as_bytes(),
                 nick: Some("carol".into()),
+                status: None,
             },
             MemberInfo {
                 node_id: dave_id,
                 pub_key: *dave_id.as_bytes(),
                 nick: Some("dave".into()),
+                status: None,
             },
         ];
 

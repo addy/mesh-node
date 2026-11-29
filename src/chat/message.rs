@@ -90,6 +90,14 @@ pub enum ChatWireMessage {
         has_more: bool,
         next_after_ms: u64,
     },
+    /// Best-effort point-to-point acknowledgment that a direct message was decrypted.
+    DeliveryAck {
+        msg_id: [u8; 16],
+    },
+    /// Ephemeral typing indicator (never persisted or gossiped via Scuttlebutt).
+    Typing {
+        channel: Channel,
+    },
 }
 
 /// Validate a `Channel::Room` name: non-empty, <= 64 UTF-8 bytes, no control chars or whitespace.

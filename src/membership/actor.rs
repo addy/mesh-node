@@ -28,6 +28,7 @@ pub struct MemberInfo {
     pub node_id: NodeId,
     pub pub_key: [u8; 32],
     pub nick: Option<String>,
+    pub status: Option<String>,
 }
 
 pub enum MembershipQuery {
@@ -599,10 +600,16 @@ impl MembershipActor {
                             .state
                             .get(&id, "nick")
                             .and_then(|(bytes, _)| String::from_utf8(bytes.to_vec()).ok());
+                        let status = self
+                            .state
+                            .get(&id, "status")
+                            .and_then(|(bytes, _)| String::from_utf8(bytes.to_vec()).ok())
+                            .filter(|s| !s.is_empty());
                         MemberInfo {
                             node_id: id,
                             pub_key: *id.as_bytes(),
                             nick,
+                            status,
                         }
                     })
                     .collect();

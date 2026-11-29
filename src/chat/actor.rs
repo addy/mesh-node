@@ -26,6 +26,12 @@ const MAX_SYNC_PEERS: usize = 512;
 pub const DEFAULT_SYNC_COOLDOWN: Duration = Duration::from_secs(1);
 /// Maximum pages automatically requested for a single `SyncFrom` session.
 const MAX_AUTO_SYNC_PAGES: u8 = 10;
+/// Outgoing per-channel cooldown for ephemeral typing indicators.
+const TYPING_TX_COOLDOWN: Duration = Duration::from_secs(3);
+/// Incoming per-peer cooldown for ephemeral typing indicators.
+const TYPING_RX_COOLDOWN: Duration = Duration::from_secs(2);
+/// Maximum entries tracked in typing rate-limit maps.
+const MAX_TYPING_ENTRIES: usize = 512;
 
 pub enum ChatCommand {
     SendBroadcast {
@@ -41,6 +47,9 @@ pub enum ChatCommand {
         recipient: NodeId,
         plaintext: Vec<u8>,
         reply: oneshot::Sender<Result<DecryptedChatMessage>>,
+    },
+    SendTyping {
+        channel: Channel,
     },
     GetHistory {
         after_ms: u64,
@@ -75,6 +84,8 @@ pub struct ChatActor {
     last_sync_request: HashMap<NodeId, Instant>,
     sync_cooldown: Duration,
     active_sync_pages: HashMap<NodeId, u8>,
+    last_typing_tx: HashMap<Channel, Instant>,
+    last_typing_rx: HashMap<NodeId, Instant>,
     cmd_rx: mpsc::Receiver<ChatCommand>,
     shutdown: CancellationToken,
 }
@@ -113,6 +124,8 @@ impl ChatActor {
             last_sync_request: HashMap::new(),
             sync_cooldown: DEFAULT_SYNC_COOLDOWN,
             active_sync_pages: HashMap::new(),
+            last_typing_tx: HashMap::new(),
+            last_typing_rx: HashMap::new(),
             cmd_rx,
             shutdown,
         }
@@ -171,6 +184,9 @@ impl ChatActor {
             } => {
                 let result = self.send_direct(recipient, plaintext).await;
                 let _ = reply.send(result);
+            }
+            ChatCommand::SendTyping { channel } => {
+                self.send_typing(channel).await;
             }
             ChatCommand::GetHistory { after_ms, reply } => {
                 let messages = self.history.after(after_ms).into_iter().cloned().collect();
@@ -409,6 +425,105 @@ impl ChatActor {
         Ok(record)
     }
 
+    async fn send_typing(&mut self, channel: Channel) {
+        if let Channel::Room(ref room) = channel {
+            if !validate_room_name(room) {
+                return;
+            }
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.last_typing_tx.get(&channel) {
+            if now.duration_since(*prev) < TYPING_TX_COOLDOWN {
+                return;
+            }
+        }
+        if self.last_typing_tx.len() >= MAX_TYPING_ENTRIES
+            && !self.last_typing_tx.contains_key(&channel)
+        {
+            self.last_typing_tx
+                .retain(|_, t| now.duration_since(*t) < TYPING_TX_COOLDOWN);
+            if self.last_typing_tx.len() >= MAX_TYPING_ENTRIES {
+                if let Some(oldest) = self
+                    .last_typing_tx
+                    .iter()
+                    .min_by_key(|(_, t)| **t)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.last_typing_tx.remove(&oldest);
+                }
+            }
+        }
+        self.last_typing_tx.insert(channel.clone(), now);
+
+        let Ok(payload) = encode_wire_payload(&ChatWireMessage::Typing {
+            channel: channel.clone(),
+        }) else {
+            return;
+        };
+
+        match channel {
+            Channel::Direct(recipient) => {
+                let (reply_tx, _) = oneshot::channel();
+                let _ = self
+                    .plumtree_cmd_tx
+                    .send(PlumtreeCommand::Send {
+                        target: recipient,
+                        payload,
+                        reply: reply_tx,
+                    })
+                    .await;
+            }
+            Channel::Broadcast | Channel::Room(_) => {
+                let (reply_tx, _) = oneshot::channel();
+                let _ = self
+                    .plumtree_cmd_tx
+                    .send(PlumtreeCommand::Broadcast {
+                        payload,
+                        reply: reply_tx,
+                    })
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_incoming_typing(&mut self, peer: NodeId, channel: Channel) {
+        if peer == self.our_node_id {
+            return;
+        }
+        if let Channel::Room(ref room) = channel {
+            if !validate_room_name(room) {
+                return;
+            }
+        }
+        if self.is_revoked(*peer.as_bytes()).await {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.last_typing_rx.get(&peer) {
+            if now.duration_since(*prev) < TYPING_RX_COOLDOWN {
+                return;
+            }
+        }
+        if self.last_typing_rx.len() >= MAX_TYPING_ENTRIES
+            && !self.last_typing_rx.contains_key(&peer)
+        {
+            self.last_typing_rx
+                .retain(|_, t| now.duration_since(*t) < TYPING_RX_COOLDOWN);
+            if self.last_typing_rx.len() >= MAX_TYPING_ENTRIES {
+                if let Some(oldest) = self
+                    .last_typing_rx
+                    .iter()
+                    .min_by_key(|(_, t)| **t)
+                    .map(|(k, _)| *k)
+                {
+                    self.last_typing_rx.remove(&oldest);
+                }
+            }
+        }
+        self.last_typing_rx.insert(peer, now);
+        let _ = self.event_tx.send(MeshEvent::PeerTyping { peer, channel });
+    }
+
     async fn sync_from(&mut self, peer: NodeId, after_ms: u64) -> Result<()> {
         if self.active_sync_pages.len() >= MAX_SYNC_PEERS
             && !self.active_sync_pages.contains_key(&peer)
@@ -521,20 +636,42 @@ impl ChatActor {
                     self.active_sync_pages.remove(&sender);
                 }
             }
+            ChatWireMessage::DeliveryAck { msg_id } => {
+                if !self.is_revoked(*sender.as_bytes()).await {
+                    let _ = self
+                        .event_tx
+                        .send(MeshEvent::MessageDelivered { peer: sender, msg_id });
+                }
+            }
+            ChatWireMessage::Typing { channel } => {
+                if let Channel::Direct(target) = channel {
+                    if target == self.our_node_id {
+                        self.handle_incoming_typing(sender, channel).await;
+                    }
+                }
+            }
         }
     }
 
-    async fn handle_broadcast(&mut self, _origin: NodeId, payload: Vec<u8>) {
+    async fn handle_broadcast(&mut self, origin: NodeId, payload: Vec<u8>) {
         let Some(wire_msg) = parse_wire_payload(&payload) else {
             return;
         };
 
-        // Over Plumtree Gossip, ONLY accept public Broadcast and Room messages;
-        // DMs and history sync travel strictly point-to-point over Message::Direct.
-        if let ChatWireMessage::Chat(chat_msg) = wire_msg {
-            if matches!(chat_msg.channel, Channel::Broadcast | Channel::Room(_)) {
-                self.process_incoming_chat(&chat_msg, None).await;
+        // Over Plumtree Gossip, ONLY accept public Broadcast and Room messages/typing;
+        // DMs, DeliveryAcks, and history sync travel strictly point-to-point over Message::Direct.
+        match wire_msg {
+            ChatWireMessage::Chat(chat_msg) => {
+                if matches!(chat_msg.channel, Channel::Broadcast | Channel::Room(_)) {
+                    self.process_incoming_chat(&chat_msg, None).await;
+                }
             }
+            ChatWireMessage::Typing { channel } => {
+                if matches!(channel, Channel::Broadcast | Channel::Room(_)) {
+                    self.handle_incoming_typing(origin, channel).await;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -706,6 +843,25 @@ impl ChatActor {
             timestamp_ms: msg.timestamp_ms,
             author_sig: author_sig_arr,
         });
+
+        // Best-effort DM delivery ACK sent back point-to-point (never persisted in ChatHistory).
+        if matches!(msg.channel, Channel::Direct(_)) {
+            if let Some(sender) = transport_sender {
+                if let Ok(ack_payload) =
+                    encode_wire_payload(&ChatWireMessage::DeliveryAck { msg_id: msg.msg_id })
+                {
+                    let (reply_tx, _) = oneshot::channel();
+                    let _ = self
+                        .plumtree_cmd_tx
+                        .send(PlumtreeCommand::Send {
+                            target: sender,
+                            payload: ack_payload,
+                            reply: reply_tx,
+                        })
+                        .await;
+                }
+            }
+        }
     }
 
     async fn process_synced_message(&mut self, synced: &SyncedChatMessage) {
@@ -1888,5 +2044,199 @@ mod tests {
             })
             .await;
         assert!(matches!(rx.await.unwrap(), Err(MeshError::InvalidInput(_))));
+    }
+
+    #[tokio::test]
+    async fn dm_sends_delivery_ack_and_receiver_emits_message_delivered() {
+        let mesh_id = [0x42u8; 32];
+        let alice_kp = Keypair::generate();
+        let bob_kp = Keypair::generate();
+        let alice_id = node_id_for(&alice_kp);
+        let bob_id = node_id_for(&bob_kp);
+        let alice_pub = alice_kp.pub_key_bytes();
+        let bob_pub = bob_kp.pub_key_bytes();
+
+        let (bob_pt_tx, mut bob_pt_rx) = mpsc::channel(8);
+        let (bob_mem_tx, mut bob_mem_rx) = mpsc::channel(8);
+        let (bob_ev_tx, mut bob_ev_rx) = broadcast::channel(16);
+        let (_b_dir_tx, b_dir_rx) = mpsc::channel(8);
+        let (_b_cmd_tx, b_cmd_rx) = mpsc::channel(8);
+
+        let bob_mem_task = tokio::spawn(async move {
+            while let Some(q) = bob_mem_rx.recv().await {
+                match q {
+                    MembershipQuery::CheckRevocation { reply, .. } => {
+                        let _ = reply.send(false);
+                    }
+                    MembershipQuery::GetAllPubKeys { reply } => {
+                        let _ = reply.send(vec![(alice_id, alice_pub)]);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut bob_actor = ChatActor::new(
+            bob_id,
+            mesh_id,
+            bob_kp.clone(),
+            bob_pt_tx,
+            bob_mem_tx,
+            bob_ev_tx,
+            b_dir_rx,
+            b_cmd_rx,
+            CancellationToken::new(),
+        );
+
+        let dm = build_valid_chat(
+            mesh_id,
+            &alice_kp,
+            bob_pub,
+            Channel::Direct(bob_id),
+            now_ms(),
+            b"secret dm",
+        );
+        let expected_msg_id = dm.msg_id;
+        let wire = encode_wire_payload(&ChatWireMessage::Chat(dm)).unwrap();
+
+        // Bob receives the DM over direct transport -> emits ChatMessageReceived AND sends DeliveryAck.
+        bob_actor.handle_direct(alice_id, wire).await;
+        match bob_ev_rx.try_recv().expect("Bob must emit ChatMessageReceived") {
+            MeshEvent::ChatMessageReceived { msg_id, .. } => assert_eq!(msg_id, expected_msg_id),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let ack_payload = match bob_pt_rx.try_recv().expect("Bob must send DeliveryAck") {
+            PlumtreeCommand::Send { target, payload, .. } => {
+                assert_eq!(target, alice_id);
+                payload
+            }
+            _ => panic!("DeliveryAck must be sent via PlumtreeCommand::Send"),
+        };
+        assert_eq!(
+            bob_actor.history.after(0).len(),
+            1,
+            "DeliveryAck must not add an extra ChatHistory record"
+        );
+
+        // Alice receives DeliveryAck -> emits MeshEvent::MessageDelivered and keeps history empty.
+        let (alice_pt_tx, _alice_pt_rx) = mpsc::channel(8);
+        let (alice_mem_tx, mut alice_mem_rx) = mpsc::channel(8);
+        let (alice_ev_tx, mut alice_ev_rx) = broadcast::channel(16);
+        let (_a_dir_tx, a_dir_rx) = mpsc::channel(8);
+        let (_a_cmd_tx, a_cmd_rx) = mpsc::channel(8);
+        let alice_mem_task = tokio::spawn(async move {
+            while let Some(q) = alice_mem_rx.recv().await {
+                if let MembershipQuery::CheckRevocation { reply, .. } = q {
+                    let _ = reply.send(false);
+                }
+            }
+        });
+
+        let mut alice_actor = ChatActor::new(
+            alice_id,
+            mesh_id,
+            alice_kp,
+            alice_pt_tx,
+            alice_mem_tx,
+            alice_ev_tx,
+            a_dir_rx,
+            a_cmd_rx,
+            CancellationToken::new(),
+        );
+        alice_actor.handle_direct(bob_id, ack_payload).await;
+        match alice_ev_rx.try_recv().expect("Alice must emit MessageDelivered") {
+            MeshEvent::MessageDelivered { peer, msg_id } => {
+                assert_eq!(peer, bob_id);
+                assert_eq!(msg_id, expected_msg_id);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(alice_actor.history.after(0).is_empty());
+
+        drop(bob_actor);
+        drop(alice_actor);
+        let _ = bob_mem_task.await;
+        let _ = alice_mem_task.await;
+    }
+
+    #[tokio::test]
+    async fn typing_enforces_tx_rx_rate_limits_channel_scope_and_revocation() {
+        let mesh_id = [0x99u8; 32];
+        let alice_kp = Keypair::generate();
+        let bob_kp = Keypair::generate();
+        let revoked_kp = Keypair::generate();
+        let alice_id = node_id_for(&alice_kp);
+        let bob_id = node_id_for(&bob_kp);
+        let revoked_id = node_id_for(&revoked_kp);
+        let revoked_pub = revoked_kp.pub_key_bytes();
+
+        let (pt_tx, mut pt_rx) = mpsc::channel(16);
+        let (mem_tx, mut mem_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = broadcast::channel(16);
+        let (_dir_tx, dir_rx) = mpsc::channel(8);
+        let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+
+        let mem_task = tokio::spawn(async move {
+            while let Some(q) = mem_rx.recv().await {
+                if let MembershipQuery::CheckRevocation { pub_key, reply } = q {
+                    let _ = reply.send(pub_key == revoked_pub);
+                }
+            }
+        });
+
+        let mut actor = ChatActor::new(
+            alice_id,
+            mesh_id,
+            alice_kp,
+            pt_tx,
+            mem_tx,
+            ev_tx,
+            dir_rx,
+            cmd_rx,
+            CancellationToken::new(),
+        );
+
+        // TX: Broadcast typing sends once, immediate 2nd call on same channel is rate-limited,
+        // different channel (Direct) succeeds immediately.
+        actor.send_typing(Channel::Broadcast).await;
+        assert!(matches!(pt_rx.try_recv(), Ok(PlumtreeCommand::Broadcast { .. })));
+        actor.send_typing(Channel::Broadcast).await;
+        assert!(pt_rx.try_recv().is_err(), "2nd immediate broadcast typing must be dropped");
+
+        actor.send_typing(Channel::Direct(bob_id)).await;
+        assert!(matches!(
+            pt_rx.try_recv(),
+            Ok(PlumtreeCommand::Send { target, .. }) if target == bob_id
+        ));
+
+        // RX: Direct typing over broadcast must be rejected.
+        let spoofed_direct =
+            encode_wire_payload(&ChatWireMessage::Typing { channel: Channel::Direct(alice_id) })
+                .unwrap();
+        actor.handle_broadcast(bob_id, spoofed_direct).await;
+        assert!(ev_rx.try_recv().is_err());
+
+        // RX: Broadcast typing from revoked peer must be rejected.
+        let broadcast_typing =
+            encode_wire_payload(&ChatWireMessage::Typing { channel: Channel::Broadcast }).unwrap();
+        actor.handle_broadcast(revoked_id, broadcast_typing.clone()).await;
+        assert!(ev_rx.try_recv().is_err());
+
+        // RX: Valid broadcast typing from Bob emits once, immediate 2nd is rate-limited.
+        actor.handle_broadcast(bob_id, broadcast_typing.clone()).await;
+        match ev_rx.try_recv().expect("Bob typing must emit") {
+            MeshEvent::PeerTyping { peer, channel } => {
+                assert_eq!(peer, bob_id);
+                assert_eq!(channel, Channel::Broadcast);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        actor.handle_broadcast(bob_id, broadcast_typing).await;
+        assert!(ev_rx.try_recv().is_err(), "2nd immediate RX typing from Bob must be dropped");
+        assert!(actor.history.after(0).is_empty(), "Typing must never be stored in history");
+
+        drop(actor);
+        let _ = mem_task.await;
     }
 }

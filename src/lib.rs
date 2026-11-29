@@ -16,6 +16,7 @@ pub mod router;
 pub mod topology;
 pub mod transport;
 
+pub use chat::content::ChatContent;
 pub use config::MeshConfig;
 pub use diag::{
     run_doctor, CheckStatus, DoctorReport, DoctorStage, LinkPathKind, NodeDiagnostics,

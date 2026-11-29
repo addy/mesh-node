@@ -326,6 +326,57 @@ pub fn from_hex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// 64 distinct emojis used for short-authentication-string (SAS) voice/call verification.
+const SAS_EMOJIS: [&str; 64] = [
+    "🐶", "🐱", "🦁", "🐴", "🦄", "🐷", "🐘", "🐰",
+    "🐼", "🐓", "🐧", "🐢", "🐟", "🐙", "🦋", "🌷",
+    "🌳", "🌵", "🍄", "🌍", "🌙", "☁️", "🔥", "🍌",
+    "🍎", "🍓", "🌽", "🍕", "🎂", "❤️", "😀", "🤖",
+    "🎩", "👓", "🔧", "🎅", "👍", "☂️", "⏳", "⏰",
+    "🎁", "💡", "📕", "✏️", "📎", "✂️", "🔒", "🔑",
+    "🔨", "☎️", "🚩", "🚂", "🚲", "✈️", "🚀", "🏆",
+    "⚽", "🎸", "🎺", "🔔", "⚓", "🎧", "📁", "📌",
+];
+
+fn safety_digest(pub_a: &[u8; 32], pub_b: &[u8; 32]) -> [u8; 32] {
+    let (first, second) = if pub_a <= pub_b {
+        (pub_a, pub_b)
+    } else {
+        (pub_b, pub_a)
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"mesh-sas-v1:");
+    hasher.update(first);
+    hasher.update(second);
+    hasher.finalize().into()
+}
+
+/// Deterministic, order-independent 30-digit safety number (6 space-separated
+/// 5-digit groups) derived from `SHA-256(b"mesh-sas-v1:" || min(a, b) || max(a, b))`.
+pub fn safety_number(pub_a: &[u8; 32], pub_b: &[u8; 32]) -> String {
+    let digest = safety_digest(pub_a, pub_b);
+    let mut groups = Vec::with_capacity(6);
+    for i in 0..6 {
+        let start = i * 4;
+        let chunk: [u8; 4] = digest[start..start + 4].try_into().unwrap();
+        let val = u32::from_be_bytes(chunk) % 100_000;
+        groups.push(format!("{val:05}"));
+    }
+    groups.join(" ")
+}
+
+/// Deterministic, order-independent 4-emoji Short Authentication String (SAS)
+/// derived from bytes 24..28 of the same `mesh-sas-v1:` SHA-256 digest.
+pub fn safety_emojis(pub_a: &[u8; 32], pub_b: &[u8; 32]) -> [&'static str; 4] {
+    let digest = safety_digest(pub_a, pub_b);
+    [
+        SAS_EMOJIS[(digest[24] as usize) % 64],
+        SAS_EMOJIS[(digest[25] as usize) % 64],
+        SAS_EMOJIS[(digest[26] as usize) % 64],
+        SAS_EMOJIS[(digest[27] as usize) % 64],
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,5 +596,38 @@ mod tests {
         let ct = aead_encrypt(&key, &nonce, b"header-aad", b"secret body").unwrap();
         assert_eq!(aead_decrypt(&key, &nonce, b"header-aad", &ct).unwrap(), b"secret body");
         assert!(aead_decrypt(&key, &nonce, b"wrong-aad", &ct).is_err());
+    }
+
+    #[test]
+    fn safety_number_and_emojis_are_symmetric_deterministic_and_distinct() {
+        let a = Keypair::from_seed([0x11; 32]).pub_key_bytes();
+        let b = Keypair::from_seed([0x22; 32]).pub_key_bytes();
+        let c = Keypair::from_seed([0x33; 32]).pub_key_bytes();
+
+        let num_ab = safety_number(&a, &b);
+        let num_ba = safety_number(&b, &a);
+        assert_eq!(num_ab, num_ba, "safety_number must be order-independent");
+        assert_eq!(num_ab, safety_number(&a, &b), "safety_number must be deterministic");
+
+        // 6 space-separated 5-digit groups = 35 ASCII chars total.
+        let groups: Vec<&str> = num_ab.split(' ').collect();
+        assert_eq!(groups.len(), 6);
+        for g in &groups {
+            assert_eq!(g.len(), 5);
+            assert!(g.bytes().all(|ch| ch.is_ascii_digit()));
+        }
+
+        let num_ac = safety_number(&a, &c);
+        assert_ne!(num_ab, num_ac, "distinct key pairs must produce distinct safety numbers");
+
+        let emojis_ab = safety_emojis(&a, &b);
+        let emojis_ba = safety_emojis(&b, &a);
+        assert_eq!(emojis_ab, emojis_ba, "safety_emojis must be order-independent");
+        assert_eq!(emojis_ab, safety_emojis(&a, &b));
+        assert_ne!(emojis_ab, safety_emojis(&a, &c));
+
+        // Verify all 64 table entries are unique.
+        let unique: std::collections::HashSet<&str> = SAS_EMOJIS.iter().copied().collect();
+        assert_eq!(unique.len(), 64);
     }
 }

@@ -184,6 +184,15 @@ async fn main() -> anyhow::Result<()> {
                                 .map_or_else(|| "unknown".to_string(), |id| format!("{id}"));
                             info!("[{node_id}] Chat from {sender}: {} bytes", plaintext.len());
                         }
+                        MeshEvent::MessageDelivered { peer, msg_id } => {
+                            info!(
+                                "[{node_id}] Direct message {} delivered to {peer}",
+                                &crypto::to_hex(&msg_id)[..8]
+                            );
+                        }
+                        MeshEvent::PeerTyping { peer, channel } => {
+                            info!("[{node_id}] Peer {peer} typing in {channel:?}");
+                        }
                         MeshEvent::MembershipChanged => info!("[{node_id}] Membership changed"),
                         MeshEvent::GraphRebalancing => info!("[{node_id}] Rebalancing..."),
                         MeshEvent::GraphBalanced => info!("[{node_id}] Graph balanced"),

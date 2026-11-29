@@ -570,6 +570,50 @@ impl MeshNode {
         Ok(())
     }
 
+    /// Set this node's presence status text (propagated via signed Scuttlebutt).
+    /// Pass an empty string (or whitespace) to clear the status.
+    /// Rejects inputs exceeding [`crate::membership::state::MAX_STATUS_LEN`] (128 bytes).
+    pub async fn set_status(&self, status: &str) -> Result<()> {
+        let trimmed = status.trim();
+        if trimmed.len() > crate::membership::state::MAX_STATUS_LEN {
+            return Err(MeshError::InvalidInput(format!(
+                "status length {} exceeds maximum {} bytes",
+                trimmed.len(),
+                crate::membership::state::MAX_STATUS_LEN
+            )));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.membership_query_tx
+            .send(MembershipQuery::SetLocal {
+                key: "status".to_string(),
+                value: trimmed.as_bytes().to_vec(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| MeshError::ActorStopped)?;
+        reply_rx
+            .await
+            .map_err(|_| MeshError::ActorStopped)?
+    }
+
+    /// Emit an ephemeral typing indicator for `channel` (best-effort, rate-limited
+    /// to once per 3 seconds per channel, never stored in history or Scuttlebutt).
+    pub async fn send_typing(&self, channel: crate::chat::message::Channel) -> Result<()> {
+        if let crate::chat::message::Channel::Room(ref room) = channel {
+            if !crate::chat::message::validate_room_name(room) {
+                return Err(MeshError::InvalidInput(format!(
+                    "invalid room name (must be 1..={} non-whitespace bytes)",
+                    crate::chat::message::MAX_ROOM_NAME_LEN
+                )));
+            }
+        }
+        self.chat_cmd_tx
+            .send(ChatCommand::SendTyping { channel })
+            .await
+            .map_err(|_| MeshError::ActorStopped)?;
+        Ok(())
+    }
+
     /// Mint a single-use or bounded-use one-step invite bundle (`mesh-invite://v1/...`)
     /// carrying this node's endpoint address, pinned founder key (when invite-only),
     /// optional custom relay/discovery settings, and a short-lived join token.
