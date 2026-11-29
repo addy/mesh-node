@@ -3,36 +3,54 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use mesh_node::crypto;
+use mesh_node::diag::run_doctor;
 use mesh_node::netcfg::{describe_home_relay, load_or_create_identity, parse_seed, NetArgs};
 use mesh_node::{MeshConfig, MeshEvent, MeshNode, NodeId};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Run 5-stage network & connectivity preflight self-check and exit
+    Doctor {
+        /// Probe timeout in seconds (default: 5)
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "mesh-node", about = "Self-healing P2P mesh network node (over iroh QUIC)")]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Run 5-stage network & connectivity preflight self-check and exit
+    #[arg(long)]
+    diagnose: bool,
+
     /// Optional fixed UDP port for the iroh endpoint (default: ephemeral).
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     port: Option<u16>,
 
     /// Seed peer to bootstrap from: a node ticket (`endpoint…`) or a bare NodeId
     /// (hex/base32). Repeatable.
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     seed: Vec<String>,
 
     /// Use WAN-optimized timing defaults
-    #[arg(long)]
+    #[arg(long, global = true)]
     wan: bool,
 
     /// Require invitation for incoming connections
-    #[arg(long)]
+    #[arg(long, global = true)]
     require_invitation: bool,
 
     /// File holding the 32-byte identity seed; created (random) if missing.
     /// Gives a stable NodeId / ticket across restarts (e.g. a bootstrap node).
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", global = true)]
     identity_file: Option<PathBuf>,
 
     #[command(flatten)]
@@ -78,6 +96,23 @@ async fn main() -> anyhow::Result<()> {
         ..base
     };
     args.net.apply(&mut config)?;
+
+    let doctor_timeout = match &args.command {
+        Some(Command::Doctor { timeout }) => Some(Duration::from_secs((*timeout).max(1))),
+        None if args.diagnose => Some(Duration::from_secs(5)),
+        None => None,
+    };
+    if let Some(timeout) = doctor_timeout {
+        let local_relay = args.net.relay_settings();
+        let seed_probe = config.seed_peers.first().cloned();
+        let report = run_doctor(config, &local_relay, seed_probe, timeout).await;
+        println!("{report}");
+        if !report.is_healthy() {
+            anyhow::bail!("diagnostics failed");
+        }
+        return Ok(());
+    }
+
     let relay_mode = config.relay_mode.clone();
 
     let node = MeshNode::start(config).await?;
@@ -169,4 +204,39 @@ async fn main() -> anyhow::Result<()> {
 
     node.shutdown().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_accepts_doctor_subcommand_diagnose_flag_and_existing_flags() {
+        let a = Args::try_parse_from(["mesh-node", "--port", "4242", "--wan", "--no-relay"])
+            .expect("existing flags must still parse");
+        assert_eq!(a.port, Some(4242));
+        assert!(a.wan);
+        assert!(a.net.no_relay);
+        assert!(!a.diagnose);
+        assert!(a.command.is_none());
+
+        let b = Args::try_parse_from(["mesh-node", "--diagnose", "--no-relay"])
+            .expect("--diagnose must parse");
+        assert!(b.diagnose);
+        assert!(b.net.no_relay);
+
+        let c = Args::try_parse_from([
+            "mesh-node",
+            "doctor",
+            "--no-relay",
+            "--seed",
+            "endpoint_dummy",
+            "--timeout",
+            "3",
+        ])
+        .expect("doctor subcommand with global flags must parse");
+        assert!(matches!(c.command, Some(Command::Doctor { timeout: 3 })));
+        assert!(c.net.no_relay);
+        assert_eq!(c.seed, vec!["endpoint_dummy"]);
+    }
 }

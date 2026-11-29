@@ -238,27 +238,27 @@ pub fn apply_settings(
 pub struct NetArgs {
     /// Relay server URL, e.g. https://relay.example.com (repeatable; implies a
     /// custom relay set). Token: env MESH_RELAY_TOKEN.
-    #[arg(long = "relay", value_name = "URL", conflicts_with = "no_relay")]
+    #[arg(long = "relay", value_name = "URL", conflicts_with = "no_relay", global = true)]
     pub relay: Vec<String>,
     /// Disable relays: peers connect only over direct paths. This node's direct
     /// IPs are still published to n0's DNS/pkarr unless you also pass
     /// --discovery none.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub no_relay: bool,
     /// UDP port of the custom relays' QUIC address discovery (default 7842).
-    #[arg(long, value_name = "PORT", requires = "relay")]
+    #[arg(long, value_name = "PORT", requires = "relay", global = true)]
     pub relay_quic_port: Option<u16>,
     /// Address lookup: n0 public DNS, a custom iroh-dns-server, or none.
-    #[arg(long, value_enum, value_name = "MODE", default_value_t = DiscoveryChoice::N0)]
+    #[arg(long, value_enum, value_name = "MODE", default_value_t = DiscoveryChoice::N0, global = true)]
     pub discovery: DiscoveryChoice,
     /// Pkarr relay URL for --discovery custom, e.g. https://dns.example.com/pkarr
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", global = true)]
     pub pkarr_relay: Option<String>,
     /// DNS origin domain for --discovery custom (optional; needs NS delegation).
-    #[arg(long, value_name = "DOMAIN")]
+    #[arg(long, value_name = "DOMAIN", global = true)]
     pub dns_origin: Option<String>,
     /// Disable mDNS LAN discovery.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub no_mdns: bool,
 }
 

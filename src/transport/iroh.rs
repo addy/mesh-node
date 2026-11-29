@@ -17,6 +17,7 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 use tracing::{debug, warn};
 
 use crate::config::{AddressLookupMode, MeshConfig};
+use crate::diag::{is_auth_denied_error, LinkPathKind, PeerLinkDiag, RelayDiag};
 use crate::error::{MeshError, Result};
 use crate::identity::NodeId;
 use crate::protocol::codec::MessageCodec;
@@ -318,6 +319,16 @@ impl IrohTransport {
         self.endpoint.bound_sockets()
     }
 
+    /// Whether LAN mDNS discovery is currently active.
+    pub fn mdns_active(&self) -> bool {
+        self.mdns.is_some()
+    }
+
+    /// Whether relays were explicitly disabled (`RelayMode::Disabled`).
+    pub fn relays_disabled(&self) -> bool {
+        self.relay_disabled
+    }
+
     /// The URL of the home relay this node is currently connected to, if any.
     pub fn home_relay(&self) -> Option<RelayUrl> {
         self.endpoint
@@ -326,6 +337,117 @@ impl IrohTransport {
             .into_iter()
             .find(|status| status.is_connected())
             .map(|status| status.url().clone())
+    }
+
+    /// Structured diagnostic status for each home relay observed by iroh.
+    pub fn relay_diagnostics(&self) -> Vec<RelayDiag> {
+        self.endpoint
+            .home_relay_status()
+            .get()
+            .into_iter()
+            .map(|status| {
+                let last_error = status.last_error().map(|e| format!("{e:#}"));
+                let auth_denied = last_error
+                    .as_deref()
+                    .is_some_and(is_auth_denied_error);
+                RelayDiag {
+                    url: status.url().clone(),
+                    connected: status.is_connected(),
+                    last_error,
+                    auth_denied,
+                }
+            })
+            .collect()
+    }
+
+    /// Wait up to `timeout` for either a connected home relay or an explicit
+    /// authentication refusal, returning the latest [`RelayDiag`] snapshot.
+    pub async fn wait_relay_or_auth_error(&self, timeout: Duration) -> Vec<RelayDiag> {
+        if self.relay_disabled {
+            return Vec::new();
+        }
+        let initial = self.relay_diagnostics();
+        if initial.iter().any(|r| r.connected || r.auth_denied) {
+            return initial;
+        }
+        let mut stream = self.endpoint.home_relay_status().stream();
+        let _ = tokio::time::timeout(timeout, async {
+            while let Some(statuses) = stream.next().await {
+                let done = statuses.iter().any(|s| {
+                    s.is_connected()
+                        || s.last_error()
+                            .is_some_and(|e| is_auth_denied_error(&format!("{e:#}")))
+                });
+                if done {
+                    break;
+                }
+            }
+        })
+        .await;
+        self.relay_diagnostics()
+    }
+
+    /// Snapshot per-peer QUIC path and RTT telemetry for all admitted peers.
+    /// Drops the connections mutex before querying `conn.paths()`.
+    pub async fn peer_diagnostics(&self) -> Vec<PeerLinkDiag> {
+        let snapshot: Vec<(NodeId, Connection)> = {
+            let conns = self.connections.lock().await;
+            conns
+                .iter()
+                .filter(|(_, entry)| entry.admitted.load(Ordering::Acquire))
+                .map(|(id, entry)| (*id, entry.conn.clone()))
+                .collect()
+        };
+
+        let mut results = Vec::with_capacity(snapshot.len());
+        for (peer, conn) in snapshot {
+            let paths = conn.paths();
+            let mut direct_paths = 0usize;
+            let mut relayed_paths = 0usize;
+            let mut selected_path = LinkPathKind::Unknown;
+            let mut selected_rtt = None;
+            let mut fallback_path = LinkPathKind::Unknown;
+            let mut fallback_rtt = None;
+
+            for path in paths.iter() {
+                if path.is_ip() {
+                    direct_paths += 1;
+                } else if path.is_relay() {
+                    relayed_paths += 1;
+                }
+
+                let kind = match path.remote_addr() {
+                    iroh::TransportAddr::Ip(addr) => LinkPathKind::Direct(*addr),
+                    iroh::TransportAddr::Relay(url) => LinkPathKind::Relayed(url.clone()),
+                    _ => LinkPathKind::Unknown,
+                };
+                let rtt = path.rtt();
+
+                if fallback_rtt.is_none() {
+                    fallback_rtt = Some(rtt);
+                    fallback_path = kind.clone();
+                }
+                if path.is_selected() {
+                    selected_path = kind;
+                    selected_rtt = Some(rtt);
+                }
+            }
+
+            if selected_path == LinkPathKind::Unknown && fallback_path != LinkPathKind::Unknown {
+                selected_path = fallback_path;
+            }
+            let rtt = selected_rtt.or(fallback_rtt);
+
+            results.push(PeerLinkDiag {
+                peer,
+                selected_path,
+                rtt,
+                direct_paths,
+                relayed_paths,
+            });
+        }
+        results.sort_by(|a, b| a.peer.as_bytes().cmp(b.peer.as_bytes()));
+        results
     }
 
     /// Wait up to `timeout` for a connected home relay; `None` if relays are

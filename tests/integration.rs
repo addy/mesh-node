@@ -2232,3 +2232,58 @@ async fn knock_to_join_approve_callbacks_and_deny_mutes_subsequent_knocks() {
     bob.shutdown().await.unwrap();
     alice.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn diagnostics_reports_sockets_direct_path_rtt_and_connected_seed() {
+    use mesh_node::{LinkPathKind, SeedState};
+
+    let node_a = MeshNode::start(test_config()).await.unwrap();
+    let node_b = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+
+    // Wait until B has an admitted connection to A.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !node_b.connections().await.contains(&node_a.id()) {
+        assert!(Instant::now() < deadline, "B never connected to A");
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let diag = node_b.diagnostics().await;
+    assert_eq!(diag.node_id, node_b.id());
+    assert!(
+        !diag.bound_sockets.is_empty(),
+        "diagnostics must report bound UDP sockets"
+    );
+    assert!(diag.relays_disabled, "test_config disables relays");
+
+    let peer_link = diag
+        .peer_links
+        .iter()
+        .find(|p| p.peer == node_a.id())
+        .expect("node_a should appear in peer_links");
+    assert!(
+        matches!(peer_link.selected_path, LinkPathKind::Direct(_)),
+        "expected Direct path on loopback, got: {:?}",
+        peer_link.selected_path
+    );
+    assert!(peer_link.rtt.is_some(), "expected RTT on direct path");
+    assert!(
+        peer_link.direct_paths >= 1,
+        "expected at least 1 direct path, got {}",
+        peer_link.direct_paths
+    );
+
+    let seed = diag
+        .seeds
+        .iter()
+        .find(|s| s.peer == node_a.id())
+        .expect("node_a should appear in seeds");
+    assert_eq!(seed.state, SeedState::Connected);
+
+    node_b.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+}

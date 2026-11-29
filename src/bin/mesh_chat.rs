@@ -6,6 +6,7 @@ use clap::Parser;
 use iroh_tickets::endpoint::EndpointTicket;
 use mesh_node::chat::message::Channel;
 use mesh_node::crypto;
+use mesh_node::diag::run_doctor;
 use mesh_node::membership::actor::MemberInfo;
 use mesh_node::netcfg::{
     apply_settings, check_ticket_relay_mismatch, describe_home_relay, load_or_create_identity,
@@ -19,8 +20,12 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 #[command(name = "mesh-chat", about = "Encrypted P2P chat over mesh-node")]
 struct Args {
     /// Your display name
-    #[arg(short, long)]
-    nick: String,
+    #[arg(short, long, required_unless_present = "diagnose")]
+    nick: Option<String>,
+
+    /// Run 5-stage network & connectivity preflight self-check and exit
+    #[arg(long)]
+    diagnose: bool,
 
     /// Optional fixed UDP port for the iroh endpoint (default: ephemeral)
     #[arg(short, long)]
@@ -246,17 +251,29 @@ async fn main() -> anyhow::Result<()> {
     } else {
         MeshConfig::default()
     };
+    let nick = args.nick.clone().unwrap_or_else(|| "doctor".to_string());
     let mut config = MeshConfig {
         bind_addr,
         seed_peers,
         keypair_seed,
         require_invitation,
         founder_pub_key,
-        initial_nick: Some(args.nick.clone()),
+        initial_nick: Some(nick.clone()),
         join_token,
         ..base
     };
     apply_settings(&mut config, &effective_relay, &effective_discovery)?;
+
+    if args.diagnose {
+        let seed_probe = config.seed_peers.first().cloned();
+        let report = run_doctor(config, &effective_relay, seed_probe, Duration::from_secs(5)).await;
+        println!("{report}");
+        if !report.is_healthy() {
+            anyhow::bail!("diagnostics failed");
+        }
+        return Ok(());
+    }
+
     let relay_mode = config.relay_mode.clone();
 
     let resolved_seeds = config.seed_peers.clone();
@@ -266,13 +283,13 @@ async fn main() -> anyhow::Result<()> {
     // Subscribe right away, then snapshot: peers that joined while start() was
     // blocked on its readiness wait emitted NodeJoined before anyone listened.
     let (mut events, initial_members) = node.subscribe_with_members().await;
-    node.set_nick(&args.nick).await?;
+    node.set_nick(&nick).await?;
     let home_relay = node.wait_home_relay(Duration::from_secs(5)).await;
 
     let pk = node.pub_key();
     eprintln!(
         "You are: {} [{}]",
-        sanitize_terminal_text(&args.nick),
+        sanitize_terminal_text(&nick),
         short_id(&pk)
     );
     eprintln!(
@@ -300,6 +317,7 @@ async fn main() -> anyhow::Result<()> {
     eprintln!("  /seed add <ticket> | list | remove <n> - Manage seeds at runtime");
     eprintln!("  /reconnect                            - Reset backoffs & redial seeds");
     eprintln!("  /members                              - List online members");
+    eprintln!("  /diag (or /status)                    - Show network & path diagnostics");
     eprintln!("  /me                                   - Show your identity");
     eprintln!("  /quit                                 - Exit");
     eprintln!("  //<text>                              - Broadcast a literal message starting with /");
@@ -311,7 +329,7 @@ async fn main() -> anyhow::Result<()> {
     let mut stdin_open = true;
 
     let our_pub_key = node.pub_key();
-    let our_nick = sanitize_terminal_text(&args.nick);
+    let our_nick = sanitize_terminal_text(&nick);
 
     // Track seen nodes to avoid join spam
     let mut seen_nodes = std::collections::HashSet::new();
@@ -374,6 +392,96 @@ async fn main() -> anyhow::Result<()> {
                     eprintln!("Pub key: {}", crypto::to_hex(&our_pub_key));
                     eprintln!("Node ID: {}", node.id());
                     eprintln!("Ticket:  {}", node.ticket());
+                } else if line == "/diag" || line == "/status" {
+                    let diag = node.diagnostics().await;
+                    let members = node.members().await;
+                    let nick_map: std::collections::HashMap<NodeId, String> = members
+                        .iter()
+                        .filter_map(|m| {
+                            m.nick
+                                .as_deref()
+                                .map(|n| (m.node_id, sanitize_terminal_text(n)))
+                        })
+                        .collect();
+                    eprintln!("--- Node Diagnostics ---");
+                    let sockets: Vec<String> =
+                        diag.bound_sockets.iter().map(ToString::to_string).collect();
+                    eprintln!(
+                        "  Sockets: {}",
+                        if sockets.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            sockets.join(", ")
+                        }
+                    );
+                    eprintln!("  Relay mode: {}", diag.relay_mode);
+                    if diag.relays_disabled {
+                        eprintln!("  Relays: disabled");
+                    } else if diag.relay_status.is_empty() {
+                        eprintln!("  Relays: connecting...");
+                    } else {
+                        for r in &diag.relay_status {
+                            if r.connected {
+                                eprintln!("  Relay:  [connected] {}", r.url);
+                            } else if r.auth_denied {
+                                eprintln!(
+                                    "  Relay:  [AUTH DENIED] {} ({})",
+                                    r.url,
+                                    r.last_error.as_deref().unwrap_or("unauthorized")
+                                );
+                            } else if let Some(ref err) = r.last_error {
+                                eprintln!("  Relay:  [error] {} ({err})", r.url);
+                            } else {
+                                eprintln!("  Relay:  [connecting] {}", r.url);
+                            }
+                        }
+                    }
+                    let mdns_label = match (diag.mdns_enabled, diag.mdns_active) {
+                        (true, true) => "enabled & active",
+                        (true, false) => "enabled (unavailable)",
+                        (false, _) => "disabled",
+                    };
+                    eprintln!("  Lookup: {} | mDNS: {mdns_label}", diag.address_lookup);
+                    if diag.seeds.is_empty() {
+                        eprintln!("  Seeds:  (none)");
+                    } else {
+                        eprintln!("  Seeds ({}):", diag.seeds.len());
+                        for s in &diag.seeds {
+                            let short = short_id(s.peer.as_bytes());
+                            let hint = s
+                                .relay_hint
+                                .as_ref()
+                                .map(|u| format!(" relay={u}"))
+                                .unwrap_or_default();
+                            let state = match &s.state {
+                                SeedState::Connected => "connected".to_string(),
+                                SeedState::Dialing => "dialing".to_string(),
+                                SeedState::Backoff {
+                                    retry_in_secs,
+                                    last_error,
+                                } => match last_error {
+                                    Some(e) => format!("retry in {retry_in_secs}s ({e})"),
+                                    None => format!("retry in {retry_in_secs}s"),
+                                },
+                                SeedState::Rejected(r) => format!("rejected ({r})"),
+                            };
+                            eprintln!("    [{short}]{hint} — {state}");
+                        }
+                    }
+                    eprintln!(
+                        "  Connected peers ({}/{} min):",
+                        diag.peer_links.len(),
+                        diag.min_degree
+                    );
+                    for p in &diag.peer_links {
+                        let peer_nick = nick_map
+                            .get(&p.peer)
+                            .cloned()
+                            .unwrap_or_else(|| short_id(p.peer.as_bytes()));
+                        let badge = p.selected_path.short_badge(p.rtt);
+                        eprintln!("    {peer_nick} {badge} {}", p.selected_path.describe());
+                    }
+                    eprintln!("---");
                 } else if line == "/invite-link" || line.starts_with("/invite-link ") {
                     let rest = line.strip_prefix("/invite-link").unwrap_or("").trim();
                     let mut uses: u32 = 1;
@@ -425,7 +533,7 @@ async fn main() -> anyhow::Result<()> {
                                 Duration::from_secs(ttl_mins * 60),
                                 relay_bundle,
                                 disc_bundle,
-                                Some(args.nick.clone()),
+                                Some(nick.clone()),
                             )
                             .await
                         {
@@ -870,5 +978,11 @@ mod tests {
         assert_eq!(resolve_knock_cli(&knocks, "bob").unwrap(), peer);
         assert_eq!(resolve_knock_cli(&knocks, &short).unwrap(), peer);
         assert!(resolve_knock_cli(&knocks, "nobody").is_err());
+
+        let diag_args = Args::try_parse_from(["mesh-chat", "--diagnose", "--no-relay"])
+            .expect("--diagnose without --nick must parse");
+        assert!(diag_args.diagnose);
+        assert!(diag_args.nick.is_none());
+        assert!(diag_args.net.no_relay);
     }
 }

@@ -1,7 +1,8 @@
+use mesh_node::LinkPathKind;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation, Wrap};
 
-use crate::app::{sanitize_text, App, ChatMsg};
+use crate::app::{sanitize_text, App, ChatMsg, RelayHealth};
 
 use super::theme;
 
@@ -162,8 +163,16 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: Rect) {
             .map(sanitize_text)
             .unwrap_or_else(|| "?".into());
         let color = theme::nick_color(&m.pub_key);
+        let (dot, dot_style) = match app.peer_links.get(&m.node_id) {
+            Some(link) => match link.selected_path {
+                LinkPathKind::Direct(_) => ("● ", Style::new().fg(theme::SELF_MSG)),
+                LinkPathKind::Relayed(_) => ("◐ ", Style::new().fg(theme::SYSTEM_MSG)),
+                LinkPathKind::Unknown => ("● ", theme::dim()),
+            },
+            None => ("○ ", theme::dim()),
+        };
         items.push(ListItem::new(Line::from(vec![
-            Span::styled("  ", Style::default()),
+            Span::styled(dot, dot_style),
             Span::styled(nick, Style::new().fg(color)),
         ])));
     }
@@ -173,13 +182,24 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_status(frame: &mut Frame, app: &App, area: Rect) {
+    let (relay_dot, relay_dot_style, relay_pill) = match &app.relay_health {
+        RelayHealth::Connected => ("● ", Style::new().fg(theme::SELF_MSG), None),
+        RelayHealth::Connecting => ("○ ", Style::new().fg(theme::SYSTEM_MSG), None),
+        RelayHealth::Disabled => ("○ ", theme::dim(), None),
+        RelayHealth::Error(msg) => (
+            "✗ ",
+            Style::new().fg(theme::ERROR).bold(),
+            Some(format!(" [{msg}]")),
+        ),
+    };
+
     let mut spans = vec![
         Span::styled(
             format!(" {} online", app.members.len() + 1),
             Style::new().fg(theme::ACCENT),
         ),
         Span::styled(
-            format!(" | links: {}", app.connection_count),
+            format!(" | links: {}/{}", app.connection_count, app.min_degree),
             Style::new().fg(theme::FG),
         ),
         Span::styled(" | ", theme::dim()),
@@ -211,9 +231,17 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
                 Style::new().fg(theme::SYSTEM_MSG).bold()
             },
         ),
-        Span::styled("| relay: ", theme::dim()),
+        Span::styled("F6", Style::new().fg(theme::FG).bold()),
+        Span::styled(" diag ", theme::dim()),
+        Span::styled("| ", theme::dim()),
+        Span::styled(relay_dot, relay_dot_style),
+        Span::styled("relay: ", theme::dim()),
         Span::styled(&app.relay_label, Style::new().fg(theme::FG)),
     ];
+
+    if let Some(pill) = relay_pill {
+        spans.push(Span::styled(pill, Style::new().fg(theme::ERROR).bold()));
+    }
 
     if let Some((ref msg, _)) = app.status {
         spans.push(Span::styled(" | ", theme::dim()));
@@ -431,5 +459,128 @@ mod tests {
         assert!(text.contains("[y/Enter] approve"), "{text}");
         assert!(text.contains("Waiting for invite/approval"), "{text}");
         assert!(text.contains("knocks(1)"), "{text}");
+    }
+
+    #[test]
+    fn diag_popup_members_badges_and_status_bar_relay_health_render() {
+        use std::str::FromStr;
+        use std::time::Duration;
+
+        use crate::app::{Action, RelayHealth};
+        use mesh_node::membership::actor::MemberInfo;
+        use mesh_node::{
+            LinkPathKind, NodeDiagnostics, PeerLinkDiag, RelayDiag, SeedDiag, SeedState,
+        };
+
+        let mut app = App::new();
+        app.our_nick = "alice".into();
+        app.connection_count = 2;
+        app.min_degree = 3;
+        app.relay_label = "custom: https://relay.example.com/ (not connected)".into();
+
+        let bob_id = mesh_node::NodeId::random();
+        let carol_id = mesh_node::NodeId::random();
+        let dave_id = mesh_node::NodeId::random();
+        let relay_url = iroh::RelayUrl::from_str("https://relay.example.com/").unwrap();
+
+        app.members = vec![
+            MemberInfo {
+                node_id: bob_id,
+                pub_key: *bob_id.as_bytes(),
+                nick: Some("bob".into()),
+            },
+            MemberInfo {
+                node_id: carol_id,
+                pub_key: *carol_id.as_bytes(),
+                nick: Some("carol".into()),
+            },
+            MemberInfo {
+                node_id: dave_id,
+                pub_key: *dave_id.as_bytes(),
+                nick: Some("dave".into()),
+            },
+        ];
+
+        let diag = NodeDiagnostics {
+            node_id: mesh_node::NodeId::random(),
+            bound_sockets: vec!["127.0.0.1:4242".parse().unwrap()],
+            relay_mode: "custom (https://relay.example.com/)".into(),
+            relays_disabled: false,
+            relay_status: vec![RelayDiag {
+                url: relay_url.clone(),
+                connected: false,
+                last_error: Some("not authorized".into()),
+                auth_denied: true,
+            }],
+            address_lookup: "n0 (DNS/pkarr)".into(),
+            mdns_enabled: true,
+            mdns_active: true,
+            seeds: vec![SeedDiag {
+                peer: bob_id,
+                relay_hint: Some(relay_url.clone()),
+                state: SeedState::Connected,
+            }],
+            peer_links: vec![
+                PeerLinkDiag {
+                    peer: bob_id,
+                    selected_path: LinkPathKind::Direct("192.168.1.20:7777".parse().unwrap()),
+                    rtt: Some(Duration::from_millis(12)),
+                    direct_paths: 1,
+                    relayed_paths: 1,
+                },
+                PeerLinkDiag {
+                    peer: carol_id,
+                    selected_path: LinkPathKind::Relayed(relay_url.clone()),
+                    rtt: Some(Duration::from_millis(72)),
+                    direct_paths: 0,
+                    relayed_paths: 1,
+                },
+            ],
+            min_degree: 3,
+        };
+        app.apply_diagnostics(diag);
+        assert_eq!(
+            app.relay_health,
+            RelayHealth::Error("relay auth denied".into())
+        );
+
+        // Status bar & sidebar checks
+        let base_screen = screen(&app, 180);
+        assert!(base_screen.contains("links: 2/3"), "{base_screen}");
+        assert!(base_screen.contains("F6 diag"), "{base_screen}");
+        assert!(base_screen.contains("[relay auth denied]"), "{base_screen}");
+        assert!(base_screen.contains("● bob"), "{base_screen}");
+        assert!(base_screen.contains("◐ carol"), "{base_screen}");
+        assert!(base_screen.contains("○ dave"), "{base_screen}");
+
+        // Popup::Members checks ([D 12ms], [R 72ms], [mesh])
+        app.popup = Some(Popup::Members);
+        let members_screen = screen(&app, 120);
+        assert!(members_screen.contains("[D 12ms]"), "{members_screen}");
+        assert!(members_screen.contains("[R 72ms]"), "{members_screen}");
+        assert!(members_screen.contains("[mesh]"), "{members_screen}");
+
+        // Popup::Diag checks (sockets, relay auth denied + hint, seeds, peer links)
+        app.popup = Some(Popup::Diag);
+        let diag_screen = screen(&app, 120);
+        assert!(diag_screen.contains("Diagnostics"), "{diag_screen}");
+        assert!(diag_screen.contains("127.0.0.1:4242"), "{diag_screen}");
+        assert!(diag_screen.contains("auth denied"), "{diag_screen}");
+        assert!(diag_screen.contains("MESH_RELAY_TOKEN"), "{diag_screen}");
+        assert!(diag_screen.contains("Seeds (1):"), "{diag_screen}");
+        assert!(diag_screen.contains("Connected Peers (2/3 min):"), "{diag_screen}");
+        assert!(diag_screen.contains("[D 12ms]"), "{diag_screen}");
+        assert!(diag_screen.contains("[R 72ms]"), "{diag_screen}");
+
+        // Verify /diag opens Popup::Diag and queues RefreshDiagnostics
+        app.screen = crate::app::Screen::Chat;
+        app.popup = None;
+        app.pending_actions.clear();
+        app.input.set("/diag");
+        app.handle_key_for_test(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Enter,
+        ));
+        assert_eq!(app.popup, Some(Popup::Diag));
+        assert!(app.pending_actions.contains(&Action::RefreshDiagnostics));
     }
 }

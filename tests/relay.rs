@@ -291,3 +291,89 @@ async fn custom_address_lookup_publishes_to_own_pkarr_server() {
 
     node.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn doctor_passes_with_right_token_and_fails_stage2_with_wrong_token() {
+    use mesh_node::{run_doctor, CheckStatus};
+
+    let relay = gated_relay().await;
+    let node_a = MeshNode::start(relay_config(relay_mode(&relay, Some(TOKEN))))
+        .await
+        .unwrap();
+    assert!(
+        node_a.wait_home_relay(Duration::from_secs(10)).await.is_some(),
+        "A should connect to gated relay"
+    );
+    let ticket = relay_only_ticket(&node_a, &relay.url);
+
+    // 1. Right token -> Stage 2 (Relay) passes & Stage 5 (Seed Probe) passes via relayed path!
+    let good_settings = RelaySettings {
+        mode: RelayChoice::Custom,
+        urls: vec![relay.url.to_string()],
+        auth_token: Some(TOKEN.into()),
+        quic_port: relay.quic_port,
+    };
+    let good_report = run_doctor(
+        relay_config(relay_mode(&relay, Some(TOKEN))),
+        &good_settings,
+        Some(ticket.clone()),
+        Duration::from_secs(8),
+    )
+    .await;
+    assert!(
+        good_report.is_healthy(),
+        "doctor with right token must be healthy:\n{good_report}"
+    );
+    let relay_stage = good_report
+        .stages
+        .iter()
+        .find(|s| s.name == "Relay")
+        .expect("Relay stage");
+    assert_eq!(relay_stage.status, CheckStatus::Pass, "{good_report}");
+    let seed_stage = good_report
+        .stages
+        .iter()
+        .find(|s| s.name == "Seed Probe")
+        .expect("Seed Probe stage");
+    assert_eq!(seed_stage.status, CheckStatus::Pass, "{good_report}");
+    assert!(
+        seed_stage.summary.contains("relayed"),
+        "expected relayed path in Stage 5 summary, got: {}",
+        seed_stage.summary
+    );
+
+    // 2. Wrong token -> Stage 2 (Relay) fails with clear auth remediation!
+    let bad_settings = RelaySettings {
+        mode: RelayChoice::Custom,
+        urls: vec![relay.url.to_string()],
+        auth_token: Some("wrong-token".into()),
+        quic_port: relay.quic_port,
+    };
+    let bad_report = run_doctor(
+        relay_config(relay_mode(&relay, Some("wrong-token"))),
+        &bad_settings,
+        None,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        !bad_report.is_healthy(),
+        "doctor with wrong token must be unhealthy:\n{bad_report}"
+    );
+    let bad_relay_stage = bad_report
+        .stages
+        .iter()
+        .find(|s| s.name == "Relay")
+        .expect("Relay stage");
+    assert_eq!(bad_relay_stage.status, CheckStatus::Fail, "{bad_report}");
+    assert!(
+        bad_relay_stage
+            .remediation
+            .as_deref()
+            .is_some_and(|r| r.contains("MESH_RELAY_TOKEN")),
+        "expected MESH_RELAY_TOKEN remediation, got: {:?}",
+        bad_relay_stage.remediation
+    );
+
+    node_a.shutdown().await.unwrap();
+}

@@ -1,4 +1,4 @@
-use mesh_node::crypto;
+use mesh_node::{crypto, LinkPathKind, SeedState};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Wrap};
 
@@ -11,6 +11,7 @@ pub fn render(frame: &mut Frame, popup: &Popup, app: &App) {
         Popup::Invite => render_invite(frame, app),
         Popup::Members => render_members(frame, app),
         Popup::Knocks => render_knocks(frame, app),
+        Popup::Diag => render_diag(frame, app),
         Popup::Help => render_help(frame),
         Popup::Identity => render_identity(frame, app),
         Popup::Confirm(msg) => render_message(frame, msg, theme::ACCENT),
@@ -74,8 +75,9 @@ fn render_invite(frame: &mut Frame, app: &App) {
 }
 
 fn render_members(frame: &mut Frame, app: &App) {
+    let w = 60u16.min(frame.area().width.saturating_sub(2));
     let h = (app.members.len() as u16 + 6).min(frame.area().height.saturating_sub(4));
-    let area = super::centered_rect(50, h, frame.area());
+    let area = super::centered_rect(w, h, frame.area());
     frame.render_widget(Clear, area);
 
     let block = Block::bordered()
@@ -99,6 +101,18 @@ fn render_members(frame: &mut Frame, app: &App) {
             .map(sanitize_text)
             .unwrap_or_else(|| "?".into());
         let color = theme::nick_color(&m.pub_key);
+        let (badge, badge_style) = match app.peer_links.get(&m.node_id) {
+            Some(link) => {
+                let text = format!("  {}", link.selected_path.short_badge(link.rtt));
+                let style = match link.selected_path {
+                    LinkPathKind::Direct(_) => Style::new().fg(theme::SELF_MSG),
+                    LinkPathKind::Relayed(_) => Style::new().fg(theme::SYSTEM_MSG),
+                    LinkPathKind::Unknown => theme::dim(),
+                };
+                (text, style)
+            }
+            None => ("  [mesh]".to_string(), theme::dim()),
+        };
         items.push(ListItem::new(Line::from(vec![
             Span::styled("  ", Style::default()),
             Span::styled(nick, Style::new().fg(color).bold()),
@@ -106,6 +120,7 @@ fn render_members(frame: &mut Frame, app: &App) {
                 format!("  {}", crypto::to_hex(&m.pub_key[..4])),
                 theme::dim(),
             ),
+            Span::styled(badge, badge_style),
         ])));
     }
 
@@ -175,9 +190,216 @@ fn render_knocks(frame: &mut Frame, app: &App) {
     frame.render_widget(list, area);
 }
 
+fn render_diag(frame: &mut Frame, app: &App) {
+    let w = 78u16.min(frame.area().width.saturating_sub(2));
+    let h = 26u16.min(frame.area().height.saturating_sub(2));
+    let area = super::centered_rect(w, h, frame.area());
+    frame.render_widget(Clear, area);
+
+    let block = Block::bordered()
+        .title(" Diagnostics ")
+        .title_alignment(Alignment::Center)
+        .border_style(Style::new().fg(theme::ACCENT));
+
+    let mut lines: Vec<Line> = Vec::new();
+    match &app.diagnostics {
+        None => {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                " Diagnostics unavailable (node not started yet).",
+                theme::dim(),
+            )));
+        }
+        Some(diag) => {
+            // Bound UDP sockets
+            let sockets_str = if diag.bound_sockets.is_empty() {
+                "(none)".to_string()
+            } else {
+                diag.bound_sockets
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            lines.push(Line::from(vec![
+                Span::styled(" Sockets: ", theme::dim()),
+                Span::styled(sockets_str, Style::new().fg(theme::FG)),
+            ]));
+
+            // Home Relay status
+            lines.push(Line::from(vec![
+                Span::styled(" Relay:   ", theme::dim()),
+                Span::styled(&diag.relay_mode, Style::new().fg(theme::FG)),
+            ]));
+            if diag.relays_disabled {
+                lines.push(Line::from(Span::styled(
+                    "   ○ disabled (direct paths only)",
+                    theme::dim(),
+                )));
+            } else if diag.relay_status.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "   ○ connecting...",
+                    Style::new().fg(theme::SYSTEM_MSG),
+                )));
+            } else {
+                for r in &diag.relay_status {
+                    if r.connected {
+                        lines.push(Line::from(vec![
+                            Span::styled("   ● connected ", Style::new().fg(theme::SELF_MSG)),
+                            Span::styled(r.url.to_string(), Style::new().fg(theme::FG)),
+                        ]));
+                    } else if r.auth_denied {
+                        lines.push(Line::from(vec![
+                            Span::styled("   ✗ auth denied ", Style::new().fg(theme::ERROR).bold()),
+                            Span::styled(r.url.to_string(), Style::new().fg(theme::FG)),
+                        ]));
+                        if let Some(ref err) = r.last_error {
+                            lines.push(Line::from(Span::styled(
+                                format!("     {err}"),
+                                Style::new().fg(theme::ERROR),
+                            )));
+                        }
+                        lines.push(Line::from(Span::styled(
+                            "     Hint: check MESH_RELAY_TOKEN or [relay].auth_token",
+                            Style::new().fg(theme::SYSTEM_MSG),
+                        )));
+                    } else if let Some(ref err) = r.last_error {
+                        lines.push(Line::from(vec![
+                            Span::styled("   ✗ error ", Style::new().fg(theme::ERROR).bold()),
+                            Span::styled(r.url.to_string(), Style::new().fg(theme::FG)),
+                        ]));
+                        lines.push(Line::from(Span::styled(
+                            format!("     {err}"),
+                            Style::new().fg(theme::ERROR),
+                        )));
+                    } else {
+                        lines.push(Line::from(vec![
+                            Span::styled("   ○ connecting ", Style::new().fg(theme::SYSTEM_MSG)),
+                            Span::styled(r.url.to_string(), Style::new().fg(theme::FG)),
+                        ]));
+                    }
+                }
+            }
+
+            // Address Lookup & mDNS
+            let mdns_text = match (diag.mdns_enabled, diag.mdns_active) {
+                (true, true) => "enabled & active",
+                (true, false) => "enabled (unavailable)",
+                (false, _) => "disabled",
+            };
+            lines.push(Line::from(vec![
+                Span::styled(" Lookup:  ", theme::dim()),
+                Span::styled(&diag.address_lookup, Style::new().fg(theme::FG)),
+                Span::styled("  |  mDNS: ", theme::dim()),
+                Span::styled(
+                    mdns_text,
+                    if diag.mdns_enabled && !diag.mdns_active {
+                        Style::new().fg(theme::SYSTEM_MSG)
+                    } else {
+                        Style::new().fg(theme::FG)
+                    },
+                ),
+            ]));
+
+            // Seed peers
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!(" Seeds ({}):", diag.seeds.len()),
+                Style::new().fg(theme::ACCENT).bold(),
+            )));
+            if diag.seeds.is_empty() {
+                lines.push(Line::from(Span::styled("   (none)", theme::dim())));
+            } else {
+                for s in &diag.seeds {
+                    let short = crypto::to_hex(&s.peer.as_bytes()[..4]);
+                    let hint = s
+                        .relay_hint
+                        .as_ref()
+                        .map(|u| format!(" ({u})"))
+                        .unwrap_or_default();
+                    let (state_str, state_style) = match &s.state {
+                        SeedState::Connected => {
+                            ("connected".to_string(), Style::new().fg(theme::SELF_MSG))
+                        }
+                        SeedState::Dialing => {
+                            ("dialing".to_string(), Style::new().fg(theme::SYSTEM_MSG))
+                        }
+                        SeedState::Backoff {
+                            retry_in_secs,
+                            last_error,
+                        } => {
+                            let desc = match last_error {
+                                Some(e) => format!("retry in {retry_in_secs}s ({e})"),
+                                None => format!("retry in {retry_in_secs}s"),
+                            };
+                            (desc, Style::new().fg(theme::SYSTEM_MSG))
+                        }
+                        SeedState::Rejected(r) => {
+                            (format!("rejected: {r}"), Style::new().fg(theme::ERROR))
+                        }
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("   [{short}]"), Style::new().fg(theme::FG).bold()),
+                        Span::styled(hint, theme::dim()),
+                        Span::styled("  ", theme::dim()),
+                        Span::styled(state_str, state_style),
+                    ]));
+                }
+            }
+
+            // Connected peers
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " Connected Peers ({}/{} min):",
+                    diag.peer_links.len(),
+                    diag.min_degree
+                ),
+                Style::new().fg(theme::ACCENT).bold(),
+            )));
+            if diag.peer_links.is_empty() {
+                lines.push(Line::from(Span::styled("   (none)", theme::dim())));
+            } else {
+                for p in &diag.peer_links {
+                    let nick = app
+                        .members
+                        .iter()
+                        .find(|m| m.node_id == p.peer)
+                        .and_then(|m| m.nick.as_deref())
+                        .map(sanitize_text)
+                        .unwrap_or_else(|| crypto::to_hex(&p.peer.as_bytes()[..4]));
+                    let badge = p.selected_path.short_badge(p.rtt);
+                    let badge_style = match p.selected_path {
+                        LinkPathKind::Direct(_) => Style::new().fg(theme::SELF_MSG).bold(),
+                        LinkPathKind::Relayed(_) => Style::new().fg(theme::SYSTEM_MSG).bold(),
+                        LinkPathKind::Unknown => theme::dim(),
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("   {nick} "), Style::new().fg(theme::FG).bold()),
+                        Span::styled(badge, badge_style),
+                        Span::styled(format!("  {}", p.selected_path.describe()), theme::dim()),
+                    ]));
+                }
+            }
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " [r] refresh  [Up/Down] scroll  [Enter / Esc] close",
+        theme::dim(),
+    )));
+
+    let paragraph = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: false })
+        .scroll((app.diag_scroll, 0));
+    frame.render_widget(paragraph, area);
+}
+
 fn render_help(frame: &mut Frame) {
     let w = 66u16.min(frame.area().width.saturating_sub(2));
-    let h = 29u16.min(frame.area().height.saturating_sub(2));
+    let h = 31u16.min(frame.area().height.saturating_sub(2));
     let area = super::centered_rect(w, h, frame.area());
     frame.render_widget(Clear, area);
 
@@ -232,6 +454,10 @@ fn render_help(frame: &mut Frame) {
             Span::styled("Copy ticket / clear chat window", theme::dim()),
         ]),
         Line::from(vec![
+            Span::styled(" /diag  /status  ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Show network, relay & path diagnostics", theme::dim()),
+        ]),
+        Line::from(vec![
             Span::styled(" /help  /quit    ", Style::new().fg(theme::FG).bold()),
             Span::styled("Show help / exit (//text for literal /)", theme::dim()),
         ]),
@@ -255,6 +481,10 @@ fn render_help(frame: &mut Frame) {
         Line::from(vec![
             Span::styled(" F5 / Alt+K      ", Style::new().fg(theme::FG).bold()),
             Span::styled("Pending join requests (knocks)", theme::dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(" F6 / Alt+D      ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Network & path diagnostics (/diag)", theme::dim()),
         ]),
         Line::from(vec![
             Span::styled(" PgUp/PgDn       ", Style::new().fg(theme::FG).bold()),

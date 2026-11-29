@@ -8,8 +8,9 @@ use tracing::{info, warn};
 
 use crate::chat::actor::{ChatActor, ChatCommand};
 use crate::chat::message::DecryptedChatMessage;
-use crate::config::MeshConfig;
+use crate::config::{AddressLookupMode, MeshConfig};
 use crate::crypto::Keypair;
+use crate::diag::{NodeDiagnostics, PeerLinkDiag, RelayDiag};
 use crate::discovery::actor::{DiscoveryActor, DiscoveryCommand, SeedDiag};
 use crate::error::{MeshError, Result};
 use crate::event::MeshEvent;
@@ -34,6 +35,10 @@ pub struct MeshNode {
     mesh_id: [u8; 32],
     founder_pub_key: Option<[u8; 32]>,
     require_invitation: bool,
+    relay_mode_label: String,
+    address_lookup_label: String,
+    mdns_enabled: bool,
+    min_degree: usize,
     tcp: Arc<IrohTransport>,
     event_tx: broadcast::Sender<MeshEvent>,
     topology_cmd_tx: mpsc::Sender<TopologyCommand>,
@@ -61,6 +66,10 @@ impl MeshNode {
         let join_token = config.join_token.take().map(Zeroizing::new);
         let founder_pub_key = config.founder_pub_key;
         let require_invitation = config.require_invitation;
+        let relay_mode_label = format_relay_mode_label(&config.relay_mode);
+        let address_lookup_label = format_address_lookup_label(&config.address_lookup);
+        let mdns_enabled = config.enable_mdns;
+        let min_degree = config.min_degree;
         let secret_key = match seed_buf {
             Some(seed) => SecretKey::from_bytes(&seed),
             None => SecretKey::generate(),
@@ -234,6 +243,10 @@ impl MeshNode {
             mesh_id,
             founder_pub_key,
             require_invitation,
+            relay_mode_label,
+            address_lookup_label,
+            mdns_enabled,
+            min_degree,
             tcp,
             event_tx,
             topology_cmd_tx,
@@ -265,6 +278,50 @@ impl MeshNode {
     /// relays are disabled or the relay could not be reached / refused us.
     pub async fn wait_home_relay(&self, timeout: Duration) -> Option<iroh::RelayUrl> {
         self.tcp.wait_home_relay(timeout).await
+    }
+
+    /// Whether relays were explicitly disabled (`RelayMode::Disabled`).
+    pub fn relays_disabled(&self) -> bool {
+        self.tcp.relays_disabled()
+    }
+
+    /// Structured diagnostic status for each home relay observed by iroh.
+    pub fn relay_diagnostics(&self) -> Vec<RelayDiag> {
+        self.tcp.relay_diagnostics()
+    }
+
+    /// Wait up to `timeout` for either a connected home relay or an explicit
+    /// authentication refusal, returning the latest [`RelayDiag`] snapshot.
+    pub async fn wait_relay_or_auth_error(&self, timeout: Duration) -> Vec<RelayDiag> {
+        self.tcp.wait_relay_or_auth_error(timeout).await
+    }
+
+    /// Snapshot per-peer QUIC path and RTT telemetry for all admitted peers.
+    pub async fn peer_diagnostics(&self) -> Vec<PeerLinkDiag> {
+        self.tcp.peer_diagnostics().await
+    }
+
+    /// Collect a full live diagnostic snapshot of this node: bound sockets,
+    /// home relay status/errors, address lookup & mDNS state, seed status, and
+    /// per-peer QUIC path & RTT telemetry.
+    pub async fn diagnostics(&self) -> NodeDiagnostics {
+        let bound_sockets = self.tcp.bound_sockets();
+        let relay_status = self.tcp.relay_diagnostics();
+        let peer_links = self.tcp.peer_diagnostics().await;
+        let seeds = self.seed_status().await;
+        NodeDiagnostics {
+            node_id: self.id,
+            bound_sockets,
+            relay_mode: self.relay_mode_label.clone(),
+            relays_disabled: self.tcp.relays_disabled(),
+            relay_status,
+            address_lookup: self.address_lookup_label.clone(),
+            mdns_enabled: self.mdns_enabled,
+            mdns_active: self.tcp.mdns_active(),
+            seeds,
+            peer_links,
+            min_degree: self.min_degree,
+        }
     }
 
     /// A shareable ticket encoding this node's address, for bootstrapping peers.
@@ -743,5 +800,39 @@ impl MeshNode {
 
         info!("Mesh node {} shut down", self.id);
         Ok(())
+    }
+}
+
+fn format_relay_mode_label(mode: &iroh::RelayMode) -> String {
+    match mode {
+        iroh::RelayMode::Default => "default (n0)".into(),
+        iroh::RelayMode::Staging => "staging (n0)".into(),
+        iroh::RelayMode::Disabled => "disabled".into(),
+        iroh::RelayMode::Custom(map) => {
+            let urls: Vec<String> = map
+                .urls::<Vec<_>>()
+                .into_iter()
+                .map(|u| u.to_string())
+                .collect();
+            if urls.is_empty() {
+                "custom".into()
+            } else {
+                format!("custom ({})", urls.join(", "))
+            }
+        }
+    }
+}
+
+fn format_address_lookup_label(mode: &AddressLookupMode) -> String {
+    match mode {
+        AddressLookupMode::N0 => "n0 (DNS/pkarr)".into(),
+        AddressLookupMode::Custom {
+            pkarr_relay,
+            dns_origin,
+        } => match dns_origin {
+            Some(origin) => format!("custom ({pkarr_relay}, dns={origin})"),
+            None => format!("custom ({pkarr_relay})"),
+        },
+        AddressLookupMode::None => "none".into(),
     }
 }

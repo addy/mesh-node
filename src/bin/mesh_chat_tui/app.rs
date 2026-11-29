@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::io::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +17,9 @@ use mesh_node::netcfg::{
     DiscoverySettings, RelayBundle, RelayChoice, RelaySettings,
 };
 use mesh_node::protocol::messages::RejectReason;
-use mesh_node::{KnockInfo, MeshConfig, MeshNode, SeedState};
+use mesh_node::{
+    KnockInfo, MeshConfig, MeshNode, NodeDiagnostics, PeerLinkDiag, SeedState,
+};
 use ratatui::DefaultTerminal;
 use tokio::sync::broadcast;
 
@@ -35,11 +38,36 @@ pub enum Popup {
     Invite,
     Members,
     Knocks,
+    Diag,
     Help,
     Identity,
     Confirm(String),
     ConfirmRevoke { pub_key: [u8; 32], display: String },
     Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayHealth {
+    Connected,
+    Connecting,
+    Disabled,
+    Error(String),
+}
+
+pub fn derive_relay_health(diag: &NodeDiagnostics) -> RelayHealth {
+    if diag.relays_disabled {
+        return RelayHealth::Disabled;
+    }
+    if diag.relay_status.iter().any(|r| r.connected) {
+        return RelayHealth::Connected;
+    }
+    if diag.relay_status.iter().any(|r| r.auth_denied) {
+        return RelayHealth::Error("relay auth denied".into());
+    }
+    if diag.relay_status.iter().any(|r| r.last_error.is_some()) {
+        return RelayHealth::Error("relay error".into());
+    }
+    RelayHealth::Connecting
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +102,7 @@ pub enum Action {
         include_relay_token: bool,
     },
     RefreshKnocks,
+    RefreshDiagnostics,
     ApproveJoin(NodeId),
     DenyJoin(NodeId),
     AddSeed(EndpointTicket),
@@ -112,6 +141,11 @@ pub struct App {
     pub members: Vec<MemberInfo>,
     pub pending_knocks: Vec<KnockInfo>,
     pub knocks_selected: usize,
+    pub peer_links: HashMap<NodeId, PeerLinkDiag>,
+    pub diagnostics: Option<NodeDiagnostics>,
+    pub relay_health: RelayHealth,
+    pub min_degree: usize,
+    pub diag_scroll: u16,
 
     pub popup: Option<Popup>,
     pub popup_input: TextInput,
@@ -160,6 +194,11 @@ impl App {
             members: Vec::new(),
             pending_knocks: Vec::new(),
             knocks_selected: 0,
+            peer_links: HashMap::new(),
+            diagnostics: None,
+            relay_health: RelayHealth::Connecting,
+            min_degree: 2,
+            diag_scroll: 0,
             popup: None,
             popup_input: TextInput::new(),
             status: None,
@@ -428,6 +467,8 @@ impl App {
         self.relay_label = describe_home_relay(node.home_relay().as_ref(), &relay_mode);
         self.relay_mode = Some(relay_mode);
         self.connection_count = node.connections().await.len();
+        let initial_diag = node.diagnostics().await;
+        self.apply_diagnostics(initial_diag);
         // Subscribe, then snapshot: peers that joined while start() was blocked
         // on its readiness wait emitted their NodeJoined before we subscribed.
         let (rx, members) = node.subscribe_with_members().await;
@@ -450,6 +491,17 @@ impl App {
         };
         self.set_status(status);
         Ok(rx)
+    }
+
+    pub fn apply_diagnostics(&mut self, diag: NodeDiagnostics) {
+        self.relay_health = derive_relay_health(&diag);
+        self.min_degree = diag.min_degree;
+        self.peer_links = diag
+            .peer_links
+            .iter()
+            .map(|p| (p.peer, p.clone()))
+            .collect();
+        self.diagnostics = Some(diag);
     }
 
     fn sort_members(&mut self) {
@@ -567,16 +619,18 @@ impl App {
                         let ticket = node.ticket().to_string();
                         let home_relay = node.home_relay();
                         let knocks = node.pending_knocks().await;
-                        Some((members, conn_count, ticket, home_relay, knocks))
+                        let diag = node.diagnostics().await;
+                        Some((members, conn_count, ticket, home_relay, knocks, diag))
                     }
                     None => None,
                 };
-                if let Some((members, conn_count, ticket, home_relay, knocks)) = snapshot {
+                if let Some((members, conn_count, ticket, home_relay, knocks, diag)) = snapshot {
                     self.members = members;
                     self.sort_members();
                     self.connection_count = conn_count;
                     self.our_ticket = Some(ticket);
                     self.pending_knocks = knocks;
+                    self.apply_diagnostics(diag);
                     if !self.pending_knocks.is_empty() {
                         self.knocks_selected = self
                             .knocks_selected
@@ -703,6 +757,24 @@ impl App {
                             .min(self.pending_knocks.len().saturating_sub(1));
                     } else {
                         self.knocks_selected = 0;
+                    }
+                }
+            }
+            Action::RefreshDiagnostics => {
+                let snapshot = match &self.node {
+                    Some(node) => {
+                        let diag = node.diagnostics().await;
+                        let home_relay = node.home_relay();
+                        let conn_count = node.connections().await.len();
+                        Some((diag, home_relay, conn_count))
+                    }
+                    None => None,
+                };
+                if let Some((diag, home_relay, conn_count)) = snapshot {
+                    self.connection_count = conn_count;
+                    self.apply_diagnostics(diag);
+                    if let Some(mode) = &self.relay_mode {
+                        self.relay_label = describe_home_relay(home_relay.as_ref(), mode);
                     }
                 }
             }
@@ -959,6 +1031,11 @@ impl App {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn handle_key_for_test(&mut self, key: KeyEvent) {
+        self.handle_crossterm_event(Event::Key(key));
     }
 
     fn handle_crossterm_event(&mut self, event: Event) {
@@ -1249,10 +1326,22 @@ impl App {
             KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::ALT) => {
                 self.open_knocks_popup();
             }
+            KeyCode::F(6) => {
+                self.open_diag_popup();
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.open_diag_popup();
+            }
             _ => {
                 self.input.handle_key(key);
             }
         }
+    }
+
+    fn open_diag_popup(&mut self) {
+        self.diag_scroll = 0;
+        self.popup = Some(Popup::Diag);
+        self.pending_actions.push(Action::RefreshDiagnostics);
     }
 
     fn open_knocks_popup(&mut self) {
@@ -1378,6 +1467,27 @@ impl App {
                 }
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') => {
                     self.popup = None;
+                }
+                _ => {}
+            },
+            Some(Popup::Diag) => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                    self.popup = None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.diag_scroll = self.diag_scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.diag_scroll = self.diag_scroll.saturating_add(1);
+                }
+                KeyCode::PageUp => {
+                    self.diag_scroll = self.diag_scroll.saturating_sub(8);
+                }
+                KeyCode::PageDown => {
+                    self.diag_scroll = self.diag_scroll.saturating_add(8);
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    self.pending_actions.push(Action::RefreshDiagnostics);
                 }
                 _ => {}
             },
@@ -1547,6 +1657,9 @@ impl App {
                 }
                 "/quit" => {
                     self.should_quit = true;
+                }
+                "/diag" | "/status" => {
+                    self.open_diag_popup();
                 }
                 _ => {
                     self.set_status(format!("Unknown command '{cmd}'. Type /help"));

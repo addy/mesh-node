@@ -1,6 +1,7 @@
 pub mod chat;
 pub mod config;
 pub mod crypto;
+pub mod diag;
 pub mod discovery;
 pub mod error;
 pub mod event;
@@ -16,6 +17,10 @@ pub mod topology;
 pub mod transport;
 
 pub use config::MeshConfig;
+pub use diag::{
+    run_doctor, CheckStatus, DoctorReport, DoctorStage, LinkPathKind, NodeDiagnostics,
+    PeerLinkDiag, RelayDiag,
+};
 pub use discovery::actor::{SeedDiag, SeedState};
 pub use error::{MeshError, Result};
 pub use event::MeshEvent;
