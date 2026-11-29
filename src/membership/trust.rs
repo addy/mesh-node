@@ -9,7 +9,7 @@ use tracing::warn;
 
 use crate::error::{MeshError, Result};
 use crate::identity::NodeId;
-use crate::invitation::{self, Invitation, Revocation, Role, TrustRecord};
+use crate::invitation::{self, Invitation, KeyRotation, Revocation, Role, TrustRecord};
 
 /// Maximum number of verified trust records held in a [`TrustStore`].
 pub const MAX_TRUST_RECORDS: usize = 4_096;
@@ -31,7 +31,10 @@ struct TrustEvaluation {
     depth: HashMap<[u8; 32], usize>,
     /// Forward edges (`depth[u] < depth[v]`) in the BFS invitation DAG from roots.
     forward_children: HashMap<[u8; 32], HashSet<[u8; 32]>>,
+    /// All revoked or rotation-retired keys (cannot authenticate or receive traffic).
     revoked: HashSet<[u8; 32]>,
+    /// Applied `(old_pub_key, new_pub_key)` planned key rotations.
+    rotations: HashSet<([u8; 32], [u8; 32])>,
     authorized_records: HashSet<[u8; 32]>,
 }
 
@@ -187,7 +190,8 @@ impl TrustStore {
                     let depth = eval.depth.get(&inv.sponsor_pub_key).copied().unwrap_or(usize::MAX);
                     (0u8, depth, rec)
                 }
-                TrustRecord::Revocation(_) => (1u8, usize::MAX, rec),
+                TrustRecord::KeyRotation(rot) => (1u8, rot.seq as usize, rec),
+                TrustRecord::Revocation(_) => (2u8, usize::MAX, rec),
             })
             .collect();
 
@@ -294,20 +298,71 @@ impl TrustStore {
         Ok(!was_revoked)
     }
 
+    /// Validate and insert a locally created dual-signed [`KeyRotation`].
+    /// Returns `Ok(true)` if newly inserted and authorized.
+    pub fn insert_local_key_rotation(&mut self, rot: KeyRotation, now_ms: u64) -> Result<bool> {
+        if rot.mesh_id != self.mesh_id {
+            return Err(MeshError::Unauthorized(
+                "key rotation mesh_id mismatch".into(),
+            ));
+        }
+        if !invitation::verify_key_rotation(&rot) {
+            return Err(MeshError::Unauthorized(
+                "invalid, self-targeted, or single-signed key rotation".into(),
+            ));
+        }
+        let eval = self.evaluate_records(&self.records, now_ms);
+        if eval.revoked.contains(&rot.old_pub_key) {
+            return Err(MeshError::Unauthorized(
+                "old key is already revoked or retired".into(),
+            ));
+        }
+        if eval.revoked.contains(&rot.new_pub_key) {
+            return Err(MeshError::Unauthorized(
+                "new key is revoked or already retired".into(),
+            ));
+        }
+        if !eval.roles.contains_key(&rot.old_pub_key) {
+            return Err(MeshError::Unauthorized(
+                "old key does not hold a valid mesh role".into(),
+            ));
+        }
+        let record = TrustRecord::KeyRotation(rot);
+        let id = record.record_id();
+        if self.records.contains_key(&id) {
+            return Ok(false);
+        }
+        if self.records.len() >= MAX_TRUST_RECORDS {
+            return Err(MeshError::Config("trust store capacity reached".into()));
+        }
+        self.records.insert(id, record);
+        self.persist_if_configured();
+        Ok(true)
+    }
+
     /// Verify and merge incoming [`TrustRecord`]s (from gossip or disk).
     ///
     /// Evaluates the combined graph in a fixed-point pass so out-of-order
-    /// delegation chains (`[Admin->Member, Founder->Admin]`) converge in a
-    /// single batch while outsider-signed / unauthorized records are rejected
-    /// and never occupy store capacity.
+    /// delegation chains (`[Admin->Member, Founder->Admin]`) and key rotations
+    /// converge in a single batch while outsider-signed / unauthorized records
+    /// are rejected and never occupy store capacity.
     ///
     /// Returns the public keys that newly transitioned from non-revoked to revoked.
     pub fn apply_records(&mut self, incoming: Vec<TrustRecord>, now_ms: u64) -> Vec<[u8; 32]> {
+        self.apply_records_detailed(incoming, now_ms).0
+    }
+
+    /// Like [`Self::apply_records`], returning `(newly_revoked_pub_keys, newly_applied_rotations)`.
+    pub fn apply_records_detailed(
+        &mut self,
+        incoming: Vec<TrustRecord>,
+        now_ms: u64,
+    ) -> (Vec<[u8; 32]>, Vec<([u8; 32], [u8; 32])>) {
         if incoming.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
 
-        let revoked_before = self.evaluate_records(&self.records, now_ms).revoked;
+        let before = self.evaluate_records(&self.records, now_ms);
 
         let mut candidates: HashMap<[u8; 32], TrustRecord> = HashMap::new();
         for rec in incoming.into_iter().take(MAX_TRUST_RECORDS) {
@@ -320,6 +375,7 @@ impl TrustStore {
                     invitation::verify_revocation(rev)
                         && self.founder_pub_key.is_none_or(|f| rev.revoked_pub_key != f)
                 }
+                TrustRecord::KeyRotation(rot) => invitation::verify_key_rotation(rot),
             };
             if !valid {
                 continue;
@@ -332,7 +388,7 @@ impl TrustStore {
         }
 
         if candidates.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
 
         // Evaluate combined records (existing + cryptographically valid candidates).
@@ -358,15 +414,23 @@ impl TrustStore {
             self.persist_if_configured();
         }
 
-        let revoked_after = self.evaluate_records(&self.records, now_ms).revoked;
-        revoked_after
+        let after = self.evaluate_records(&self.records, now_ms);
+        let newly_revoked = after
+            .revoked
             .into_iter()
-            .filter(|pk| !revoked_before.contains(pk))
-            .collect()
+            .filter(|pk| !before.revoked.contains(pk))
+            .collect();
+        let newly_rotated = after
+            .rotations
+            .into_iter()
+            .filter(|pair| !before.rotations.contains(pair))
+            .collect();
+        (newly_revoked, newly_rotated)
     }
 
     /// Compute the effective trust graph (roots, roles, BFS depths, forward
-    /// sponsor DAG, active revocations, and authorized record IDs) at `now_ms`.
+    /// sponsor DAG, active revocations, applied key rotations, and authorized
+    /// record IDs) at `now_ms`.
     fn evaluate_records(
         &self,
         records: &HashMap<[u8; 32], TrustRecord>,
@@ -374,6 +438,7 @@ impl TrustStore {
     ) -> TrustEvaluation {
         let mut valid_invs: Vec<([u8; 32], &Invitation)> = Vec::new();
         let mut valid_revs: Vec<([u8; 32], &Revocation)> = Vec::new();
+        let mut valid_rots: Vec<([u8; 32], &KeyRotation)> = Vec::new();
 
         for (&id, rec) in records {
             if *rec.mesh_id() != self.mesh_id {
@@ -390,45 +455,126 @@ impl TrustStore {
                         valid_revs.push((id, rev));
                     }
                 }
+                TrustRecord::KeyRotation(rot) => {
+                    if invitation::verify_key_rotation(rot) {
+                        valid_rots.push((id, rot));
+                    }
+                }
             }
         }
+        // Sort rotations deterministically by `(seq, record_id)` so conflicting rotations
+        // for the same `old_pub_key` resolve identically across all nodes.
+        valid_rots.sort_by_key(|(id, rot)| (rot.seq, *id));
 
-        // Determine trusted roots.
-        let roots: HashSet<[u8; 32]> = match self.founder_pub_key {
+        // Determine initial trusted roots.
+        let mut roots: HashSet<[u8; 32]> = match self.founder_pub_key {
             Some(founder) => HashSet::from([founder]),
             None => self.compute_unpinned_roots(&valid_invs),
         };
 
-        let mut revoked: HashSet<[u8; 32]> = HashSet::new();
+        // `explicitly_revoked`: revoked via `Revocation` (invitations by them are invalidated).
+        // `retired`: retired old keys from planned `KeyRotation` (cannot authenticate/act,
+        //   but historical invitations authored before rotation keep existing members admitted).
+        let mut explicitly_revoked: HashSet<[u8; 32]> = HashSet::new();
+        let mut retired: HashSet<[u8; 32]> = HashSet::new();
+        let mut rotated_grants: HashMap<[u8; 32], (Role, usize)> = HashMap::new();
+        let mut applied_rotations: HashSet<([u8; 32], [u8; 32])> = HashSet::new();
         let mut authorized_revs: HashSet<[u8; 32]> = HashSet::new();
+        let mut authorized_rots: HashSet<[u8; 32]> = HashSet::new();
 
-        // Fixed-point loop: compute roles/DAG excluding currently-revoked keys,
-        // then apply all revocations authorized under that graph, repeating
-        // until no new keys are revoked.
+        // Fixed-point loop: compute roles/DAG, apply authorized KeyRotations and Revocations,
+        // repeating until convergence.
         let (roles, depth, forward_children, authorized_invs) = loop {
-            let (roles, depth, forward_children, authorized_invs) =
-                compute_invitation_dag(&roots, &valid_invs, &revoked);
+            let (roles, depth, mut forward_children, authorized_invs) =
+                compute_invitation_dag(&roots, &rotated_grants, &valid_invs, &explicitly_revoked);
 
-            let snapshot = TrustEvaluation {
-                roots: roots.clone(),
-                roles,
-                depth,
-                forward_children,
-                revoked: revoked.clone(),
-                authorized_records: HashSet::new(),
-            };
-
-            let mut newly_revoked = Vec::new();
-            for &(rev_id, rev) in &valid_revs {
-                if snapshot.is_revocation_authorized(rev) {
-                    authorized_revs.insert(rev_id);
-                    if !revoked.contains(&rev.revoked_pub_key) {
-                        newly_revoked.push(rev.revoked_pub_key);
-                    }
+            // Propagate parent -> old forward edges to parent -> new for rotated keys so
+            // member subtree revocation authority survives a child's key rotation.
+            for &(old_pk, new_pk) in &applied_rotations {
+                let parents: Vec<[u8; 32]> = forward_children
+                    .iter()
+                    .filter(|(_, children)| children.contains(&old_pk))
+                    .map(|(p, _)| *p)
+                    .collect();
+                for parent in parents {
+                    forward_children.entry(parent).or_default().insert(new_pk);
                 }
             }
 
-            if newly_revoked.is_empty() {
+            let all_revoked: HashSet<[u8; 32]> =
+                explicitly_revoked.union(&retired).copied().collect();
+
+            // Active roots (non-retired founders) cannot be revoked.
+            let active_roots: HashSet<[u8; 32]> =
+                roots.difference(&retired).copied().collect();
+
+            let snapshot = TrustEvaluation {
+                roots: active_roots,
+                roles,
+                depth,
+                forward_children,
+                revoked: all_revoked,
+                rotations: applied_rotations.clone(),
+                authorized_records: HashSet::new(),
+            };
+
+            // 1. Apply authorized Revocations FIRST so a revoked key can never
+            //    escape revocation via a competing KeyRotation.
+            let mut rev_progressed = false;
+            for &(rev_id, rev) in &valid_revs {
+                if snapshot.is_revocation_authorized(rev) {
+                    authorized_revs.insert(rev_id);
+                    if explicitly_revoked.insert(rev.revoked_pub_key) {
+                        rev_progressed = true;
+                    }
+                }
+            }
+            if rev_progressed {
+                continue;
+            }
+
+            // 2. Only once all currently authorized Revocations have settled,
+            //    apply authorized planned KeyRotations where `old_pub_key` still
+            //    holds a valid, non-revoked, non-retired role.
+            let mut rot_progressed = false;
+            for &(rot_id, rot) in &valid_rots {
+                if authorized_rots.contains(&rot_id) {
+                    continue;
+                }
+                if explicitly_revoked.contains(&rot.old_pub_key)
+                    || retired.contains(&rot.old_pub_key)
+                    || explicitly_revoked.contains(&rot.new_pub_key)
+                    || retired.contains(&rot.new_pub_key)
+                {
+                    continue;
+                }
+                let Some(&old_role) = snapshot.roles.get(&rot.old_pub_key) else {
+                    continue;
+                };
+                let old_depth = snapshot.depth.get(&rot.old_pub_key).copied().unwrap_or(0);
+
+                authorized_rots.insert(rot_id);
+                retired.insert(rot.old_pub_key);
+                applied_rotations.insert((rot.old_pub_key, rot.new_pub_key));
+
+                if old_role == Role::Founder || roots.contains(&rot.old_pub_key) {
+                    roots.insert(rot.new_pub_key);
+                }
+                rotated_grants
+                    .entry(rot.new_pub_key)
+                    .and_modify(|(r, d)| {
+                        if old_role.rank() > r.rank() {
+                            *r = old_role;
+                        }
+                        if old_depth < *d {
+                            *d = old_depth;
+                        }
+                    })
+                    .or_insert((old_role, old_depth));
+                rot_progressed = true;
+            }
+
+            if !rot_progressed {
                 break (
                     snapshot.roles,
                     snapshot.depth,
@@ -436,13 +582,12 @@ impl TrustStore {
                     authorized_invs,
                 );
             }
-            for pk in newly_revoked {
-                revoked.insert(pk);
-            }
         };
 
+        let revoked: HashSet<[u8; 32]> = explicitly_revoked.union(&retired).copied().collect();
         let mut authorized_records = authorized_invs;
         authorized_records.extend(authorized_revs);
+        authorized_records.extend(authorized_rots);
 
         TrustEvaluation {
             roots,
@@ -450,6 +595,7 @@ impl TrustStore {
             depth,
             forward_children,
             revoked,
+            rotations: applied_rotations,
             authorized_records,
         }
     }
@@ -519,11 +665,12 @@ impl TrustStore {
     }
 }
 
-/// Build the BFS invitation DAG and role map starting from `roots`, skipping
-/// any key in `revoked`.
+/// Build the BFS invitation DAG and role map starting from `roots` and
+/// `rotated_grants`, skipping any key in `revoked`.
 #[allow(clippy::type_complexity)]
 fn compute_invitation_dag(
     roots: &HashSet<[u8; 32]>,
+    rotated_grants: &HashMap<[u8; 32], (Role, usize)>,
     valid_invs: &[([u8; 32], &Invitation)],
     revoked: &HashSet<[u8; 32]>,
 ) -> (
@@ -540,6 +687,27 @@ fn compute_invitation_dag(
     for &r in roots {
         roles.insert(r, Role::Founder);
         depth.insert(r, 0);
+    }
+    for (&pk, &(role, d)) in rotated_grants {
+        if revoked.contains(&pk) {
+            continue;
+        }
+        roles
+            .entry(pk)
+            .and_modify(|existing| {
+                if role.rank() > existing.rank() {
+                    *existing = role;
+                }
+            })
+            .or_insert(role);
+        depth
+            .entry(pk)
+            .and_modify(|existing| {
+                if d < *existing {
+                    *existing = d;
+                }
+            })
+            .or_insert(d);
     }
 
     // Repeatedly relax invitations until fixed point (handles arbitrary chain
@@ -1199,5 +1367,96 @@ mod tests {
         // Even if someone tried inserting an invitation for a revoked key, TrustStore rejects it too.
         let inv2 = create_invitation(&founder, mesh_id, mallory.pub_key_bytes(), Role::Member, 300, None);
         assert!(trust.insert_local_invitation(inv2, 300).is_err());
+    }
+
+    #[test]
+    fn key_rotation_transfers_member_admin_and_founder_authority_and_retires_old_keys() {
+        let founder_old = Keypair::generate();
+        let founder_new = Keypair::generate();
+        let admin_old = Keypair::generate();
+        let admin_new = Keypair::generate();
+        let member_old = Keypair::generate();
+        let member_new = Keypair::generate();
+        let outsider_old = Keypair::generate();
+        let outsider_new = Keypair::generate();
+        let mesh_id = founder_old.pub_key_bytes();
+
+        let mut store = TrustStore::new(founder_old.pub_key_bytes(), Some(mesh_id), None);
+
+        // Founder invites Admin and Member.
+        store
+            .insert_local_invitation(
+                create_invitation(&founder_old, mesh_id, admin_old.pub_key_bytes(), Role::Admin, 100, None),
+                100,
+            )
+            .unwrap();
+        store
+            .insert_local_invitation(
+                create_invitation(&admin_old, mesh_id, member_old.pub_key_bytes(), Role::Member, 110, None),
+                110,
+            )
+            .unwrap();
+
+        // 1. Member rotates old -> new.
+        let rot_m = invitation::create_key_rotation_at(&member_old, &member_new, mesh_id, 1, 200);
+        let (revoked, rotated) =
+            store.apply_records_detailed(vec![TrustRecord::KeyRotation(rot_m)], 200);
+        assert_eq!(revoked, vec![member_old.pub_key_bytes()]);
+        assert_eq!(
+            rotated,
+            vec![(member_old.pub_key_bytes(), member_new.pub_key_bytes())]
+        );
+        assert_eq!(store.role_of(&member_new.pub_key_bytes(), 200), Some(Role::Member));
+        assert!(store.is_invited(&member_new.pub_key_bytes(), 200));
+        assert!(!store.is_invited(&member_old.pub_key_bytes(), 200));
+        assert!(store.is_revoked(&member_old.pub_key_bytes(), 200));
+
+        // 2. Admin rotates old -> new: retains Admin authority, old retired, member_new stays admitted!
+        let rot_a = invitation::create_key_rotation_at(&admin_old, &admin_new, mesh_id, 1, 300);
+        store.apply_records(vec![TrustRecord::KeyRotation(rot_a)], 300);
+        assert_eq!(store.role_of(&admin_new.pub_key_bytes(), 300), Some(Role::Admin));
+        assert!(store.is_revoked(&admin_old.pub_key_bytes(), 300));
+        assert_eq!(
+            store.role_of(&member_new.pub_key_bytes(), 300),
+            Some(Role::Member),
+            "existing members invited by rotated Admin must remain admitted"
+        );
+        // Rotated Admin can invite new members!
+        let late_member = Keypair::generate();
+        store
+            .insert_local_invitation(
+                create_invitation(&admin_new, mesh_id, late_member.pub_key_bytes(), Role::Member, 310, None),
+                310,
+            )
+            .unwrap();
+        assert_eq!(store.role_of(&late_member.pub_key_bytes(), 310), Some(Role::Member));
+
+        // 3. Founder rotates old -> new: new Founder gets Role::Founder in roots, old Founder retired!
+        let rot_f = invitation::create_key_rotation_at(&founder_old, &founder_new, mesh_id, 1, 400);
+        store.apply_records(vec![TrustRecord::KeyRotation(rot_f)], 400);
+        assert_eq!(store.role_of(&founder_new.pub_key_bytes(), 400), Some(Role::Founder));
+        assert!(store.is_revoked(&founder_old.pub_key_bytes(), 400));
+        assert!(!store.is_invited(&founder_old.pub_key_bytes(), 400));
+        // Admin cannot revoke rotated Founder!
+        let bad_rev = create_revocation(&admin_new, mesh_id, founder_new.pub_key_bytes(), 410);
+        store.apply_records(vec![TrustRecord::Revocation(bad_rev)], 410);
+        assert_eq!(store.role_of(&founder_new.pub_key_bytes(), 410), Some(Role::Founder));
+        // Rotated Founder CAN revoke Admin!
+        let good_rev = create_revocation(&founder_new, mesh_id, admin_new.pub_key_bytes(), 420);
+        store.apply_records(vec![TrustRecord::Revocation(good_rev)], 420);
+        assert!(store.is_revoked(&admin_new.pub_key_bytes(), 420));
+
+        // 4. Outsider rotation and single-signed/forged rotation are rejected!
+        let rot_outsider =
+            invitation::create_key_rotation_at(&outsider_old, &outsider_new, mesh_id, 1, 500);
+        store.apply_records(vec![TrustRecord::KeyRotation(rot_outsider)], 500);
+        assert!(!store.is_invited(&outsider_new.pub_key_bytes(), 500));
+
+        // Revoked key cannot escape revocation by rotating!
+        let escape_kp = Keypair::generate();
+        let rot_escape =
+            invitation::create_key_rotation_at(&admin_new, &escape_kp, mesh_id, 2, 510);
+        store.apply_records(vec![TrustRecord::KeyRotation(rot_escape)], 510);
+        assert!(!store.is_invited(&escape_kp.pub_key_bytes(), 510));
     }
 }

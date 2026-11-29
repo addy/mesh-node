@@ -113,6 +113,9 @@ pub struct MeshConfig {
     /// Optional single-use / bounded-use 32-byte join capability consumed on
     /// initial connect and zeroized once admitted (never persisted).
     pub join_token: Option<[u8; 32]>,
+    /// Strict zero-retention forward secrecy mode: when `true`, `ChatActor`
+    /// never stores decrypted messages in `ChatHistory` and refuses `SyncRequest`.
+    pub ephemeral_mode: bool,
 }
 
 impl std::fmt::Debug for MeshConfig {
@@ -149,6 +152,7 @@ impl std::fmt::Debug for MeshConfig {
             .field("trust_store_path", &self.trust_store_path)
             .field("initial_nick", &self.initial_nick)
             .field("join_token", &self.join_token.map(|_| "<redacted>"))
+            .field("ephemeral_mode", &self.ephemeral_mode)
             .finish()
     }
 }
@@ -190,6 +194,7 @@ impl Default for MeshConfig {
             trust_store_path: None,
             initial_nick: None,
             join_token: None,
+            ephemeral_mode: false,
         }
     }
 }

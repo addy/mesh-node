@@ -7,12 +7,13 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::chat::actor::ChatControl;
 use crate::config::MeshConfig;
 use crate::crypto::Keypair;
 use crate::error::{MeshError, Result};
 use crate::event::MeshEvent;
 use crate::identity::{EndpointId, NodeId, NodeInfo};
-use crate::invitation::{self, Invitation, Revocation, Role, TrustRecord};
+use crate::invitation::{self, Invitation, KeyRotation, Revocation, Role, TrustRecord};
 use crate::membership::phi::PhiAccrualDetector;
 use crate::membership::state::{generation_of, wall_clock_generation, Forget, ScuttlebuttState};
 use crate::membership::trust::{JoinTokenStore, TrustStore, MAX_TRUST_RECORDS_PER_DELTA};
@@ -45,6 +46,10 @@ pub enum MembershipQuery {
         revocation: Revocation,
         reply: oneshot::Sender<Result<()>>,
     },
+    RotateKey {
+        rotation: KeyRotation,
+        reply: oneshot::Sender<Result<()>>,
+    },
     CheckInvitation {
         pub_key: [u8; 32],
         reply: oneshot::Sender<bool>,
@@ -52,6 +57,10 @@ pub enum MembershipQuery {
     GetPubKey {
         node_id: NodeId,
         reply: oneshot::Sender<Option<[u8; 32]>>,
+    },
+    GetPrekey {
+        node_id: NodeId,
+        reply: oneshot::Sender<Option<Vec<u8>>>,
     },
     GetAllPubKeys {
         reply: oneshot::Sender<Vec<(NodeId, [u8; 32])>>,
@@ -111,6 +120,7 @@ pub struct MembershipActor {
     event_tx: broadcast::Sender<MeshEvent>,
     topology_ctrl_tx: mpsc::Sender<TopologyControl>,
     plumtree_ctrl_tx: mpsc::Sender<PlumtreeControl>,
+    chat_ctrl_tx: mpsc::Sender<ChatControl>,
     msg_rx: mpsc::Receiver<InboundMessage>,
     alive_query_rx: mpsc::Receiver<AliveQuery>,
     membership_query_rx: mpsc::Receiver<MembershipQuery>,
@@ -130,6 +140,7 @@ impl MembershipActor {
         event_tx: broadcast::Sender<MeshEvent>,
         topology_ctrl_tx: mpsc::Sender<TopologyControl>,
         plumtree_ctrl_tx: mpsc::Sender<PlumtreeControl>,
+        chat_ctrl_tx: mpsc::Sender<ChatControl>,
         msg_rx: mpsc::Receiver<InboundMessage>,
         alive_query_rx: mpsc::Receiver<AliveQuery>,
         membership_query_rx: mpsc::Receiver<MembershipQuery>,
@@ -170,6 +181,7 @@ impl MembershipActor {
             event_tx,
             topology_ctrl_tx,
             plumtree_ctrl_tx,
+            chat_ctrl_tx,
             msg_rx,
             alive_query_rx,
             membership_query_rx,
@@ -280,6 +292,7 @@ impl MembershipActor {
                     self.phi.record_seen(sender, self.now_ms());
                     let _ = self.event_tx.send(MeshEvent::NodeJoined(sender));
                     let _ = self.event_tx.send(MeshEvent::MembershipChanged);
+                    send_control(&self.chat_ctrl_tx, ChatControl::PeerJoined(sender));
                 }
             }
 
@@ -299,8 +312,19 @@ impl MembershipActor {
                     return;
                 }
 
-                // 1. Apply durable trust records first (invitations + revocations).
-                let newly_revoked = self.trust_store.apply_records(trust_records, wall_ms);
+                // 1. Apply durable trust records first (invitations, key rotations, revocations).
+                let (newly_revoked, newly_rotated) =
+                    self.trust_store.apply_records_detailed(trust_records, wall_ms);
+                for (old_pk, new_pk) in newly_rotated {
+                    if let (Ok(old_ep), Ok(new_ep)) =
+                        (EndpointId::from_bytes(&old_pk), EndpointId::from_bytes(&new_pk))
+                    {
+                        let _ = self.event_tx.send(MeshEvent::KeyRotated {
+                            old_peer: NodeId(old_ep),
+                            new_peer: NodeId(new_ep),
+                        });
+                    }
+                }
                 for revoked_pk in newly_revoked {
                     self.enforce_revocation(revoked_pk);
                 }
@@ -344,6 +368,7 @@ impl MembershipActor {
                     if !previously_known.contains(node_id) {
                         self.phi.record_seen(*node_id, now_ms);
                         let _ = self.event_tx.send(MeshEvent::NodeJoined(*node_id));
+                        send_control(&self.chat_ctrl_tx, ChatControl::PeerJoined(*node_id));
                     }
                 }
 
@@ -396,6 +421,7 @@ impl MembershipActor {
             &self.plumtree_ctrl_tx,
             PlumtreeControl::PeerRevoked(revoked_id),
         );
+        send_control(&self.chat_ctrl_tx, ChatControl::PeerRevoked(revoked_id));
     }
 
     async fn gossip_round(&mut self) {
@@ -509,6 +535,37 @@ impl MembershipActor {
                     }
                 }
             }
+            MembershipQuery::RotateKey { rotation, reply } => {
+                let old_pk = rotation.old_pub_key;
+                let new_pk = rotation.new_pub_key;
+                let rec = TrustRecord::KeyRotation(rotation.clone());
+                let res = self.trust_store.insert_local_key_rotation(rotation, wall_ms);
+                match res {
+                    Ok(was_new) => {
+                        if was_new {
+                            let delta = Message::ScuttlebuttDelta {
+                                from: self.our_id,
+                                deltas: Vec::new(),
+                                trust_records: vec![rec],
+                            };
+                            self.tcp.broadcast_msg(delta).await;
+                            if let (Ok(old_ep), Ok(new_ep)) =
+                                (EndpointId::from_bytes(&old_pk), EndpointId::from_bytes(&new_pk))
+                            {
+                                let _ = self.event_tx.send(MeshEvent::KeyRotated {
+                                    old_peer: NodeId(old_ep),
+                                    new_peer: NodeId(new_ep),
+                                });
+                            }
+                            self.enforce_revocation(old_pk);
+                        }
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
             MembershipQuery::CheckInvitation { pub_key, reply } => {
                 let invited = self.trust_store.is_invited(&pub_key, wall_ms);
                 let _ = reply.send(invited);
@@ -518,6 +575,16 @@ impl MembershipActor {
                     && !self.trust_store.is_revoked(node_id.as_bytes(), wall_ms))
                 .then(|| *node_id.as_bytes());
                 let _ = reply.send(pub_key);
+            }
+            MembershipQuery::GetPrekey { node_id, reply } => {
+                let prekey = if self.trust_store.is_revoked(node_id.as_bytes(), wall_ms) {
+                    None
+                } else {
+                    self.state
+                        .get(&node_id, "prekey")
+                        .map(|(val, _)| val.to_vec())
+                };
+                let _ = reply.send(prekey);
             }
             MembershipQuery::GetAllPubKeys { reply } => {
                 let pub_keys: Vec<(NodeId, [u8; 32])> = self

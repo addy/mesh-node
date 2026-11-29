@@ -12,9 +12,13 @@ use crate::chat::message::*;
 use crate::crypto::{self, Keypair};
 use crate::error::{MeshError, Result};
 use crate::event::MeshEvent;
-use crate::identity::NodeId;
+use crate::identity::{EndpointId, NodeId};
 use crate::membership::actor::MembershipQuery;
 use crate::plumtree::actor::PlumtreeCommand;
+use crate::ratchet::{
+    sender_key_aad, DoubleRatchetSession, LocalSenderKey, PeerRatchetSessions, RemoteSenderKey,
+    SenderKeyDistribution, SignedPreKeyBundle,
+};
 
 /// Maximum future clock skew tolerated on incoming chat messages (5 minutes).
 pub const MAX_FUTURE_SKEW_MS: u64 = 300_000;
@@ -32,6 +36,30 @@ const TYPING_TX_COOLDOWN: Duration = Duration::from_secs(3);
 const TYPING_RX_COOLDOWN: Duration = Duration::from_secs(2);
 /// Maximum entries tracked in typing rate-limit maps.
 const MAX_TYPING_ENTRIES: usize = 512;
+/// Maximum recent Signed PreKey secrets retained in RAM (current + 1 previous for in-flight X3DH).
+const MAX_PREKEYS_IN_RAM: usize = 2;
+/// Maximum pairwise Double Ratchet sessions retained in RAM.
+const MAX_DR_SESSIONS: usize = 512;
+/// Maximum remote Sender Key chains retained in RAM.
+const MAX_REMOTE_SENDER_KEYS: usize = 1_024;
+/// Maximum out-of-order Sender Key messages buffered awaiting a `SenderKeyDist`.
+const MAX_PENDING_SK_MESSAGES: usize = 64;
+/// Maximum lifetime of a buffered Sender Key message awaiting `SenderKeyDist`.
+const PENDING_SK_TTL: Duration = Duration::from_secs(10);
+/// Cooldown between outbound `SenderKeyRequest`s per `(sender, epoch)`.
+const SK_REQUEST_TX_COOLDOWN: Duration = Duration::from_secs(2);
+/// Cooldown between answered inbound `SenderKeyRequest`s per peer.
+const SK_REQUEST_RX_COOLDOWN: Duration = Duration::from_secs(1);
+/// Maximum serialized byte size of a `SenderKeyDistribution` payload.
+const MAX_SKD_BYTES: u64 = 1_024;
+
+/// Dedicated non-lossy control events delivered to [`ChatActor`] from
+/// [`crate::membership::actor::MembershipActor`] and [`crate::topology::actor::TopologyActor`].
+#[derive(Debug, Clone, Copy)]
+pub enum ChatControl {
+    PeerJoined(NodeId),
+    PeerRevoked(NodeId),
+}
 
 pub enum ChatCommand {
     SendBroadcast {
@@ -65,6 +93,14 @@ pub enum ChatCommand {
     LoadHistory {
         messages: Vec<DecryptedChatMessage>,
     },
+    /// Generate and publish a fresh signed X25519 prekey bundle (returning new `prekey_id`).
+    RotatePrekey {
+        reply: oneshot::Sender<Result<u32>>,
+    },
+    /// Immediately rotate our local Sender Key epoch and distribute to non-revoked members.
+    RotateSenderKey {
+        reply: oneshot::Sender<Result<u32>>,
+    },
 }
 
 pub struct ChatActor {
@@ -78,6 +114,18 @@ pub struct ChatActor {
     event_tx: broadcast::Sender<MeshEvent>,
     mut_event_rx: broadcast::Receiver<MeshEvent>,
     direct_msg_rx: mpsc::Receiver<(NodeId, Vec<u8>)>,
+    ctrl_rx: Option<mpsc::Receiver<ChatControl>>,
+    ephemeral_mode: bool,
+    prekey_counter: u32,
+    prekeys: VecDeque<(u32, x25519_dalek::StaticSecret)>,
+    dr_sessions: HashMap<NodeId, PeerRatchetSessions>,
+    local_sender_key: LocalSenderKey,
+    distributed_to: HashSet<NodeId>,
+    remote_sender_keys: HashMap<([u8; 32], u32, [u8; 16]), RemoteSenderKey>,
+    max_remote_epoch: HashMap<[u8; 32], u32>,
+    pending_sk_messages: VecDeque<(Instant, SenderKeyMessage)>,
+    last_sk_request_tx: HashMap<([u8; 32], u32), Instant>,
+    last_sk_request_rx: HashMap<NodeId, Instant>,
     history: ChatHistory,
     seen_order: VecDeque<([u8; 32], [u8; 16])>,
     seen_set: HashSet<([u8; 32], [u8; 16])>,
@@ -118,6 +166,18 @@ impl ChatActor {
             event_tx,
             mut_event_rx,
             direct_msg_rx,
+            ctrl_rx: None,
+            ephemeral_mode: false,
+            prekey_counter: 0,
+            prekeys: VecDeque::new(),
+            dr_sessions: HashMap::new(),
+            local_sender_key: LocalSenderKey::new(1),
+            distributed_to: HashSet::new(),
+            remote_sender_keys: HashMap::new(),
+            max_remote_epoch: HashMap::new(),
+            pending_sk_messages: VecDeque::new(),
+            last_sk_request_tx: HashMap::new(),
+            last_sk_request_rx: HashMap::new(),
             history: ChatHistory::with_limits(DEFAULT_MAX_MESSAGES, DEFAULT_MAX_BYTES),
             seen_order: VecDeque::new(),
             seen_set: HashSet::new(),
@@ -131,6 +191,18 @@ impl ChatActor {
         }
     }
 
+    /// Attach the non-lossy [`ChatControl`] channel for join/revocation hooks.
+    pub fn with_control_rx(mut self, ctrl_rx: mpsc::Receiver<ChatControl>) -> Self {
+        self.ctrl_rx = Some(ctrl_rx);
+        self
+    }
+
+    /// Enable strict zero-retention forward secrecy mode (no history retention, no sync serving).
+    pub fn with_ephemeral_mode(mut self, ephemeral: bool) -> Self {
+        self.ephemeral_mode = ephemeral;
+        self
+    }
+
     /// Override the per-peer `SyncRequest` rate-limit cooldown (useful in tests).
     pub fn with_sync_cooldown(mut self, cooldown: Duration) -> Self {
         self.sync_cooldown = cooldown;
@@ -138,12 +210,26 @@ impl ChatActor {
     }
 
     pub async fn run(mut self) {
+        // Publish our initial signed X25519 prekey bundle on startup.
+        if let Err(e) = self.rotate_prekey().await {
+            debug!("Initial prekey publication skipped: {e}");
+        }
+
+        let mut ctrl_rx = self.ctrl_rx.take();
         loop {
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
 
                 Some(cmd) = self.cmd_rx.recv() => {
                     self.handle_command(cmd).await;
+                }
+                Some(ctrl) = async {
+                    match ctrl_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.handle_control(ctrl).await;
                 }
                 Some((sender, payload)) = self.direct_msg_rx.recv() => {
                     self.handle_direct(sender, payload).await;
@@ -154,6 +240,321 @@ impl ChatActor {
                     }
                 }
             }
+        }
+    }
+
+    async fn handle_control(&mut self, ctrl: ChatControl) {
+        match ctrl {
+            ChatControl::PeerRevoked(revoked_id) => {
+                let revoked_pk = *revoked_id.as_bytes();
+                self.dr_sessions.remove(&revoked_id);
+                self.distributed_to.remove(&revoked_id);
+                self.remote_sender_keys
+                    .retain(|(sender_pk, _, _), _| *sender_pk != revoked_pk);
+                self.max_remote_epoch.remove(&revoked_pk);
+                self.pending_sk_messages
+                    .retain(|(_, m)| m.sender_pub_key != revoked_pk);
+                let _ = self.rotate_sender_key().await;
+            }
+            ChatControl::PeerJoined(peer_id) => {
+                if peer_id == self.our_node_id || self.distributed_to.contains(&peer_id) {
+                    return;
+                }
+                let peer_pk = *peer_id.as_bytes();
+                if self.is_revoked(peer_pk).await {
+                    return;
+                }
+                let _ = self.distribute_sender_key_to(peer_id, peer_pk, false).await;
+            }
+        }
+    }
+
+    async fn rotate_prekey(&mut self) -> Result<u32> {
+        self.prekey_counter = self.prekey_counter.saturating_add(1);
+        let prekey_id = self.prekey_counter;
+        let spk_secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let bundle = SignedPreKeyBundle::create(
+            &self.keypair,
+            self.mesh_id,
+            prekey_id,
+            &spk_secret,
+            now_ms(),
+        );
+        let encoded = bundle.to_bytes().map_err(MeshError::Codec)?;
+
+        while self.prekeys.len() >= MAX_PREKEYS_IN_RAM {
+            // Dropped StaticSecret is zeroized on drop.
+            self.prekeys.pop_front();
+        }
+        self.prekeys.push_back((prekey_id, spk_secret));
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.membership_query_tx
+            .send(MembershipQuery::SetLocal {
+                key: "prekey".to_string(),
+                value: encoded,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| MeshError::ActorStopped)?;
+        reply_rx.await.map_err(|_| MeshError::ActorStopped)??;
+        Ok(prekey_id)
+    }
+
+    async fn rotate_sender_key(&mut self) -> Result<u32> {
+        let new_epoch = self.local_sender_key.rotate();
+        self.distributed_to.clear();
+
+        if let Ok(all_pub_keys) = self.get_all_pub_keys().await {
+            for (peer_id, peer_pk) in all_pub_keys {
+                if peer_id == self.our_node_id {
+                    continue;
+                }
+                let _ = self.distribute_sender_key_to(peer_id, peer_pk, false).await;
+            }
+        }
+        Ok(new_epoch)
+    }
+
+    fn lookup_prekey_secret(&self, prekey_id: u32) -> Option<x25519_dalek::StaticSecret> {
+        self.prekeys
+            .iter()
+            .find(|(id, _)| *id == prekey_id)
+            .map(|(_, secret)| {
+                let raw = Zeroizing::new(secret.to_bytes());
+                x25519_dalek::StaticSecret::from(*raw)
+            })
+    }
+
+    async fn get_peer_prekey(&self, node_id: NodeId) -> Option<SignedPreKeyBundle> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.membership_query_tx
+            .send(MembershipQuery::GetPrekey {
+                node_id,
+                reply: reply_tx,
+            })
+            .await
+            .ok()?;
+        let bytes = reply_rx.await.ok()??;
+        let bundle = SignedPreKeyBundle::from_bytes(&bytes)?;
+        if bundle.identity_pub_key != *node_id.as_bytes() || !bundle.verify(&self.mesh_id) {
+            return None;
+        }
+        Some(bundle)
+    }
+
+    async fn ensure_dr_session_for_send(&mut self, recipient: NodeId) -> bool {
+        if let Some(mgr) = self.dr_sessions.get(&recipient) {
+            if mgr.primary().can_send() {
+                return true;
+            }
+        }
+        let Some(bundle) = self.get_peer_prekey(recipient).await else {
+            return false;
+        };
+        let Ok((session, _)) =
+            DoubleRatchetSession::init_initiator(&self.keypair, self.mesh_id, &bundle)
+        else {
+            return false;
+        };
+        if self.dr_sessions.len() >= MAX_DR_SESSIONS && !self.dr_sessions.contains_key(&recipient) {
+            if let Some(&victim) = self.dr_sessions.keys().next() {
+                self.dr_sessions.remove(&victim);
+            }
+        }
+        self.dr_sessions
+            .insert(recipient, PeerRatchetSessions::new(session));
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decrypt_dr_payload(
+        &mut self,
+        sender: NodeId,
+        sender_pub: &[u8; 32],
+        msg_id: &[u8; 16],
+        timestamp_ms: u64,
+        x3dh_init: Option<&crate::ratchet::X3dhInitHeader>,
+        header: &crate::ratchet::RatchetHeader,
+        nonce: &[u8; 12],
+        ciphertext: &[u8],
+    ) -> std::result::Result<Vec<u8>, crypto::CryptoError> {
+        // Snapshot prekey lookup closure without holding &mut self.
+        let prekey_secret = x3dh_init.and_then(|init| self.lookup_prekey_secret(init.responder_prekey_id));
+
+        if let Some(mgr) = self.dr_sessions.get_mut(&sender) {
+            return mgr.decrypt_incoming(
+                &self.keypair,
+                self.mesh_id,
+                sender_pub,
+                msg_id,
+                timestamp_ms,
+                x3dh_init,
+                header,
+                nonce,
+                ciphertext,
+                |_| prekey_secret,
+            );
+        }
+
+        let Some(init) = x3dh_init else {
+            return Err(crypto::CryptoError::DecryptionFailed);
+        };
+        let Some(spk_secret) = prekey_secret else {
+            return Err(crypto::CryptoError::DecryptionFailed);
+        };
+        let mut responder = DoubleRatchetSession::init_responder(
+            &self.keypair,
+            &spk_secret,
+            self.mesh_id,
+            sender_pub,
+            init,
+        )?;
+        let pt = responder.decrypt(
+            &self.mesh_id,
+            sender_pub,
+            &self.our_pub_key,
+            msg_id,
+            timestamp_ms,
+            header,
+            nonce,
+            ciphertext,
+        )?;
+        if self.dr_sessions.len() >= MAX_DR_SESSIONS {
+            if let Some(&victim) = self.dr_sessions.keys().next() {
+                self.dr_sessions.remove(&victim);
+            }
+        }
+        self.dr_sessions
+            .insert(sender, PeerRatchetSessions::new(responder));
+        Ok(pt)
+    }
+
+    async fn distribute_sender_key_to(
+        &mut self,
+        peer: NodeId,
+        peer_pub: [u8; 32],
+        allow_plumtree_fallback: bool,
+    ) -> bool {
+        let mut dist = self
+            .local_sender_key
+            .to_distribution(&self.keypair, self.mesh_id);
+        let Ok(mut raw_dist) = bincode::serialize(&dist) else {
+            dist.zeroize_secrets();
+            return false;
+        };
+        dist.zeroize_secrets();
+
+        let mut msg_id = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut msg_id);
+        let timestamp_ms = now_ms();
+
+        // Prefer Double Ratchet if peer's prekey/session is available; fall back to
+        // authenticated ECIES v2 so Sender Key distribution NEVER stalls!
+        let payload = if self.ensure_dr_session_for_send(peer).await {
+            let enc = self
+                .dr_sessions
+                .get_mut(&peer)
+                .expect("session just ensured")
+                .primary_mut()
+                .encrypt(
+                    &self.mesh_id,
+                    &self.our_pub_key,
+                    &peer_pub,
+                    &msg_id,
+                    timestamp_ms,
+                    &raw_dist,
+                );
+            match enc {
+                Ok((header, nonce, ciphertext, x3dh_init)) => SenderKeyDistPayload::Ratchet {
+                    msg_id,
+                    timestamp_ms,
+                    x3dh_init,
+                    header,
+                    nonce,
+                    ciphertext,
+                },
+                Err(_) => {
+                    raw_dist.zeroize();
+                    return false;
+                }
+            }
+        } else {
+            let Ok(recipient_x25519) = crypto::pub_key_to_x25519(&peer_pub) else {
+                raw_dist.zeroize();
+                return false;
+            };
+            let aad = skd_ecies_aad(
+                &self.mesh_id,
+                &msg_id,
+                &self.our_pub_key,
+                &peer_pub,
+                timestamp_ms,
+            );
+            let Ok(ciphertext) =
+                crypto::encrypt_for_aad(&recipient_x25519, skd_ecies_info(), &aad, &raw_dist)
+            else {
+                raw_dist.zeroize();
+                return false;
+            };
+            SenderKeyDistPayload::Ecies {
+                msg_id,
+                timestamp_ms,
+                ciphertext,
+            }
+        };
+        raw_dist.zeroize();
+
+        let sig_bytes = skd_envelope_signing_bytes(&self.mesh_id, &self.our_pub_key, &peer, &payload);
+        let signature = self.keypair.sign(&sig_bytes).to_vec();
+        let env = EncryptedSenderKeyDist {
+            sender_pub_key: self.our_pub_key,
+            recipient: peer,
+            payload,
+            signature,
+        };
+        let Ok(wire) = encode_wire_payload(&ChatWireMessage::SenderKeyDist(env)) else {
+            return false;
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .plumtree_cmd_tx
+            .send(PlumtreeCommand::Send {
+                target: peer,
+                payload: wire.clone(),
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        match reply_rx.await {
+            Ok(Ok(())) => {
+                self.distributed_to.insert(peer);
+                true
+            }
+            Ok(Err(_)) if allow_plumtree_fallback => {
+                // Multi-hop peer (not directly connected): relay the end-to-end
+                // encrypted SenderKeyDist over Plumtree so only `peer` can decrypt it.
+                let (b_tx, b_rx) = oneshot::channel();
+                if self
+                    .plumtree_cmd_tx
+                    .send(PlumtreeCommand::Broadcast {
+                        payload: wire,
+                        reply: b_tx,
+                    })
+                    .await
+                    .is_ok()
+                {
+                    let _ = b_rx.await;
+                    self.distributed_to.insert(peer);
+                    return true;
+                }
+                false
+            }
+            _ => false,
         }
     }
 
@@ -201,6 +602,9 @@ impl ChatActor {
                 let _ = reply.send(result);
             }
             ChatCommand::LoadHistory { messages } => {
+                if self.ephemeral_mode {
+                    return;
+                }
                 for msg in messages {
                     // Defense-in-depth: never seed DMs or unsigned records into sync history.
                     if matches!(msg.channel, Channel::Broadcast | Channel::Room(_))
@@ -210,6 +614,14 @@ impl ChatActor {
                         self.history.append(msg);
                     }
                 }
+            }
+            ChatCommand::RotatePrekey { reply } => {
+                let res = self.rotate_prekey().await;
+                let _ = reply.send(res);
+            }
+            ChatCommand::RotateSenderKey { reply } => {
+                let res = self.rotate_sender_key().await;
+                let _ = reply.send(res);
             }
         }
     }
@@ -331,13 +743,86 @@ impl ChatActor {
             )));
         }
 
-        let all_pub_keys = self.get_all_pub_keys().await?;
-        let (chat_msg, author_sig) =
-            self.build_signed_message(channel.clone(), &plaintext, &all_pub_keys)?;
-        let msg_id = chat_msg.msg_id;
-        let timestamp_ms = chat_msg.timestamp_ms;
+        // Rotate Sender Key automatically on 500 msgs or 24h threshold.
+        if self.local_sender_key.needs_rotation() {
+            self.local_sender_key.rotate();
+            self.distributed_to.clear();
+        }
 
-        let payload = chat_msg.to_plumtree_payload().map_err(MeshError::Codec)?;
+        // Distribute current Sender Key epoch to any non-revoked member that hasn't
+        // received it yet BEFORE broadcasting the O(1) SenderKeyChat ciphertext.
+        let all_pub_keys = self.get_all_pub_keys().await?;
+        for (peer_id, peer_pk) in &all_pub_keys {
+            if *peer_id == self.our_node_id || self.distributed_to.contains(peer_id) {
+                continue;
+            }
+            let _ = self.distribute_sender_key_to(*peer_id, *peer_pk, true).await;
+        }
+
+        let mut msg_id = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut msg_id);
+        let timestamp_ms = now_ms();
+        let mut nonce = [0u8; 12];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+
+        let epoch = self.local_sender_key.epoch;
+        let chain_id = self.local_sender_key.chain_id;
+        let (iteration, msg_key) = self.local_sender_key.next_message_key();
+
+        let aad = sender_key_aad(
+            &self.mesh_id,
+            &self.our_pub_key,
+            &channel,
+            &msg_id,
+            timestamp_ms,
+            epoch,
+            &chain_id,
+            iteration,
+        );
+        let ciphertext = crypto::aead_encrypt(&msg_key, &nonce, &aad, &plaintext)
+            .map_err(|_| MeshError::Transport("sender-key encryption failed".into()))?;
+
+        let author_bytes = author_signing_bytes(
+            &self.mesh_id,
+            &msg_id,
+            &self.our_pub_key,
+            &channel,
+            timestamp_ms,
+            &plaintext,
+        );
+        let author_sig = self.keypair.sign(&author_bytes);
+
+        let env_bytes = sk_envelope_signing_bytes(
+            &self.mesh_id,
+            &msg_id,
+            &self.our_pub_key,
+            &channel,
+            timestamp_ms,
+            epoch,
+            &chain_id,
+            iteration,
+            &nonce,
+            &ciphertext,
+            &author_sig,
+        );
+        let envelope_sig = self.keypair.sign(&env_bytes);
+
+        let sk_msg = SenderKeyMessage {
+            msg_id,
+            sender_pub_key: self.our_pub_key,
+            channel: channel.clone(),
+            timestamp_ms,
+            epoch,
+            chain_id,
+            iteration,
+            nonce,
+            ciphertext,
+            author_sig: author_sig.to_vec(),
+            envelope_sig: envelope_sig.to_vec(),
+        };
+
+        let payload =
+            encode_wire_payload(&ChatWireMessage::SenderKeyChat(sk_msg)).map_err(MeshError::Codec)?;
 
         let (plumtree_reply_tx, plumtree_reply_rx) = oneshot::channel();
         self.plumtree_cmd_tx
@@ -359,7 +844,9 @@ impl ChatActor {
             author_sig: Some(author_sig),
         };
         self.record_seen(self.our_pub_key, msg_id);
-        self.history.append(record.clone());
+        if !self.ephemeral_mode {
+            self.history.append(record.clone());
+        }
 
         Ok(record)
     }
@@ -381,21 +868,85 @@ impl ChatActor {
             .await?
             .ok_or(MeshError::PeerNotFound)?;
 
-        let (chat_msg, author_sig) = self.build_signed_message(
-            Channel::Direct(recipient),
-            &plaintext,
-            &[(recipient, pub_key)],
-        )?;
-        if chat_msg.wrapped_keys.is_empty() {
-            return Err(MeshError::Transport(
-                "invalid recipient public key".into(),
-            ));
-        }
+        let (msg_id, timestamp_ms, author_sig, payload) =
+            if self.ensure_dr_session_for_send(recipient).await {
+                let mut msg_id = [0u8; 16];
+                rand::rngs::OsRng.fill_bytes(&mut msg_id);
+                let timestamp_ms = now_ms();
+                let channel = Channel::Direct(recipient);
 
-        let msg_id = chat_msg.msg_id;
-        let timestamp_ms = chat_msg.timestamp_ms;
-        let payload =
-            encode_wire_payload(&ChatWireMessage::Chat(chat_msg)).map_err(MeshError::Codec)?;
+                let (header, nonce, ciphertext, x3dh_init) = self
+                    .dr_sessions
+                    .get_mut(&recipient)
+                    .expect("session just ensured")
+                    .primary_mut()
+                    .encrypt(
+                        &self.mesh_id,
+                        &self.our_pub_key,
+                        &pub_key,
+                        &msg_id,
+                        timestamp_ms,
+                        &plaintext,
+                    )
+                    .map_err(|_| MeshError::Transport("ratchet encryption failed".into()))?;
+
+                let author_bytes = author_signing_bytes(
+                    &self.mesh_id,
+                    &msg_id,
+                    &self.our_pub_key,
+                    &channel,
+                    timestamp_ms,
+                    &plaintext,
+                );
+                let author_sig = self.keypair.sign(&author_bytes);
+
+                let env_bytes = ratchet_envelope_signing_bytes(
+                    &self.mesh_id,
+                    &msg_id,
+                    &self.our_pub_key,
+                    &recipient,
+                    timestamp_ms,
+                    x3dh_init.as_ref(),
+                    &header,
+                    &nonce,
+                    &ciphertext,
+                    &author_sig,
+                );
+                let envelope_sig = self.keypair.sign(&env_bytes);
+
+                let env = RatchetDirectEnvelope {
+                    msg_id,
+                    sender_pub_key: self.our_pub_key,
+                    recipient,
+                    timestamp_ms,
+                    x3dh_init,
+                    header,
+                    nonce,
+                    ciphertext,
+                    author_sig: author_sig.to_vec(),
+                    envelope_sig: envelope_sig.to_vec(),
+                };
+                let payload = encode_wire_payload(&ChatWireMessage::RatchetDirect(env))
+                    .map_err(MeshError::Codec)?;
+                (msg_id, timestamp_ms, author_sig, payload)
+            } else {
+                // Graceful fallback to v2 ECIES when peer has not published a prekey yet.
+                let (chat_msg, author_sig) = self.build_signed_message(
+                    Channel::Direct(recipient),
+                    &plaintext,
+                    &[(recipient, pub_key)],
+                )?;
+                if chat_msg.wrapped_keys.is_empty() {
+                    return Err(MeshError::Transport(
+                        "invalid recipient public key".into(),
+                    ));
+                }
+                let msg_id = chat_msg.msg_id;
+                let timestamp_ms = chat_msg.timestamp_ms;
+                let payload = encode_wire_payload(&ChatWireMessage::Chat(chat_msg))
+                    .map_err(MeshError::Codec)?;
+                (msg_id, timestamp_ms, author_sig, payload)
+            };
 
         let (plumtree_reply_tx, plumtree_reply_rx) = oneshot::channel();
         self.plumtree_cmd_tx
@@ -420,7 +971,9 @@ impl ChatActor {
             author_sig: Some(author_sig),
         };
         self.record_seen(self.our_pub_key, msg_id);
-        self.history.append(record.clone());
+        if !self.ephemeral_mode {
+            self.history.append(record.clone());
+        }
 
         Ok(record)
     }
@@ -650,6 +1203,20 @@ impl ChatActor {
                     }
                 }
             }
+            ChatWireMessage::RatchetDirect(env) => {
+                self.process_incoming_ratchet_direct(&env, sender).await;
+            }
+            ChatWireMessage::SenderKeyDist(env) => {
+                self.process_incoming_sender_key_dist(&env, Some(sender))
+                    .await;
+            }
+            ChatWireMessage::SenderKeyRequest { requested_epoch } => {
+                self.handle_sender_key_request(sender, requested_epoch)
+                    .await;
+            }
+            ChatWireMessage::SenderKeyChat(_) => {
+                // Broadcast/room Sender Key messages arrive via Plumtree gossip.
+            }
         }
     }
 
@@ -658,13 +1225,22 @@ impl ChatActor {
             return;
         };
 
-        // Over Plumtree Gossip, ONLY accept public Broadcast and Room messages/typing;
-        // DMs, DeliveryAcks, and history sync travel strictly point-to-point over Message::Direct.
+        // Over Plumtree Gossip, accept public Broadcast/Room messages/typing,
+        // O(1) SenderKeyChat broadcasts, and relayed E2E-encrypted SenderKeyDist
+        // for multi-hop peers; DMs, DeliveryAcks, and history sync stay strictly Direct.
         match wire_msg {
             ChatWireMessage::Chat(chat_msg) => {
                 if matches!(chat_msg.channel, Channel::Broadcast | Channel::Room(_)) {
                     self.process_incoming_chat(&chat_msg, None).await;
                 }
+            }
+            ChatWireMessage::SenderKeyChat(sk_msg) => {
+                if matches!(sk_msg.channel, Channel::Broadcast | Channel::Room(_)) {
+                    self.process_incoming_sender_key_chat(sk_msg, true).await;
+                }
+            }
+            ChatWireMessage::SenderKeyDist(env) => {
+                self.process_incoming_sender_key_dist(&env, None).await;
             }
             ChatWireMessage::Typing { channel } => {
                 if matches!(channel, Channel::Broadcast | Channel::Room(_)) {
@@ -673,6 +1249,491 @@ impl ChatActor {
             }
             _ => {}
         }
+    }
+
+    async fn process_incoming_ratchet_direct(
+        &mut self,
+        env: &RatchetDirectEnvelope,
+        transport_sender: NodeId,
+    ) {
+        if env.ciphertext.len() > MAX_PLAINTEXT_LEN + 16 {
+            warn!("Rejecting oversized RatchetDirectEnvelope");
+            return;
+        }
+        if env.timestamp_ms > now_ms().saturating_add(MAX_FUTURE_SKEW_MS) {
+            warn!("Rejecting RatchetDirectEnvelope with future timestamp");
+            return;
+        }
+        if env.recipient != self.our_node_id || transport_sender.as_bytes() != &env.sender_pub_key {
+            warn!("Rejecting spoofed or misdirected RatchetDirectEnvelope");
+            return;
+        }
+        if env.sender_pub_key == self.our_pub_key
+            || self.is_seen(&env.sender_pub_key, &env.msg_id)
+        {
+            return;
+        }
+
+        let Ok(author_sig_arr): std::result::Result<[u8; 64], _> =
+            env.author_sig.as_slice().try_into()
+        else {
+            warn!("Rejecting RatchetDirectEnvelope with invalid author_sig length");
+            return;
+        };
+        let Ok(envelope_sig_arr): std::result::Result<[u8; 64], _> =
+            env.envelope_sig.as_slice().try_into()
+        else {
+            warn!("Rejecting RatchetDirectEnvelope with invalid envelope_sig length");
+            return;
+        };
+
+        let env_bytes = ratchet_envelope_signing_bytes(
+            &self.mesh_id,
+            &env.msg_id,
+            &env.sender_pub_key,
+            &env.recipient,
+            env.timestamp_ms,
+            env.x3dh_init.as_ref(),
+            &env.header,
+            &env.nonce,
+            &env.ciphertext,
+            &env.author_sig,
+        );
+        if !crypto::verify(&env.sender_pub_key, &env_bytes, &envelope_sig_arr) {
+            warn!("Rejecting RatchetDirectEnvelope with invalid envelope_sig");
+            return;
+        }
+
+        if self.is_revoked(env.sender_pub_key).await {
+            warn!("Rejecting RatchetDirectEnvelope from revoked sender");
+            return;
+        }
+
+        let Ok(plaintext) = self.decrypt_dr_payload(
+            transport_sender,
+            &env.sender_pub_key,
+            &env.msg_id,
+            env.timestamp_ms,
+            env.x3dh_init.as_ref(),
+            &env.header,
+            &env.nonce,
+            &env.ciphertext,
+        ) else {
+            warn!("Failed to decrypt RatchetDirectEnvelope from {transport_sender}");
+            return;
+        };
+        if plaintext.len() > MAX_PLAINTEXT_LEN {
+            return;
+        }
+
+        let channel = Channel::Direct(env.recipient);
+        let author_bytes = author_signing_bytes(
+            &self.mesh_id,
+            &env.msg_id,
+            &env.sender_pub_key,
+            &channel,
+            env.timestamp_ms,
+            &plaintext,
+        );
+        if !crypto::verify(&env.sender_pub_key, &author_bytes, &author_sig_arr) {
+            warn!("Rejecting RatchetDirectEnvelope with invalid author_sig");
+            return;
+        }
+
+        self.record_seen(env.sender_pub_key, env.msg_id);
+        let decrypted = DecryptedChatMessage {
+            msg_id: env.msg_id,
+            sender_pub_key: env.sender_pub_key,
+            sender_node_id: Some(transport_sender),
+            channel: channel.clone(),
+            timestamp_ms: env.timestamp_ms,
+            plaintext: plaintext.clone(),
+            author_sig: Some(author_sig_arr),
+        };
+        if !self.ephemeral_mode && !self.history.append(decrypted) {
+            return;
+        }
+
+        let _ = self.event_tx.send(MeshEvent::ChatMessageReceived {
+            msg_id: env.msg_id,
+            sender_pub_key: env.sender_pub_key,
+            sender_node_id: Some(transport_sender),
+            channel,
+            plaintext,
+            timestamp_ms: env.timestamp_ms,
+            author_sig: author_sig_arr,
+        });
+
+        // Best-effort DM delivery ACK sent back point-to-point.
+        if let Ok(ack_payload) =
+            encode_wire_payload(&ChatWireMessage::DeliveryAck { msg_id: env.msg_id })
+        {
+            let (reply_tx, _) = oneshot::channel();
+            let _ = self
+                .plumtree_cmd_tx
+                .send(PlumtreeCommand::Send {
+                    target: transport_sender,
+                    payload: ack_payload,
+                    reply: reply_tx,
+                })
+                .await;
+        }
+    }
+
+    async fn process_incoming_sender_key_dist(
+        &mut self,
+        env: &EncryptedSenderKeyDist,
+        transport_sender: Option<NodeId>,
+    ) {
+        if env.recipient != self.our_node_id || env.sender_pub_key == self.our_pub_key {
+            return;
+        }
+        if let Some(sender) = transport_sender {
+            if sender.as_bytes() != &env.sender_pub_key {
+                warn!("Rejecting SenderKeyDist with mismatched transport sender");
+                return;
+            }
+        }
+
+        let Ok(sig_arr): std::result::Result<[u8; 64], _> = env.signature.as_slice().try_into()
+        else {
+            warn!("Rejecting SenderKeyDist with invalid signature length");
+            return;
+        };
+        let sig_bytes = skd_envelope_signing_bytes(
+            &self.mesh_id,
+            &env.sender_pub_key,
+            &env.recipient,
+            &env.payload,
+        );
+        if !crypto::verify(&env.sender_pub_key, &sig_bytes, &sig_arr) {
+            warn!("Rejecting SenderKeyDist with invalid envelope signature");
+            return;
+        }
+
+        if self.is_revoked(env.sender_pub_key).await {
+            warn!("Rejecting SenderKeyDist from revoked sender");
+            return;
+        }
+
+        let Ok(sender_ep) = EndpointId::from_bytes(&env.sender_pub_key) else {
+            return;
+        };
+        let sender_id = NodeId(sender_ep);
+
+        let Ok(mut raw_dist) = (match &env.payload {
+            SenderKeyDistPayload::Ratchet {
+                msg_id,
+                timestamp_ms,
+                x3dh_init,
+                header,
+                nonce,
+                ciphertext,
+            } => self.decrypt_dr_payload(
+                sender_id,
+                &env.sender_pub_key,
+                msg_id,
+                *timestamp_ms,
+                x3dh_init.as_ref(),
+                header,
+                nonce,
+                ciphertext,
+            ),
+            SenderKeyDistPayload::Ecies {
+                msg_id,
+                timestamp_ms,
+                ciphertext,
+            } => {
+                let aad = skd_ecies_aad(
+                    &self.mesh_id,
+                    msg_id,
+                    &env.sender_pub_key,
+                    &self.our_pub_key,
+                    *timestamp_ms,
+                );
+                crypto::decrypt_for_aad(&self.x25519_secret, skd_ecies_info(), &aad, ciphertext)
+            }
+        }) else {
+            warn!("Failed to decrypt SenderKeyDist from {sender_id}");
+            return;
+        };
+
+        use bincode::Options;
+        let parsed: std::result::Result<SenderKeyDistribution, _> =
+            bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .reject_trailing_bytes()
+                .with_limit(MAX_SKD_BYTES)
+                .deserialize(&raw_dist);
+        raw_dist.zeroize();
+
+        let Ok(mut dist) = parsed else {
+            warn!("Rejecting malformed SenderKeyDistribution from {sender_id}");
+            return;
+        };
+        if dist.sender_pub_key != env.sender_pub_key || !dist.verify(&self.mesh_id) {
+            dist.zeroize_secrets();
+            warn!("Rejecting unverified SenderKeyDistribution from {sender_id}");
+            return;
+        }
+
+        // Prevent epoch rollback and chain-key rewind.
+        let prev_max = self
+            .max_remote_epoch
+            .get(&dist.sender_pub_key)
+            .copied()
+            .unwrap_or(0);
+        if dist.epoch < prev_max {
+            dist.zeroize_secrets();
+            return;
+        }
+        if dist.epoch > prev_max {
+            self.max_remote_epoch.insert(dist.sender_pub_key, dist.epoch);
+            let sender_pk = dist.sender_pub_key;
+            let new_epoch = dist.epoch;
+            self.remote_sender_keys
+                .retain(|(pk, ep, _), _| *pk != sender_pk || *ep >= new_epoch);
+        }
+
+        let key = (dist.sender_pub_key, dist.epoch, dist.chain_id);
+        let should_insert = match self.remote_sender_keys.get(&key) {
+            None => true,
+            Some(existing) => dist.iteration > existing.next_iter,
+        };
+        if should_insert {
+            if self.remote_sender_keys.len() >= MAX_REMOTE_SENDER_KEYS
+                && !self.remote_sender_keys.contains_key(&key)
+            {
+                if let Some(&victim) = self.remote_sender_keys.keys().next() {
+                    self.remote_sender_keys.remove(&victim);
+                }
+            }
+            self.remote_sender_keys
+                .insert(key, RemoteSenderKey::from_distribution(&dist));
+        }
+        dist.zeroize_secrets();
+
+        // Drain any buffered SenderKeyChat messages matching this newly installed key!
+        let mut remaining = VecDeque::new();
+        let mut ready = Vec::new();
+        let now = Instant::now();
+        while let Some((ts, msg)) = self.pending_sk_messages.pop_front() {
+            if now.saturating_duration_since(ts) > PENDING_SK_TTL {
+                continue;
+            }
+            if (msg.sender_pub_key, msg.epoch, msg.chain_id) == key {
+                ready.push(msg);
+            } else {
+                remaining.push_back((ts, msg));
+            }
+        }
+        self.pending_sk_messages = remaining;
+        ready.sort_by_key(|m| m.iteration);
+        for msg in ready {
+            self.process_incoming_sender_key_chat(msg, false).await;
+        }
+    }
+
+    async fn process_incoming_sender_key_chat(
+        &mut self,
+        msg: SenderKeyMessage,
+        allow_buffer: bool,
+    ) {
+        if msg.ciphertext.len() > MAX_PLAINTEXT_LEN + 16 {
+            warn!("Rejecting oversized SenderKeyMessage");
+            return;
+        }
+        match &msg.channel {
+            Channel::Broadcast => {}
+            Channel::Room(room) if validate_room_name(room) => {}
+            _ => {
+                warn!("Rejecting SenderKeyMessage with invalid channel");
+                return;
+            }
+        }
+        if msg.timestamp_ms > now_ms().saturating_add(MAX_FUTURE_SKEW_MS) {
+            warn!("Rejecting SenderKeyMessage with future timestamp");
+            return;
+        }
+        if msg.sender_pub_key == self.our_pub_key
+            || self.is_seen(&msg.sender_pub_key, &msg.msg_id)
+        {
+            return;
+        }
+
+        let Ok(author_sig_arr): std::result::Result<[u8; 64], _> =
+            msg.author_sig.as_slice().try_into()
+        else {
+            warn!("Rejecting SenderKeyMessage with invalid author_sig length");
+            return;
+        };
+        let Ok(envelope_sig_arr): std::result::Result<[u8; 64], _> =
+            msg.envelope_sig.as_slice().try_into()
+        else {
+            warn!("Rejecting SenderKeyMessage with invalid envelope_sig length");
+            return;
+        };
+
+        let env_bytes = sk_envelope_signing_bytes(
+            &self.mesh_id,
+            &msg.msg_id,
+            &msg.sender_pub_key,
+            &msg.channel,
+            msg.timestamp_ms,
+            msg.epoch,
+            &msg.chain_id,
+            msg.iteration,
+            &msg.nonce,
+            &msg.ciphertext,
+            &msg.author_sig,
+        );
+        if !crypto::verify(&msg.sender_pub_key, &env_bytes, &envelope_sig_arr) {
+            warn!("Rejecting SenderKeyMessage with invalid envelope_sig");
+            return;
+        }
+
+        if self.is_revoked(msg.sender_pub_key).await {
+            warn!("Rejecting SenderKeyMessage from revoked sender");
+            return;
+        }
+
+        let key = (msg.sender_pub_key, msg.epoch, msg.chain_id);
+        let Some(rsk) = self.remote_sender_keys.get_mut(&key) else {
+            if allow_buffer {
+                let now = Instant::now();
+                self.pending_sk_messages
+                    .retain(|(ts, _)| now.saturating_duration_since(*ts) <= PENDING_SK_TTL);
+                if self.pending_sk_messages.len() >= MAX_PENDING_SK_MESSAGES {
+                    self.pending_sk_messages.pop_front();
+                }
+                let sender_pk = msg.sender_pub_key;
+                let epoch = msg.epoch;
+                self.pending_sk_messages.push_back((now, msg));
+                self.maybe_request_sender_key(sender_pk, epoch).await;
+            }
+            return;
+        };
+
+        let Ok(msg_key) = rsk.decrypt_at(msg.iteration) else {
+            warn!("Rejecting SenderKeyMessage: chain decrypt/replay failed");
+            return;
+        };
+
+        let aad = sender_key_aad(
+            &self.mesh_id,
+            &msg.sender_pub_key,
+            &msg.channel,
+            &msg.msg_id,
+            msg.timestamp_ms,
+            msg.epoch,
+            &msg.chain_id,
+            msg.iteration,
+        );
+        let Ok(plaintext) = crypto::aead_decrypt(&msg_key, &msg.nonce, &aad, &msg.ciphertext)
+        else {
+            warn!("Failed to decrypt SenderKeyMessage ciphertext");
+            return;
+        };
+        if plaintext.len() > MAX_PLAINTEXT_LEN {
+            return;
+        }
+
+        let author_bytes = author_signing_bytes(
+            &self.mesh_id,
+            &msg.msg_id,
+            &msg.sender_pub_key,
+            &msg.channel,
+            msg.timestamp_ms,
+            &plaintext,
+        );
+        if !crypto::verify(&msg.sender_pub_key, &author_bytes, &author_sig_arr) {
+            warn!("Rejecting SenderKeyMessage with invalid author_sig");
+            return;
+        }
+
+        let sender_node_id = self.resolve_node_id(&msg.sender_pub_key).await;
+        self.record_seen(msg.sender_pub_key, msg.msg_id);
+
+        let decrypted = DecryptedChatMessage {
+            msg_id: msg.msg_id,
+            sender_pub_key: msg.sender_pub_key,
+            sender_node_id,
+            channel: msg.channel.clone(),
+            timestamp_ms: msg.timestamp_ms,
+            plaintext: plaintext.clone(),
+            author_sig: Some(author_sig_arr),
+        };
+        if !self.ephemeral_mode && !self.history.append(decrypted) {
+            return;
+        }
+
+        let _ = self.event_tx.send(MeshEvent::ChatMessageReceived {
+            msg_id: msg.msg_id,
+            sender_pub_key: msg.sender_pub_key,
+            sender_node_id,
+            channel: msg.channel,
+            plaintext,
+            timestamp_ms: msg.timestamp_ms,
+            author_sig: author_sig_arr,
+        });
+    }
+
+    async fn maybe_request_sender_key(&mut self, sender_pk: [u8; 32], requested_epoch: u32) {
+        let now = Instant::now();
+        let key = (sender_pk, requested_epoch);
+        if let Some(prev) = self.last_sk_request_tx.get(&key) {
+            if now.saturating_duration_since(*prev) < SK_REQUEST_TX_COOLDOWN {
+                return;
+            }
+        }
+        if self.last_sk_request_tx.len() >= MAX_SYNC_PEERS {
+            self.last_sk_request_tx
+                .retain(|_, t| now.saturating_duration_since(*t) < SK_REQUEST_TX_COOLDOWN);
+        }
+        self.last_sk_request_tx.insert(key, now);
+
+        let Ok(ep) = EndpointId::from_bytes(&sender_pk) else {
+            return;
+        };
+        let target = NodeId(ep);
+        let Ok(payload) = encode_wire_payload(&ChatWireMessage::SenderKeyRequest { requested_epoch })
+        else {
+            return;
+        };
+        let (reply_tx, _) = oneshot::channel();
+        let _ = self
+            .plumtree_cmd_tx
+            .send(PlumtreeCommand::Send {
+                target,
+                payload,
+                reply: reply_tx,
+            })
+            .await;
+    }
+
+    async fn handle_sender_key_request(&mut self, sender: NodeId, _requested_epoch: u32) {
+        if sender == self.our_node_id {
+            return;
+        }
+        let sender_pk = *sender.as_bytes();
+        if self.is_revoked(sender_pk).await {
+            return;
+        }
+
+        let now = Instant::now();
+        if let Some(prev) = self.last_sk_request_rx.get(&sender) {
+            if now.saturating_duration_since(*prev) < SK_REQUEST_RX_COOLDOWN {
+                return;
+            }
+        }
+        if self.last_sk_request_rx.len() >= MAX_SYNC_PEERS {
+            self.last_sk_request_rx
+                .retain(|_, t| now.saturating_duration_since(*t) < SK_REQUEST_RX_COOLDOWN);
+        }
+        self.last_sk_request_rx.insert(sender, now);
+
+        // Reply ONLY with our current chain state (iteration, chain_key) — NEVER past keys!
+        let _ = self.distribute_sender_key_to(sender, sender_pk, false).await;
     }
 
     async fn process_incoming_chat(&mut self, msg: &ChatMessage, transport_sender: Option<NodeId>) {
@@ -830,7 +1891,7 @@ impl ChatActor {
             plaintext: plaintext.clone(),
             author_sig: Some(author_sig_arr),
         };
-        if !self.history.append(decrypted) {
+        if !self.ephemeral_mode && !self.history.append(decrypted) {
             return;
         }
 
@@ -961,7 +2022,7 @@ impl ChatActor {
             plaintext: plaintext.clone(),
             author_sig: Some(author_sig_arr),
         };
-        if !self.history.append(decrypted) {
+        if !self.ephemeral_mode && !self.history.append(decrypted) {
             return;
         }
 
@@ -983,6 +2044,10 @@ impl ChatActor {
         limit: u16,
         requester_pub_key: [u8; 32],
     ) {
+        if self.ephemeral_mode {
+            debug!("Refusing SyncRequest from {sender} in ephemeral forward-secrecy mode");
+            return;
+        }
         if sender.as_bytes() != &requester_pub_key {
             warn!("Ignoring SyncRequest from {sender} with mismatched requester_pub_key");
             return;

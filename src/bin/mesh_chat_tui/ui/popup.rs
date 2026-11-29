@@ -23,6 +23,7 @@ pub fn render(frame: &mut Frame, popup: &Popup, app: &App) {
         } => render_verify(frame, *peer_id, pub_key, nick, safety_number, emojis, *verified),
         Popup::Help => render_help(frame),
         Popup::Identity => render_identity(frame, app),
+        Popup::ExportKey { out_path } => render_export_key(frame, app, out_path),
         Popup::Confirm(msg) => render_message(frame, msg, theme::ACCENT),
         Popup::ConfirmRevoke { display, .. } => render_confirm_revoke(frame, display),
         Popup::Error(msg) => render_message(frame, msg, theme::ERROR),
@@ -81,6 +82,46 @@ fn render_invite(frame: &mut Frame, app: &App) {
     if cursor_x < inner.right() && cursor_y < inner.bottom() {
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
     }
+}
+
+fn render_export_key(frame: &mut Frame, app: &App, out_path: &std::path::Path) {
+    let w = 74u16.min(frame.area().width.saturating_sub(2));
+    let area = super::centered_rect(w, 10, frame.area());
+    frame.render_widget(Clear, area);
+
+    let block = Block::bordered()
+        .title(" Export Encrypted Identity (MKS1) ")
+        .title_alignment(Alignment::Center)
+        .border_style(Style::new().fg(theme::ACCENT));
+
+    let inner = block.inner(area);
+    let masked_len = app.popup_input.as_str().chars().count();
+    let masked: String = "•".repeat(masked_len.min(inner.width.saturating_sub(6) as usize));
+    let dest = sanitize_text(&out_path.display().to_string());
+
+    let text = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(" Output: ", theme::dim()),
+            Span::styled(dest, Style::new().fg(theme::FG)),
+        ]),
+        Line::from(Span::styled(
+            " Enter backup passphrase (never logged or passed via argv):",
+            Style::new().fg(theme::FG),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(" > ", theme::accent()),
+            Span::raw(masked),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            " [Enter] export MKS1 backup  [Esc] cancel",
+            theme::dim(),
+        )),
+    ];
+
+    frame.render_widget(Paragraph::new(text).block(block), area);
 }
 
 fn render_members(frame: &mut Frame, app: &App) {

@@ -1631,6 +1631,19 @@ async fn main() -> anyhow::Result<()> {
                             eprintln!("* {old_nick} was revoked");
                         }
                     }
+                    Ok(MeshEvent::KeyRotated { old_peer, new_peer }) => {
+                        seen_nodes.remove(&old_peer);
+                        let old_nick = nicks.remove(&old_peer).unwrap_or_else(|| format!("{old_peer}"));
+                        if json_mode {
+                            emit_json(&json!({
+                                "event": "key_rotated",
+                                "old_peer": old_peer.to_string(),
+                                "new_peer": new_peer.to_string(),
+                            }));
+                        } else {
+                            eprintln!("* {old_nick} rotated identity key -> {new_peer}");
+                        }
+                    }
                     Ok(MeshEvent::ConnectionRejected { peer, reason }) => {
                         if json_mode {
                             emit_json(&json_rejected_event(peer, &reason));

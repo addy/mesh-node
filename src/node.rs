@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -6,7 +7,7 @@ use tokio::time::{sleep, Duration};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::chat::actor::{ChatActor, ChatCommand};
+use crate::chat::actor::{ChatActor, ChatCommand, ChatControl};
 use crate::chat::message::DecryptedChatMessage;
 use crate::config::{AddressLookupMode, MeshConfig};
 use crate::crypto::Keypair;
@@ -15,7 +16,7 @@ use crate::discovery::actor::{DiscoveryActor, DiscoveryCommand, SeedDiag};
 use crate::error::{MeshError, Result};
 use crate::event::MeshEvent;
 use crate::identity::{NodeId, NodeInfo};
-use crate::invitation::{self, Role};
+use crate::invitation::{self, KeyRotation, Role};
 use crate::membership::actor::{MembershipActor, MembershipQuery};
 use crate::netcfg::{encode_invite_bundle, DiscoverySettings, InviteBundleV1, RelayBundle};
 use crate::plumtree::actor::{PlumtreeActor, PlumtreeCommand, PlumtreeControl};
@@ -46,6 +47,7 @@ pub struct MeshNode {
     discovery_cmd_tx: mpsc::Sender<DiscoveryCommand>,
     chat_cmd_tx: mpsc::Sender<ChatCommand>,
     membership_query_tx: mpsc::Sender<MembershipQuery>,
+    rotation_seq: AtomicU64,
     /// Stops the actors on shutdown.
     shutdown: CancellationToken,
     actors: Vec<JoinHandle<()>>,
@@ -106,6 +108,7 @@ impl MeshNode {
         // Dedicated non-lossy internal control channels (SEC-19)
         let (topology_ctrl_tx, topology_ctrl_rx) = mpsc::channel::<TopologyControl>(256);
         let (plumtree_ctrl_tx, plumtree_ctrl_rx) = mpsc::channel::<PlumtreeControl>(256);
+        let (chat_ctrl_tx, chat_ctrl_rx) = mpsc::channel::<ChatControl>(256);
 
         // Inter-actor query channels
         let (alive_query_tx, alive_query_rx) = mpsc::channel(16);
@@ -133,6 +136,7 @@ impl MeshNode {
             tcp.clone(),
             event_tx.clone(),
             plumtree_ctrl_tx.clone(),
+            chat_ctrl_tx.clone(),
             topology_msg_rx,
             topology_cmd_rx,
             topology_ctrl_rx,
@@ -156,6 +160,7 @@ impl MeshNode {
             event_tx.clone(),
             topology_ctrl_tx,
             plumtree_ctrl_tx,
+            chat_ctrl_tx,
             membership_msg_rx,
             alive_query_rx,
             membership_query_rx,
@@ -187,7 +192,9 @@ impl MeshNode {
             direct_msg_rx,
             chat_cmd_rx,
             shutdown.clone(),
-        );
+        )
+        .with_control_rx(chat_ctrl_rx)
+        .with_ephemeral_mode(config.ephemeral_mode);
         actors.push(tokio::spawn(chat_actor.run()));
 
         // ── Discovery actor ──────────────────────────────────────────
@@ -254,6 +261,7 @@ impl MeshNode {
             discovery_cmd_tx,
             chat_cmd_tx,
             membership_query_tx,
+            rotation_seq: AtomicU64::new(1),
             shutdown,
             actors,
         })
@@ -548,6 +556,46 @@ impl MeshNode {
             .await
             .map_err(|_| crate::error::MeshError::ActorStopped)??;
         Ok(())
+    }
+
+    /// Generate and publish a fresh signed X25519 prekey bundle (returning new `prekey_id`).
+    pub async fn rotate_prekey(&self) -> Result<u32> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.chat_cmd_tx
+            .send(ChatCommand::RotatePrekey { reply: reply_tx })
+            .await
+            .map_err(|_| MeshError::ActorStopped)?;
+        reply_rx.await.map_err(|_| MeshError::ActorStopped)?
+    }
+
+    /// Immediately rotate our local Sender Key epoch (zeroizing the old chain key)
+    /// and distribute the new epoch key to non-revoked members (returning new `epoch`).
+    pub async fn rotate_sender_key(&self) -> Result<u32> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.chat_cmd_tx
+            .send(ChatCommand::RotateSenderKey { reply: reply_tx })
+            .await
+            .map_err(|_| MeshError::ActorStopped)?;
+        reply_rx.await.map_err(|_| MeshError::ActorStopped)?
+    }
+
+    /// Publish a dual-signed planned [`KeyRotation`] transferring this node's
+    /// mesh role to `new_seed`'s identity key and retiring the old identity key.
+    pub async fn rotate_identity_key(&self, new_seed: [u8; 32]) -> Result<KeyRotation> {
+        let new_kp = Keypair::from_seed(new_seed);
+        let seq = self.rotation_seq.fetch_add(1, Ordering::Relaxed);
+        let rot = invitation::create_key_rotation(&self.keypair, &new_kp, self.mesh_id, seq);
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.membership_query_tx
+            .send(MembershipQuery::RotateKey {
+                rotation: rot.clone(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| MeshError::ActorStopped)?;
+        reply_rx.await.map_err(|_| MeshError::ActorStopped)??;
+        Ok(rot)
     }
 
     /// Set this node's display nickname (propagated via signed Scuttlebutt).

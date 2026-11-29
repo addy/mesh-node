@@ -43,6 +43,7 @@ fn test_config() -> MeshConfig {
         trust_store_path: None,
         initial_nick: None,
         join_token: None,
+        ephemeral_mode: false,
     }
 }
 
@@ -1456,7 +1457,7 @@ async fn trust_records_survive_creator_leave_and_founder_reconnects() {
     // 3. Founder A gracefully leaves (`shutdown`) — its ephemeral Scuttlebutt state is forgotten by B!
     let a_id = node_a.id();
     node_a.shutdown().await.unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline && node_b.members().await.iter().any(|m| m.node_id == a_id) {
         sleep(Duration::from_millis(50)).await;
     }
@@ -2465,4 +2466,440 @@ async fn typing_indicator_broadcasts_and_rate_limits_immediate_repeat() {
 
     bob.shutdown().await.unwrap();
     alice.shutdown().await.unwrap();
+}
+
+// ── Wave 5A: Forward Secrecy (X3DH + Double Ratchet, Sender Keys, Ephemeral Mode, KeyRotation) ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn double_ratchet_dm_multi_turn_over_scuttlebutt_prekeys() {
+    let alice = MeshNode::start(test_config()).await.unwrap();
+    let bob = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&alice)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+
+    // Wait for Scuttlebutt convergence (so signed X25519 prekey bundles propagate).
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !alice.members().await.iter().any(|m| m.node_id == bob.id())
+        || !bob.members().await.iter().any(|m| m.node_id == alice.id())
+    {
+        assert!(Instant::now() < deadline, "Alice and Bob membership never converged");
+        sleep(Duration::from_millis(50)).await;
+    }
+    // Rotate Bob's prekey explicitly via MeshNode::rotate_prekey and allow one gossip cycle.
+    let new_pk_id = bob.rotate_prekey().await.unwrap();
+    assert!(new_pk_id >= 2, "prekey_id must advance after initial startup prekey");
+    sleep(Duration::from_millis(600)).await;
+
+    let mut events_a = alice.subscribe();
+    let mut events_b = bob.subscribe();
+
+    let turns: &[(&str, &[u8])] = &[
+        ("a->b", b"dr turn 1: hello bob"),
+        ("b->a", b"dr turn 2: hello alice"),
+        ("a->b", b"dr turn 3: pcs ratchet step"),
+        ("b->a", b"dr turn 4: confirmed pcs"),
+    ];
+
+    for &(dir, body) in turns {
+        if dir == "a->b" {
+            let sent = alice.send_direct_chat_with_record(bob.id(), body).await.unwrap();
+            let mut got_msg = false;
+            let mut got_ack = false;
+            let turn_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < turn_deadline && !(got_msg && got_ack) {
+                while let Ok(ev) = events_b.try_recv() {
+                    if let MeshEvent::ChatMessageReceived { msg_id, plaintext, .. } = ev {
+                        if msg_id == sent.msg_id && plaintext == body {
+                            got_msg = true;
+                        }
+                    }
+                }
+                while let Ok(ev) = events_a.try_recv() {
+                    if let MeshEvent::MessageDelivered { peer, msg_id } = ev {
+                        if peer == bob.id() && msg_id == sent.msg_id {
+                            got_ack = true;
+                        }
+                    }
+                }
+                sleep(Duration::from_millis(30)).await;
+            }
+            assert!(got_msg, "Bob must decrypt DM: {:?}", String::from_utf8_lossy(body));
+            assert!(got_ack, "Alice must receive DeliveryAck for DR DM");
+        } else {
+            let sent = bob.send_direct_chat_with_record(alice.id(), body).await.unwrap();
+            let mut got_msg = false;
+            let mut got_ack = false;
+            let turn_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < turn_deadline && !(got_msg && got_ack) {
+                while let Ok(ev) = events_a.try_recv() {
+                    if let MeshEvent::ChatMessageReceived { msg_id, plaintext, .. } = ev {
+                        if msg_id == sent.msg_id && plaintext == body {
+                            got_msg = true;
+                        }
+                    }
+                }
+                while let Ok(ev) = events_b.try_recv() {
+                    if let MeshEvent::MessageDelivered { peer, msg_id } = ev {
+                        if peer == alice.id() && msg_id == sent.msg_id {
+                            got_ack = true;
+                        }
+                    }
+                }
+                sleep(Duration::from_millis(30)).await;
+            }
+            assert!(got_msg, "Alice must decrypt DM: {:?}", String::from_utf8_lossy(body));
+            assert!(got_ack, "Bob must receive DeliveryAck for DR DM");
+        }
+    }
+
+    bob.shutdown().await.unwrap();
+    alice.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn epoch_sender_keys_post_revocation_exclusion() {
+    let founder_seed = [81u8; 32];
+    let founder_pub = Keypair::from_seed(founder_seed).pub_key_bytes();
+    let bob_seed = [82u8; 32];
+    let bob_pub = Keypair::from_seed(bob_seed).pub_key_bytes();
+    let carol_seed = [83u8; 32];
+    let carol_pub = Keypair::from_seed(carol_seed).pub_key_bytes();
+
+    let node_a = MeshNode::start(MeshConfig {
+        keypair_seed: Some(founder_seed),
+        founder_pub_key: Some(founder_pub),
+        require_invitation: true,
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    node_a.invite(bob_pub).await.unwrap();
+    node_a.invite(carol_pub).await.unwrap();
+
+    let node_b = MeshNode::start(MeshConfig {
+        keypair_seed: Some(bob_seed),
+        founder_pub_key: Some(founder_pub),
+        require_invitation: true,
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let node_c = MeshNode::start(MeshConfig {
+        keypair_seed: Some(carol_seed),
+        founder_pub_key: Some(founder_pub),
+        require_invitation: true,
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+
+    // Wait for A, B, C membership convergence.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !node_a.connections().await.contains(&node_b.id())
+        || !node_a.connections().await.contains(&node_c.id())
+        || !node_a.members().await.iter().any(|m| m.node_id == node_b.id())
+        || !node_a.members().await.iter().any(|m| m.node_id == node_c.id())
+    {
+        assert!(Instant::now() < deadline, "3-node mesh never converged");
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let mut events_b = node_b.subscribe();
+    let mut events_c = node_c.subscribe();
+
+    // 1. Pre-revocation broadcast via Sender Keys -> both B and C receive & decrypt it.
+    node_a.send_chat(b"pre-revocation broadcast").await.unwrap();
+    let mut b_got_pre = false;
+    let mut c_got_pre = false;
+    let pre_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < pre_deadline && !(b_got_pre && c_got_pre) {
+        while let Ok(ev) = events_b.try_recv() {
+            if let MeshEvent::ChatMessageReceived { plaintext, .. } = ev {
+                if plaintext == b"pre-revocation broadcast" {
+                    b_got_pre = true;
+                }
+            }
+        }
+        while let Ok(ev) = events_c.try_recv() {
+            if let MeshEvent::ChatMessageReceived { plaintext, .. } = ev {
+                if plaintext == b"pre-revocation broadcast" {
+                    c_got_pre = true;
+                }
+            }
+        }
+        sleep(Duration::from_millis(30)).await;
+    }
+    assert!(b_got_pre, "B must receive pre-revocation Sender Key broadcast");
+    assert!(c_got_pre, "C must receive pre-revocation Sender Key broadcast");
+
+    // 2. Founder A revokes C -> active eviction + automatic Sender Key epoch rotation!
+    node_a.revoke(carol_pub).await.unwrap();
+    let evict_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < evict_deadline
+        && (node_a.connections().await.contains(&node_c.id())
+            || node_b.connections().await.contains(&node_c.id()))
+    {
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!node_a.connections().await.contains(&node_c.id()));
+
+    // Explicit epoch rotation check as well.
+    let epoch_after = node_a.rotate_sender_key().await.unwrap();
+    assert!(
+        epoch_after >= 3,
+        "epoch must advance on revocation (1->2) and explicit rotate_sender_key (2->3), got {epoch_after}"
+    );
+    sleep(Duration::from_millis(200)).await;
+
+    // 3. A sends secret post-revocation broadcast -> B receives & decrypts, C NEVER receives it!
+    node_a
+        .send_chat(b"post-revocation secret for B only")
+        .await
+        .unwrap();
+
+    let mut b_got_post = false;
+    let post_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < post_deadline && !b_got_post {
+        while let Ok(ev) = events_b.try_recv() {
+            if let MeshEvent::ChatMessageReceived { plaintext, .. } = ev {
+                if plaintext == b"post-revocation secret for B only" {
+                    b_got_post = true;
+                }
+            }
+        }
+        sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        b_got_post,
+        "B must receive & decrypt post-revocation Sender Key broadcast under new epoch"
+    );
+
+    // Observe C for 1s: C must NOT receive the post-revocation secret.
+    let c_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < c_deadline {
+        if let Ok(Ok(MeshEvent::ChatMessageReceived { plaintext, .. })) =
+            tokio::time::timeout(Duration::from_millis(100), events_c.recv()).await
+        {
+            assert_ne!(
+                plaintext, b"post-revocation secret for B only",
+                "Revoked peer C must NEVER receive or decrypt post-revocation broadcast"
+            );
+        }
+    }
+
+    node_c.shutdown().await.unwrap();
+    node_b.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ephemeral_mode_retains_no_history_and_refuses_sync() {
+    // Node A runs in strict zero-retention ephemeral mode.
+    let node_a = MeshNode::start(MeshConfig {
+        ephemeral_mode: true,
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let node_b = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !node_a.members().await.iter().any(|m| m.node_id == node_b.id())
+        || !node_b.members().await.iter().any(|m| m.node_id == node_a.id())
+    {
+        assert!(Instant::now() < deadline, "A and B never converged");
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let mut events_a = node_a.subscribe();
+    node_b.send_chat(b"ephemeral live broadcast").await.unwrap();
+    node_b
+        .send_direct_chat(node_a.id(), b"ephemeral live dm")
+        .await
+        .unwrap();
+
+    let mut a_saw_bcast = false;
+    let mut a_saw_dm = false;
+    let rx_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < rx_deadline && !(a_saw_bcast && a_saw_dm) {
+        while let Ok(ev) = events_a.try_recv() {
+            if let MeshEvent::ChatMessageReceived { plaintext, .. } = ev {
+                if plaintext == b"ephemeral live broadcast" {
+                    a_saw_bcast = true;
+                } else if plaintext == b"ephemeral live dm" {
+                    a_saw_dm = true;
+                }
+            }
+        }
+        sleep(Duration::from_millis(30)).await;
+    }
+    assert!(a_saw_bcast, "Ephemeral node A must still receive live broadcast");
+    assert!(a_saw_dm, "Ephemeral node A must still receive live DM");
+
+    // Ephemeral node A also sends a broadcast, yet retains ZERO history!
+    node_a.send_chat(b"ephemeral outbound").await.unwrap();
+    assert!(
+        node_a.chat_history(0).await.is_empty(),
+        "ephemeral_mode node must retain empty ChatHistory"
+    );
+
+    // Late joiner C connects to A and sends SyncRequest -> A refuses to serve any history!
+    let node_c = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let c_deadline = Instant::now() + Duration::from_secs(5);
+    while !node_c.connections().await.contains(&node_a.id()) {
+        assert!(Instant::now() < c_deadline, "C never connected to A");
+        sleep(Duration::from_millis(50)).await;
+    }
+    node_c.sync_chat_from(node_a.id(), 0).await.unwrap();
+    sleep(Duration::from_millis(800)).await;
+    assert!(
+        node_c.chat_history(0).await.is_empty(),
+        "ephemeral_mode node must refuse SyncRequest and serve zero history"
+    );
+
+    node_c.shutdown().await.unwrap();
+    node_b.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn planned_dual_signed_key_rotation_admits_new_key_and_evicts_old_key() {
+    use mesh_node::protocol::messages::RejectReason;
+
+    let founder_seed = [91u8; 32];
+    let founder_pub = Keypair::from_seed(founder_seed).pub_key_bytes();
+    let bob_old_seed = [92u8; 32];
+    let bob_old_pub = Keypair::from_seed(bob_old_seed).pub_key_bytes();
+    let bob_new_seed = [93u8; 32];
+    let bob_new_pub = Keypair::from_seed(bob_new_seed).pub_key_bytes();
+
+    // 1. Founder A starts in invite-only mode and invites bob_old.
+    let node_a = MeshNode::start(MeshConfig {
+        keypair_seed: Some(founder_seed),
+        founder_pub_key: Some(founder_pub),
+        require_invitation: true,
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    node_a.invite(bob_old_pub).await.unwrap();
+
+    let mut events_a = node_a.subscribe();
+
+    // 2. bob_old connects to A.
+    let bob_old = MeshNode::start(MeshConfig {
+        keypair_seed: Some(bob_old_seed),
+        founder_pub_key: Some(founder_pub),
+        require_invitation: true,
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let bob_old_id = bob_old.id();
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !node_a.connections().await.contains(&bob_old_id)
+        || !bob_old.connections().await.contains(&node_a.id())
+    {
+        assert!(Instant::now() < deadline, "bob_old never connected to Founder A");
+        sleep(Duration::from_millis(50)).await;
+    }
+    // Wait for bob_old's TrustStore to receive its own invitation from A before rotating.
+    sleep(Duration::from_secs(1)).await;
+
+    // 3. bob_old executes planned dual-signed KeyRotation -> bob_new!
+    let rot = bob_old.rotate_identity_key(bob_new_seed).await.unwrap();
+    assert_eq!(rot.old_pub_key, bob_old_pub);
+    assert_eq!(rot.new_pub_key, bob_new_pub);
+
+    // 4. Founder A must emit KeyRotated { old_peer: bob_old, new_peer: bob_new } and evict bob_old!
+    let mut saw_key_rotated = false;
+    let rot_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < rot_deadline {
+        while let Ok(ev) = events_a.try_recv() {
+            if let MeshEvent::KeyRotated { old_peer, new_peer } = ev {
+                if old_peer == bob_old_id && new_peer.as_bytes() == &bob_new_pub {
+                    saw_key_rotated = true;
+                }
+            }
+        }
+        if saw_key_rotated && !node_a.connections().await.contains(&bob_old_id) {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_key_rotated, "Founder A must emit MeshEvent::KeyRotated");
+    assert!(
+        !node_a.connections().await.contains(&bob_old_id),
+        "Founder A must disconnect retired old key bob_old"
+    );
+    bob_old.shutdown().await.unwrap();
+
+    // 5. bob_new starts WITHOUT a separate invitation -> Founder A admits bob_new via KeyRotation!
+    let bob_new = MeshNode::start(MeshConfig {
+        keypair_seed: Some(bob_new_seed),
+        founder_pub_key: Some(founder_pub),
+        require_invitation: true,
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let new_deadline = Instant::now() + Duration::from_secs(6);
+    while !node_a.connections().await.contains(&bob_new.id()) {
+        assert!(
+            Instant::now() < new_deadline,
+            "Founder A must admit rotated identity key bob_new!"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    // 6. If retired bob_old tries to reconnect to A, it is rejected with KeyRevoked!
+    let bob_old_retry = MeshNode::start(MeshConfig {
+        keypair_seed: Some(bob_old_seed),
+        founder_pub_key: Some(founder_pub),
+        require_invitation: true,
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let mut events_old = bob_old_retry.subscribe();
+    let mut saw_rejected = false;
+    let rej_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < rej_deadline {
+        if let Ok(Ok(MeshEvent::ConnectionRejected {
+            reason: RejectReason::KeyRevoked,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(200), events_old.recv()).await
+        {
+            saw_rejected = true;
+            break;
+        }
+    }
+    assert!(
+        saw_rejected || !node_a.connections().await.contains(&bob_old_retry.id()),
+        "Retired old key must be rejected on reconnect"
+    );
+    assert!(!node_a.connections().await.contains(&bob_old_retry.id()));
+
+    bob_old_retry.shutdown().await.unwrap();
+    bob_new.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
 }

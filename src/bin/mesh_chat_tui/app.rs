@@ -38,6 +38,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "/diag",
     "/dm",
     "/edit",
+    "/export-key",
     "/help",
     "/invite",
     "/invite-link",
@@ -118,6 +119,7 @@ pub enum Popup {
     },
     Help,
     Identity,
+    ExportKey { out_path: PathBuf },
     Confirm(String),
     ConfirmRevoke { pub_key: [u8; 32], display: String },
     Error(String),
@@ -1565,6 +1567,16 @@ impl App {
                 self.pending_actions.push(Action::RefreshMembers);
                 self.push_system_msg(format!("{nick} was revoked"));
             }
+            MeshEvent::KeyRotated { old_peer, new_peer } => {
+                self.pending_join_logs.retain(|(nid, _)| *nid != old_peer);
+                let nick = self.nick_for_node(old_peer);
+                self.seen_nodes.remove(&old_peer);
+                self.pending_actions.push(Action::RefreshMembers);
+                self.push_system_msg(format!(
+                    "{nick} rotated identity key -> {}",
+                    crypto::to_hex(&new_peer.as_bytes()[..4])
+                ));
+            }
             MeshEvent::ConnectionEstablished(_) => {
                 self.rejection_banner = None;
                 self.pending_actions.push(Action::RefreshMembers);
@@ -2365,6 +2377,30 @@ impl App {
                 }
                 _ => {}
             },
+            Some(Popup::ExportKey { out_path }) => {
+                let out_path = out_path.clone();
+                match key.code {
+                    KeyCode::Esc => {
+                        self.popup_input.clear();
+                        self.popup = None;
+                    }
+                    KeyCode::Enter => {
+                        let pass = zeroize::Zeroizing::new(self.popup_input.as_str().to_string());
+                        self.popup_input.clear();
+                        self.popup = None;
+                        if pass.is_empty() {
+                            self.popup = Some(Popup::Error(
+                                "Passphrase cannot be empty".into(),
+                            ));
+                        } else {
+                            self.export_identity_to(&out_path, &pass);
+                        }
+                    }
+                    _ => {
+                        self.popup_input.handle_key(key);
+                    }
+                }
+            }
             Some(Popup::Diag) => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
                     self.popup = None;
@@ -2888,12 +2924,49 @@ impl App {
                 "/diag" => {
                     self.open_diag_popup();
                 }
+                "/export-key" => {
+                    if rest.is_empty() {
+                        self.set_status("Usage: /export-key <path>".into());
+                    } else {
+                        let out_path = PathBuf::from(rest);
+                        if let Some(pass) = mesh_node::keystore::passphrase_from_env() {
+                            self.export_identity_to(&out_path, &pass);
+                        } else {
+                            self.popup_input.clear();
+                            self.popup = Some(Popup::ExportKey { out_path });
+                        }
+                    }
+                }
                 _ => {
                     self.set_status(format!("Unknown command '{cmd}'. Type /help"));
                 }
             }
         } else {
             self.send_plain_to_active_pane(text);
+        }
+    }
+
+    fn export_identity_to(&mut self, out_path: &std::path::Path, passphrase: &str) {
+        let id_path = self.data_dir.join("identity.key");
+        let env_pass = mesh_node::keystore::passphrase_from_env();
+        let unlock_pass = env_pass
+            .as_deref()
+            .map(String::as_str)
+            .or(Some(passphrase));
+        match mesh_node::keystore::load_identity_flexible(&id_path, unlock_pass)
+            .and_then(|seed| mesh_node::keystore::export_identity_backup(&seed, out_path, passphrase))
+        {
+            Ok(()) => {
+                let msg = format!(
+                    "Exported encrypted MKS1 identity backup to {}",
+                    out_path.display()
+                );
+                self.set_status(msg.clone());
+                self.popup = Some(Popup::Confirm(msg));
+            }
+            Err(e) => {
+                self.popup = Some(Popup::Error(format!("Identity export failed: {e}")));
+            }
         }
     }
 

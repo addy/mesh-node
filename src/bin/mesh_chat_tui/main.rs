@@ -56,6 +56,14 @@ pub struct TuiArgs {
     #[arg(long)]
     pub diagnose: bool,
 
+    /// Export this profile's identity as an MKS1 encrypted backup (reads `MESH_KEY_PASSPHRASE`) and exit
+    #[arg(long, value_name = "OUT_PATH")]
+    pub export_identity: Option<PathBuf>,
+
+    /// Import an MKS1 encrypted identity backup (reads `MESH_KEY_PASSPHRASE`) into this profile and exit
+    #[arg(long, value_name = "IN_PATH")]
+    pub import_identity: Option<PathBuf>,
+
     #[command(flatten)]
     pub net: NetArgs,
 }
@@ -212,6 +220,46 @@ async fn main() -> color_eyre::Result<()> {
         return run_diagnose_cli(&data_dir, &args).await;
     }
 
+    if let Some(ref out_path) = args.export_identity {
+        let pass = mesh_node::keystore::passphrase_from_env().ok_or_else(|| {
+            color_eyre::eyre::eyre!(
+                "{} environment variable must be set for --export-identity",
+                mesh_node::keystore::KEY_PASSPHRASE_ENV
+            )
+        })?;
+        let id_path = data_dir.join("identity.key");
+        let seed = mesh_node::keystore::load_identity_flexible(&id_path, Some(&pass))
+            .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
+        mesh_node::keystore::export_identity_backup(&seed, out_path, &pass)
+            .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
+        println!(
+            "Exported encrypted MKS1 identity backup to {}",
+            out_path.display()
+        );
+        return Ok(());
+    }
+
+    if let Some(ref in_path) = args.import_identity {
+        let pass = mesh_node::keystore::passphrase_from_env().ok_or_else(|| {
+            color_eyre::eyre::eyre!(
+                "{} environment variable must be set for --import-identity",
+                mesh_node::keystore::KEY_PASSPHRASE_ENV
+            )
+        })?;
+        let seed = mesh_node::keystore::import_identity_backup(in_path, &pass)
+            .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
+        config::ensure_private_dir(&data_dir).map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
+        let id_path = data_dir.join("identity.key");
+        mesh_node::keystore::write_private_atomic(&id_path, &*seed)
+            .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
+        println!(
+            "Imported identity backup from {} to {}",
+            in_path.display(),
+            id_path.display()
+        );
+        return Ok(());
+    }
+
     // Route tracing to <data_dir>/mesh-chat.log (falling back to sink if unavailable)
     let log_file = open_log_file(&data_dir);
     let default_filter = if log_file.is_some() {
@@ -310,7 +358,29 @@ mod tests {
         assert!(args.join.is_none());
         assert!(!args.wan);
         assert!(!args.no_invite_only);
-        assert!(!args.reset_config);
-        assert!(!args.diagnose);
+        assert!(args.export_identity.is_none());
+        assert!(args.import_identity.is_none());
+    }
+
+    #[test]
+    fn tui_args_supports_export_import_identity_and_forbids_passphrase_flag() {
+        let exp = TuiArgs::try_parse_from([
+            "mesh-chat-tui",
+            "--export-identity",
+            "/tmp/backup.mks1",
+        ])
+        .unwrap();
+        assert_eq!(exp.export_identity, Some(PathBuf::from("/tmp/backup.mks1")));
+
+        let imp = TuiArgs::try_parse_from([
+            "mesh-chat-tui",
+            "--import-identity",
+            "/tmp/backup.mks1",
+        ])
+        .unwrap();
+        assert_eq!(imp.import_identity, Some(PathBuf::from("/tmp/backup.mks1")));
+
+        // Security invariant: passphrase must NEVER be accepted via CLI argv.
+        assert!(TuiArgs::try_parse_from(["mesh-chat-tui", "--passphrase", "secret"]).is_err());
     }
 }

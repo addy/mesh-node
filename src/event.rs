@@ -38,6 +38,11 @@ pub enum MeshEvent {
     Recovering,
     /// A peer's key was revoked and actively evicted from the mesh.
     PeerRevoked(NodeId),
+    /// A peer executed a dual-signed planned identity key rotation (`old_peer` -> `new_peer`).
+    KeyRotated {
+        old_peer: NodeId,
+        new_peer: NodeId,
+    },
     /// An outbound connection attempt was explicitly rejected by the peer.
     ConnectionRejected {
         peer: NodeId,

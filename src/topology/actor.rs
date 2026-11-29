@@ -6,6 +6,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::chat::actor::ChatControl;
 use crate::config::MeshConfig;
 use crate::event::MeshEvent;
 use crate::identity::{NodeId, NodeInfo};
@@ -138,6 +139,19 @@ fn send_plumtree_ctrl(tx: &mpsc::Sender<PlumtreeControl>, msg: PlumtreeControl) 
     }
 }
 
+fn send_chat_ctrl(tx: &mpsc::Sender<ChatControl>, msg: ChatControl) {
+    match tx.try_send(msg) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(msg)) => {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(msg).await;
+            });
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
 pub struct TopologyActor {
     our_id: NodeId,
     our_info: NodeInfo,
@@ -146,6 +160,7 @@ pub struct TopologyActor {
     tcp: Arc<IrohTransport>,
     event_tx: broadcast::Sender<MeshEvent>,
     plumtree_ctrl_tx: mpsc::Sender<PlumtreeControl>,
+    chat_ctrl_tx: mpsc::Sender<ChatControl>,
     msg_rx: mpsc::Receiver<InboundMessage>,
     cmd_rx: mpsc::Receiver<TopologyCommand>,
     ctrl_rx: mpsc::Receiver<TopologyControl>,
@@ -177,6 +192,7 @@ impl TopologyActor {
         tcp: Arc<IrohTransport>,
         event_tx: broadcast::Sender<MeshEvent>,
         plumtree_ctrl_tx: mpsc::Sender<PlumtreeControl>,
+        chat_ctrl_tx: mpsc::Sender<ChatControl>,
         msg_rx: mpsc::Receiver<InboundMessage>,
         cmd_rx: mpsc::Receiver<TopologyCommand>,
         ctrl_rx: mpsc::Receiver<TopologyControl>,
@@ -200,6 +216,7 @@ impl TopologyActor {
             tcp,
             event_tx,
             plumtree_ctrl_tx,
+            chat_ctrl_tx,
             msg_rx,
             cmd_rx,
             ctrl_rx,
@@ -368,6 +385,11 @@ impl TopologyActor {
                         &self.plumtree_ctrl_tx,
                         PlumtreeControl::ConnectionEstablished(sender),
                     );
+                    // Note: do NOT trigger ChatControl::PeerJoined here before the
+                    // dialer has processed our ConnectAccept (its MessageRouter would
+                    // drop an immediate Message::Direct SenderKeyDist). MembershipActor
+                    // triggers PeerJoined as soon as the dialer's first admitted
+                    // Scuttlebutt frame arrives, and send_group also distributes lazily.
                     let _ = self.event_tx.send(MeshEvent::NodeJoined(sender));
                     let _ = self.event_tx.send(MeshEvent::ConnectionEstablished(sender));
                 } else {
@@ -405,6 +427,7 @@ impl TopologyActor {
                     &self.plumtree_ctrl_tx,
                     PlumtreeControl::ConnectionEstablished(sender),
                 );
+                send_chat_ctrl(&self.chat_ctrl_tx, ChatControl::PeerJoined(sender));
                 let _ = self.event_tx.send(MeshEvent::NodeJoined(sender));
                 let _ = self.event_tx.send(MeshEvent::ConnectionEstablished(sender));
             }

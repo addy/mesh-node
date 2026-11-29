@@ -1,4 +1,5 @@
 use crate::identity::NodeId;
+use crate::ratchet::{RatchetHeader, X3dhInitHeader};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -76,6 +77,66 @@ pub struct DecryptedChatMessage {
     pub author_sig: Option<[u8; 64]>,
 }
 
+/// Forward-secret pairwise X3DH + Double Ratchet direct message envelope.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RatchetDirectEnvelope {
+    pub msg_id: [u8; 16],
+    pub sender_pub_key: [u8; 32],
+    pub recipient: NodeId,
+    pub timestamp_ms: u64,
+    pub x3dh_init: Option<X3dhInitHeader>,
+    pub header: RatchetHeader,
+    pub nonce: [u8; 12],
+    pub ciphertext: Vec<u8>,
+    pub author_sig: Vec<u8>,
+    pub envelope_sig: Vec<u8>,
+}
+
+/// Encrypted transport payload for a [`crate::ratchet::SenderKeyDistribution`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SenderKeyDistPayload {
+    /// Encrypted via pairwise X3DH + Double Ratchet.
+    Ratchet {
+        msg_id: [u8; 16],
+        timestamp_ms: u64,
+        x3dh_init: Option<X3dhInitHeader>,
+        header: RatchetHeader,
+        nonce: [u8; 12],
+        ciphertext: Vec<u8>,
+    },
+    /// Authenticated ECIES v2 fallback when the recipient's prekey is not yet known.
+    Ecies {
+        msg_id: [u8; 16],
+        timestamp_ms: u64,
+        ciphertext: Vec<u8>,
+    },
+}
+
+/// Signed point-to-point (or relayed) encrypted Sender Key distribution envelope.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncryptedSenderKeyDist {
+    pub sender_pub_key: [u8; 32],
+    pub recipient: NodeId,
+    pub payload: SenderKeyDistPayload,
+    pub signature: Vec<u8>, // 64 bytes Ed25519 envelope signature
+}
+
+/// O(1)-encrypted, epoch-ratcheted Sender Key broadcast/room message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SenderKeyMessage {
+    pub msg_id: [u8; 16],
+    pub sender_pub_key: [u8; 32],
+    pub channel: Channel,
+    pub timestamp_ms: u64,
+    pub epoch: u32,
+    pub chain_id: [u8; 16],
+    pub iteration: u32,
+    pub nonce: [u8; 12],
+    pub ciphertext: Vec<u8>,
+    pub author_sig: Vec<u8>,
+    pub envelope_sig: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ChatWireMessage {
     Chat(ChatMessage),
@@ -97,6 +158,16 @@ pub enum ChatWireMessage {
     /// Ephemeral typing indicator (never persisted or gossiped via Scuttlebutt).
     Typing {
         channel: Channel,
+    },
+    /// Pairwise X3DH + Double Ratchet encrypted direct message.
+    RatchetDirect(RatchetDirectEnvelope),
+    /// Encrypted Sender Key distribution message for broadcast/room E2EE.
+    SenderKeyDist(EncryptedSenderKeyDist),
+    /// O(1) Sender Key encrypted broadcast or room message.
+    SenderKeyChat(SenderKeyMessage),
+    /// Rate-limited point-to-point request for a sender's current Sender Key state.
+    SenderKeyRequest {
+        requested_epoch: u32,
     },
 }
 
@@ -218,6 +289,162 @@ pub fn envelope_signing_bytes(
     out.extend_from_slice(sender_pub_key);
     out.extend_from_slice(&chan);
     out.extend_from_slice(&timestamp_ms.to_be_bytes());
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&ct_hash);
+    out.extend_from_slice(&(author_sig.len() as u32).to_be_bytes());
+    out.extend_from_slice(author_sig);
+    out
+}
+
+fn push_x3dh_init(out: &mut Vec<u8>, x3dh_init: Option<&X3dhInitHeader>) {
+    match x3dh_init {
+        Some(hdr) => {
+            out.push(1);
+            out.extend_from_slice(&hdr.initiator_ek_pub);
+            out.extend_from_slice(&hdr.responder_prekey_id.to_be_bytes());
+        }
+        None => {
+            out.push(0);
+        }
+    }
+}
+
+/// Canonical signing payload for `RatchetDirectEnvelope::envelope_sig`.
+#[allow(clippy::too_many_arguments)]
+pub fn ratchet_envelope_signing_bytes(
+    mesh_id: &[u8; 32],
+    msg_id: &[u8; 16],
+    sender_pub_key: &[u8; 32],
+    recipient: &NodeId,
+    timestamp_ms: u64,
+    x3dh_init: Option<&X3dhInitHeader>,
+    header: &RatchetHeader,
+    nonce: &[u8; 12],
+    ciphertext: &[u8],
+    author_sig: &[u8],
+) -> Vec<u8> {
+    const PREFIX: &[u8] = b"mesh-dr-env-v1:";
+    let ct_hash = Sha256::digest(ciphertext);
+    let mut out = Vec::with_capacity(
+        PREFIX.len() + 32 + 16 + 32 + 32 + 8 + 37 + 40 + 12 + 32 + 4 + author_sig.len(),
+    );
+    out.extend_from_slice(PREFIX);
+    out.extend_from_slice(mesh_id);
+    out.extend_from_slice(msg_id);
+    out.extend_from_slice(sender_pub_key);
+    out.extend_from_slice(recipient.as_bytes());
+    out.extend_from_slice(&timestamp_ms.to_be_bytes());
+    push_x3dh_init(&mut out, x3dh_init);
+    out.extend_from_slice(&header.dh_pub);
+    out.extend_from_slice(&header.pn.to_be_bytes());
+    out.extend_from_slice(&header.n.to_be_bytes());
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&ct_hash);
+    out.extend_from_slice(&(author_sig.len() as u32).to_be_bytes());
+    out.extend_from_slice(author_sig);
+    out
+}
+
+/// Domain-separated HKDF info label for ECIES fallback wrapping of Sender Key distributions.
+pub fn skd_ecies_info() -> &'static [u8] {
+    b"mesh-skd-ecies-v1"
+}
+
+/// Canonical AAD for ECIES fallback wrapping of a Sender Key distribution.
+pub fn skd_ecies_aad(
+    mesh_id: &[u8; 32],
+    msg_id: &[u8; 16],
+    sender_pub_key: &[u8; 32],
+    recipient_pub_key: &[u8; 32],
+    timestamp_ms: u64,
+) -> Vec<u8> {
+    const PREFIX: &[u8] = b"mesh-skd-ecies-aad-v1:";
+    let mut out = Vec::with_capacity(PREFIX.len() + 32 + 16 + 32 + 32 + 8);
+    out.extend_from_slice(PREFIX);
+    out.extend_from_slice(mesh_id);
+    out.extend_from_slice(msg_id);
+    out.extend_from_slice(sender_pub_key);
+    out.extend_from_slice(recipient_pub_key);
+    out.extend_from_slice(&timestamp_ms.to_be_bytes());
+    out
+}
+
+/// Canonical signing payload for `EncryptedSenderKeyDist::signature`.
+pub fn skd_envelope_signing_bytes(
+    mesh_id: &[u8; 32],
+    sender_pub_key: &[u8; 32],
+    recipient: &NodeId,
+    payload: &SenderKeyDistPayload,
+) -> Vec<u8> {
+    const PREFIX: &[u8] = b"mesh-skd-env-v1:";
+    let mut out = Vec::with_capacity(PREFIX.len() + 32 + 32 + 32 + 128);
+    out.extend_from_slice(PREFIX);
+    out.extend_from_slice(mesh_id);
+    out.extend_from_slice(sender_pub_key);
+    out.extend_from_slice(recipient.as_bytes());
+    match payload {
+        SenderKeyDistPayload::Ratchet {
+            msg_id,
+            timestamp_ms,
+            x3dh_init,
+            header,
+            nonce,
+            ciphertext,
+        } => {
+            out.push(1);
+            out.extend_from_slice(msg_id);
+            out.extend_from_slice(&timestamp_ms.to_be_bytes());
+            push_x3dh_init(&mut out, x3dh_init.as_ref());
+            out.extend_from_slice(&header.dh_pub);
+            out.extend_from_slice(&header.pn.to_be_bytes());
+            out.extend_from_slice(&header.n.to_be_bytes());
+            out.extend_from_slice(nonce);
+            out.extend_from_slice(&Sha256::digest(ciphertext));
+        }
+        SenderKeyDistPayload::Ecies {
+            msg_id,
+            timestamp_ms,
+            ciphertext,
+        } => {
+            out.push(2);
+            out.extend_from_slice(msg_id);
+            out.extend_from_slice(&timestamp_ms.to_be_bytes());
+            out.extend_from_slice(&Sha256::digest(ciphertext));
+        }
+    }
+    out
+}
+
+/// Canonical signing payload for `SenderKeyMessage::envelope_sig`.
+#[allow(clippy::too_many_arguments)]
+pub fn sk_envelope_signing_bytes(
+    mesh_id: &[u8; 32],
+    msg_id: &[u8; 16],
+    sender_pub_key: &[u8; 32],
+    channel: &Channel,
+    timestamp_ms: u64,
+    epoch: u32,
+    chain_id: &[u8; 16],
+    iteration: u32,
+    nonce: &[u8; 12],
+    ciphertext: &[u8],
+    author_sig: &[u8],
+) -> Vec<u8> {
+    const PREFIX: &[u8] = b"mesh-sk-env-v1:";
+    let chan = canonical_channel_bytes(channel);
+    let ct_hash = Sha256::digest(ciphertext);
+    let mut out = Vec::with_capacity(
+        PREFIX.len() + 32 + 16 + 32 + chan.len() + 8 + 4 + 16 + 4 + 12 + 32 + 4 + author_sig.len(),
+    );
+    out.extend_from_slice(PREFIX);
+    out.extend_from_slice(mesh_id);
+    out.extend_from_slice(msg_id);
+    out.extend_from_slice(sender_pub_key);
+    out.extend_from_slice(&chan);
+    out.extend_from_slice(&timestamp_ms.to_be_bytes());
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(chain_id);
+    out.extend_from_slice(&iteration.to_be_bytes());
     out.extend_from_slice(nonce);
     out.extend_from_slice(&ct_hash);
     out.extend_from_slice(&(author_sig.len() as u32).to_be_bytes());

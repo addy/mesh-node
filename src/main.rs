@@ -48,10 +48,19 @@ struct Args {
     #[arg(long, global = true)]
     require_invitation: bool,
 
-    /// File holding the 32-byte identity seed; created (random) if missing.
+    /// File holding the 32-byte identity seed (or MKS1 encrypted keystore unlocked via
+    /// `MESH_KEY_PASSPHRASE`); created (random) if missing.
     /// Gives a stable NodeId / ticket across restarts (e.g. a bootstrap node).
     #[arg(long, value_name = "PATH", global = true)]
     identity_file: Option<PathBuf>,
+
+    /// Export `--identity-file` as an MKS1 encrypted backup (reads `MESH_KEY_PASSPHRASE`) and exit.
+    #[arg(long, value_name = "OUT_PATH")]
+    export_identity: Option<PathBuf>,
+
+    /// Import an MKS1 encrypted backup (reads `MESH_KEY_PASSPHRASE`) into `--identity-file` and exit.
+    #[arg(long, value_name = "IN_PATH")]
+    import_identity: Option<PathBuf>,
 
     #[command(flatten)]
     net: NetArgs,
@@ -66,6 +75,39 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+
+    if let Some(ref out_path) = args.export_identity {
+        let id_path = args.identity_file.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("--export-identity requires --identity-file <PATH>")
+        })?;
+        let pass = mesh_node::keystore::passphrase_from_env().ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} environment variable must be set for --export-identity",
+                mesh_node::keystore::KEY_PASSPHRASE_ENV
+            )
+        })?;
+        let seed = mesh_node::keystore::load_identity_flexible(id_path, Some(&pass))?;
+        mesh_node::keystore::export_identity_backup(&seed, out_path, &pass)?;
+        println!("Exported encrypted MKS1 identity backup to {}", out_path.display());
+        return Ok(());
+    }
+
+    if let Some(ref in_path) = args.import_identity {
+        let id_path = args.identity_file.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("--import-identity requires --identity-file <PATH>")
+        })?;
+        let pass = mesh_node::keystore::passphrase_from_env().ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} environment variable must be set for --import-identity",
+                mesh_node::keystore::KEY_PASSPHRASE_ENV
+            )
+        })?;
+        let seed = mesh_node::keystore::import_identity_backup(in_path, &pass)?;
+        mesh_node::keystore::write_private_atomic(id_path, &*seed)?;
+        println!("Imported identity backup from {} to {}", in_path.display(), id_path.display());
+        return Ok(());
+    }
+
     let bind_addr: Option<SocketAddr> = args.port.map(|p| SocketAddr::from(([0, 0, 0, 0], p)));
 
     let keypair_seed = match &args.identity_file {
@@ -168,6 +210,10 @@ async fn main() -> anyhow::Result<()> {
                         MeshEvent::PeerRevoked(id) => {
                             seen_nodes.remove(&id);
                             warn!("[{node_id}] Peer revoked: {id}");
+                        }
+                        MeshEvent::KeyRotated { old_peer, new_peer } => {
+                            seen_nodes.remove(&old_peer);
+                            info!("[{node_id}] Peer rotated identity key: {old_peer} -> {new_peer}");
                         }
                         MeshEvent::ConnectionRejected { peer, reason } => {
                             warn!("[{node_id}] Connection rejected by {peer}: {reason}");

@@ -80,10 +80,24 @@ pub struct Revocation {
     pub signature: Vec<u8>, // 64 bytes
 }
 
+/// Dual-signed planned identity key rotation transferring authority from
+/// `old_pub_key` to `new_pub_key` and retiring `old_pub_key`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyRotation {
+    pub mesh_id: [u8; 32],
+    pub old_pub_key: [u8; 32],
+    pub new_pub_key: [u8; 32],
+    pub seq: u64,
+    pub issued_at_ms: u64,
+    pub sig_by_old: Vec<u8>, // 64 bytes
+    pub sig_by_new: Vec<u8>, // 64 bytes
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrustRecord {
     Invitation(Invitation),
     Revocation(Revocation),
+    KeyRotation(KeyRotation),
 }
 
 impl TrustRecord {
@@ -91,10 +105,11 @@ impl TrustRecord {
         match self {
             TrustRecord::Invitation(inv) => &inv.mesh_id,
             TrustRecord::Revocation(rev) => &rev.mesh_id,
+            TrustRecord::KeyRotation(rot) => &rot.mesh_id,
         }
     }
 
-    /// Deterministic content-addressed ID (`SHA-256` over canonical bytes + signature).
+    /// Deterministic content-addressed ID (`SHA-256` over canonical bytes + signature(s)).
     pub fn record_id(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         match self {
@@ -105,6 +120,11 @@ impl TrustRecord {
             TrustRecord::Revocation(rev) => {
                 hasher.update(revocation_signing_bytes(rev));
                 hasher.update(&rev.signature);
+            }
+            TrustRecord::KeyRotation(rot) => {
+                hasher.update(key_rotation_signing_bytes(rot));
+                hasher.update(&rot.sig_by_old);
+                hasher.update(&rot.sig_by_new);
             }
         }
         hasher.finalize().into()
@@ -141,6 +161,20 @@ pub fn revocation_signing_bytes(rev: &Revocation) -> Vec<u8> {
     data.extend_from_slice(&rev.revoked_pub_key);
     data.extend_from_slice(&rev.revoker_pub_key);
     data.extend_from_slice(&rev.issued_at_ms.to_be_bytes());
+    data
+}
+
+/// Canonical domain-separated signing bytes covering ALL fields of a [`KeyRotation`]:
+/// `b"mesh-keyrot-v1:" || mesh_id || old_pub_key || new_pub_key || seq (BE) || issued_at_ms (BE)`.
+pub fn key_rotation_signing_bytes(rot: &KeyRotation) -> Vec<u8> {
+    const PREFIX: &[u8] = b"mesh-keyrot-v1:";
+    let mut data = Vec::with_capacity(PREFIX.len() + 32 + 32 + 32 + 8 + 8);
+    data.extend_from_slice(PREFIX);
+    data.extend_from_slice(&rot.mesh_id);
+    data.extend_from_slice(&rot.old_pub_key);
+    data.extend_from_slice(&rot.new_pub_key);
+    data.extend_from_slice(&rot.seq.to_be_bytes());
+    data.extend_from_slice(&rot.issued_at_ms.to_be_bytes());
     data
 }
 
@@ -227,6 +261,56 @@ pub fn verify_revocation(rev: &Revocation) -> bool {
     };
     let signing_bytes = revocation_signing_bytes(rev);
     crypto::verify(&rev.revoker_pub_key, &signing_bytes, &sig)
+}
+
+/// Create a dual-signed [`KeyRotation`] transferring authority from `old_kp` to `new_kp`.
+pub fn create_key_rotation(
+    old_kp: &Keypair,
+    new_kp: &Keypair,
+    mesh_id: [u8; 32],
+    seq: u64,
+) -> KeyRotation {
+    create_key_rotation_at(old_kp, new_kp, mesh_id, seq, now_ms())
+}
+
+/// Create a dual-signed [`KeyRotation`] with an explicit timestamp (useful in deterministic tests).
+pub fn create_key_rotation_at(
+    old_kp: &Keypair,
+    new_kp: &Keypair,
+    mesh_id: [u8; 32],
+    seq: u64,
+    issued_at_ms: u64,
+) -> KeyRotation {
+    let mut rot = KeyRotation {
+        mesh_id,
+        old_pub_key: old_kp.pub_key_bytes(),
+        new_pub_key: new_kp.pub_key_bytes(),
+        seq,
+        issued_at_ms,
+        sig_by_old: Vec::new(),
+        sig_by_new: Vec::new(),
+    };
+    let signing_bytes = key_rotation_signing_bytes(&rot);
+    rot.sig_by_old = old_kp.sign(&signing_bytes).to_vec();
+    rot.sig_by_new = new_kp.sign(&signing_bytes).to_vec();
+    rot
+}
+
+/// Verify cryptographic validity and structural invariants of a [`KeyRotation`]:
+/// rejects `old == new` and verifies BOTH `sig_by_old` and `sig_by_new` via `verify_strict`.
+pub fn verify_key_rotation(rot: &KeyRotation) -> bool {
+    if rot.old_pub_key == rot.new_pub_key {
+        return false;
+    }
+    let Ok(sig_old): Result<[u8; 64], _> = rot.sig_by_old.as_slice().try_into() else {
+        return false;
+    };
+    let Ok(sig_new): Result<[u8; 64], _> = rot.sig_by_new.as_slice().try_into() else {
+        return false;
+    };
+    let signing_bytes = key_rotation_signing_bytes(rot);
+    crypto::verify(&rot.old_pub_key, &signing_bytes, &sig_old)
+        && crypto::verify(&rot.new_pub_key, &signing_bytes, &sig_new)
 }
 
 #[cfg(test)]
@@ -355,5 +439,52 @@ mod tests {
             1_000,
         ));
         assert_ne!(r1.record_id(), rev.record_id());
+    }
+
+    #[test]
+    fn dual_signed_key_rotation_verifies_and_rejects_forgeries() {
+        let old_kp = Keypair::generate();
+        let new_kp = Keypair::generate();
+        let attacker_kp = Keypair::generate();
+        let mesh_id = [0x77u8; 32];
+
+        let rot = create_key_rotation_at(&old_kp, &new_kp, mesh_id, 1, 5_000);
+        assert!(verify_key_rotation(&rot));
+
+        // Same key rotation (old == new) rejected.
+        let self_rot = create_key_rotation_at(&old_kp, &old_kp, mesh_id, 1, 5_000);
+        assert!(!verify_key_rotation(&self_rot));
+
+        // Missing or forged sig_by_new rejected.
+        let mut missing_new = rot.clone();
+        missing_new.sig_by_new.clear();
+        assert!(!verify_key_rotation(&missing_new));
+
+        let mut forged_new = rot.clone();
+        forged_new.sig_by_new = attacker_kp.sign(&key_rotation_signing_bytes(&forged_new)).to_vec();
+        assert!(!verify_key_rotation(&forged_new));
+
+        // Missing or forged sig_by_old rejected.
+        let mut missing_old = rot.clone();
+        missing_old.sig_by_old.clear();
+        assert!(!verify_key_rotation(&missing_old));
+
+        let mut forged_old = rot.clone();
+        forged_old.sig_by_old = attacker_kp.sign(&key_rotation_signing_bytes(&forged_old)).to_vec();
+        assert!(!verify_key_rotation(&forged_old));
+
+        // Tampered seq / mesh_id rejected.
+        let mut bad_seq = rot.clone();
+        bad_seq.seq = 2;
+        assert!(!verify_key_rotation(&bad_seq));
+
+        let mut bad_mesh = rot.clone();
+        bad_mesh.mesh_id[0] ^= 0x01;
+        assert!(!verify_key_rotation(&bad_mesh));
+
+        // Deterministic record_id.
+        let rec1 = TrustRecord::KeyRotation(rot.clone());
+        let rec2 = TrustRecord::KeyRotation(rot);
+        assert_eq!(rec1.record_id(), rec2.record_id());
     }
 }

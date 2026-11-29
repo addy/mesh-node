@@ -296,41 +296,17 @@ impl NetArgs {
     }
 }
 
-/// Read a 32-byte identity seed from `path`, or create one (random) if the file
-/// does not exist. A file of the wrong length is an error and is left untouched.
+/// Read a 32-byte identity seed from `path` (supporting both raw 32-byte keys
+/// and `MKS1` encrypted keystores unlocked via `MESH_KEY_PASSPHRASE`), or create
+/// a random raw identity file (`0o600` on Unix) if the file does not exist.
+/// A file of the wrong length or an encrypted keystore without a valid passphrase
+/// is an error and is left untouched.
 pub fn load_or_create_identity(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
-    use std::io::{Error, ErrorKind, Write};
-    use zeroize::Zeroize;
+    use std::io::{ErrorKind, Write};
 
-    match std::fs::read(path) {
-        Ok(mut bytes) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = std::fs::metadata(path) {
-                    let mode = meta.permissions().mode();
-                    if mode & 0o077 != 0 {
-                        tracing::warn!(
-                            "identity file {} has overly permissive permissions {:o}; expected 0600",
-                            path.display(),
-                            mode & 0o777
-                        );
-                    }
-                }
-            }
-            let result = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
-                Error::new(
-                    ErrorKind::InvalidData,
-                    format!(
-                        "identity file {} must be exactly 32 bytes, found {}",
-                        path.display(),
-                        bytes.len()
-                    ),
-                )
-            });
-            bytes.zeroize();
-            result
-        }
+    let pass = crate::keystore::passphrase_from_env();
+    match crate::keystore::load_identity_flexible(path, pass.as_deref().map(String::as_str)) {
+        Ok(seed) => Ok(*seed),
         Err(e) if e.kind() == ErrorKind::NotFound => {
             if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir)?;

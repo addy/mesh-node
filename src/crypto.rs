@@ -190,6 +190,73 @@ pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> 
     okm
 }
 
+/// Pure-Rust RFC 8018 PBKDF2-HMAC-SHA256 deriving a 32-byte key.
+/// Zeroizes all intermediate key blocks, `U`, and `T` buffers.
+pub fn pbkdf2_hmac_sha256(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+) -> Zeroizing<[u8; 32]> {
+    if iterations == 0 {
+        return Zeroizing::new([0u8; SHA256_HASH_LEN]);
+    }
+
+    let mut key_block = Zeroizing::new([0u8; SHA256_BLOCK_LEN]);
+    if password.len() > SHA256_BLOCK_LEN {
+        let mut digest = Sha256::digest(password);
+        key_block[..SHA256_HASH_LEN].copy_from_slice(&digest);
+        digest.as_mut_slice().zeroize();
+    } else {
+        key_block[..password.len()].copy_from_slice(password);
+    }
+
+    let mut ipad = Zeroizing::new([0x36u8; SHA256_BLOCK_LEN]);
+    let mut opad = Zeroizing::new([0x5cu8; SHA256_BLOCK_LEN]);
+    for i in 0..SHA256_BLOCK_LEN {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner_init = Sha256::new();
+    inner_init.update(&*ipad);
+    let mut outer_init = Sha256::new();
+    outer_init.update(&*opad);
+
+    // U_1 = HMAC-SHA256(password, salt || INT_32_BE(1))
+    let mut inner = inner_init.clone();
+    inner.update(salt);
+    inner.update(1u32.to_be_bytes());
+    let mut inner_digest = inner.finalize();
+    let mut outer = outer_init.clone();
+    outer.update(inner_digest);
+    inner_digest.as_mut_slice().zeroize();
+    let mut outer_digest = outer.finalize();
+
+    let mut u = Zeroizing::new([0u8; SHA256_HASH_LEN]);
+    u.copy_from_slice(&outer_digest);
+    outer_digest.as_mut_slice().zeroize();
+
+    let mut t = Zeroizing::new([0u8; SHA256_HASH_LEN]);
+    t.copy_from_slice(&*u);
+
+    for _ in 1..iterations {
+        let mut inner = inner_init.clone();
+        inner.update(&*u);
+        let mut inner_digest = inner.finalize();
+        let mut outer = outer_init.clone();
+        outer.update(inner_digest);
+        inner_digest.as_mut_slice().zeroize();
+        let mut outer_digest = outer.finalize();
+        u.copy_from_slice(&outer_digest);
+        outer_digest.as_mut_slice().zeroize();
+        for j in 0..SHA256_HASH_LEN {
+            t[j] ^= u[j];
+        }
+    }
+
+    t
+}
+
 /// Encrypt `plaintext` with ChaCha20-Poly1305 binding associated data `aad`.
 pub fn aead_encrypt(
     key: &[u8; 32],
@@ -629,5 +696,47 @@ mod tests {
         // Verify all 64 table entries are unique.
         let unique: std::collections::HashSet<&str> = SAS_EMOJIS.iter().copied().collect();
         assert_eq!(unique.len(), 64);
+    }
+
+    #[test]
+    fn pbkdf2_hmac_sha256_matches_official_test_vectors() {
+        // Standard RFC 6070 / PBKDF2-HMAC-SHA256 test vectors (dkLen = 32):
+        let dk1 = pbkdf2_hmac_sha256(b"password", b"salt", 1);
+        assert_eq!(
+            to_hex(&*dk1),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        // c = 1 must also match HMAC-SHA256(password, salt || INT(1)).
+        let mut salt_one = b"salt".to_vec();
+        salt_one.extend_from_slice(&1u32.to_be_bytes());
+        assert_eq!(&*dk1, &*hmac_sha256(b"password", &salt_one));
+
+        let dk2 = pbkdf2_hmac_sha256(b"password", b"salt", 2);
+        assert_eq!(
+            to_hex(&*dk2),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        );
+
+        let dk4096 = pbkdf2_hmac_sha256(b"password", b"salt", 4096);
+        assert_eq!(
+            to_hex(&*dk4096),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+        );
+
+        // Long password (> 64-byte SHA-256 block size tests key hashing branch) & long salt:
+        let dk_long = pbkdf2_hmac_sha256(
+            b"passwordPASSWORDpassword",
+            b"saltSALTsaltSALTsaltSALTsaltSALTsalt",
+            4096,
+        );
+        assert_eq!(
+            to_hex(&*dk_long),
+            "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1"
+        );
+
+        // Password longer than SHA-256 block (64 bytes): verify consistency against hmac_sha256.
+        let long_pw = [0xABu8; 80];
+        let dk_over_block = pbkdf2_hmac_sha256(&long_pw, b"salt", 1);
+        assert_eq!(&*dk_over_block, &*hmac_sha256(&long_pw, &salt_one));
     }
 }
