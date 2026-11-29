@@ -12,6 +12,15 @@ pub fn render(frame: &mut Frame, popup: &Popup, app: &App) {
         Popup::Members => render_members(frame, app),
         Popup::Knocks => render_knocks(frame, app),
         Popup::Diag => render_diag(frame, app),
+        Popup::Search => render_search(frame, app),
+        Popup::Verify {
+            peer_id,
+            pub_key,
+            nick,
+            safety_number,
+            emojis,
+            verified,
+        } => render_verify(frame, *peer_id, pub_key, nick, safety_number, emojis, *verified),
         Popup::Help => render_help(frame),
         Popup::Identity => render_identity(frame, app),
         Popup::Confirm(msg) => render_message(frame, msg, theme::ACCENT),
@@ -75,24 +84,37 @@ fn render_invite(frame: &mut Frame, app: &App) {
 }
 
 fn render_members(frame: &mut Frame, app: &App) {
-    let w = 60u16.min(frame.area().width.saturating_sub(2));
-    let h = (app.members.len() as u16 + 6).min(frame.area().height.saturating_sub(4));
+    let w = 72u16.min(frame.area().width.saturating_sub(2));
+    let h = (app.members.len() as u16 + 7).min(frame.area().height.saturating_sub(4)).max(7);
     let area = super::centered_rect(w, h, frame.area());
     frame.render_widget(Clear, area);
 
+    let title = format!(" Members ({}) ", app.members.len() + 1);
     let block = Block::bordered()
-        .title(" Members ")
+        .title(title)
         .title_alignment(Alignment::Center)
         .border_style(Style::new().fg(theme::ACCENT));
 
-    let mut items = vec![ListItem::new(Line::from(vec![
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let [list_area, footer_area] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+
+    let mut self_spans = vec![
         Span::styled("* ", Style::new().fg(theme::SELF_MSG)),
         Span::styled(&app.our_nick, Style::new().fg(theme::SELF_MSG).bold()),
         Span::styled(
             format!("  {}", crypto::to_hex(&app.our_pub_key[..4])),
             theme::dim(),
         ),
-    ]))];
+    ];
+    if let Some(ref st) = app.our_status {
+        if !st.is_empty() {
+            self_spans.push(Span::styled(format!("  \"{st}\""), theme::dim().italic()));
+        }
+    }
+    let mut items = vec![ListItem::new(Line::from(self_spans))];
 
     for m in &app.members {
         let nick = m
@@ -113,25 +135,194 @@ fn render_members(frame: &mut Frame, app: &App) {
             }
             None => ("  [mesh]".to_string(), theme::dim()),
         };
-        items.push(ListItem::new(Line::from(vec![
+        let mut spans = vec![
             Span::styled("  ", Style::default()),
             Span::styled(nick, Style::new().fg(color).bold()),
-            Span::styled(
-                format!("  {}", crypto::to_hex(&m.pub_key[..4])),
-                theme::dim(),
-            ),
-            Span::styled(badge, badge_style),
-        ])));
+        ];
+        if app.is_peer_verified(&m.pub_key) {
+            spans.push(Span::styled(" ✓", Style::new().fg(theme::SELF_MSG).bold()));
+        }
+        spans.push(Span::styled(
+            format!("  {}", crypto::to_hex(&m.pub_key[..4])),
+            theme::dim(),
+        ));
+        spans.push(Span::styled(badge, badge_style));
+        if let Some(ref st) = m.status {
+            let clean = sanitize_text(st);
+            if !clean.is_empty() {
+                spans.push(Span::styled(format!("  \"{clean}\""), theme::dim().italic()));
+            }
+        }
+        items.push(ListItem::new(Line::from(spans)));
     }
 
-    items.push(ListItem::new(""));
-    items.push(ListItem::new(Span::styled(
-        " [Enter / Esc] close",
-        theme::dim(),
-    )));
+    let visible_rows = list_area.height as usize;
+    let max_scroll = items.len().saturating_sub(visible_rows);
+    let scroll = app.members_scroll.min(max_scroll);
+    let visible_items: Vec<ListItem> = items.into_iter().skip(scroll).collect();
 
-    let list = List::new(items).block(block);
-    frame.render_widget(list, area);
+    frame.render_widget(List::new(visible_items), list_area);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            " [Up/Down/PgUp/PgDn] scroll  [Enter / Esc] close",
+            theme::dim(),
+        )),
+        footer_area,
+    );
+}
+
+fn render_search(frame: &mut Frame, app: &App) {
+    let w = 78u16.min(frame.area().width.saturating_sub(2));
+    let h = 22u16.min(frame.area().height.saturating_sub(2)).max(9);
+    let area = super::centered_rect(w, h, frame.area());
+    frame.render_widget(Clear, area);
+
+    let block = Block::bordered()
+        .title(" Search Messages (Ctrl+F) ")
+        .title_alignment(Alignment::Center)
+        .border_style(Style::new().fg(theme::ACCENT));
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let [input_area, results_area, footer_area] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    let viewport_w = input_area.width.saturating_sub(4) as usize;
+    let (visible, cursor_col) = app.search_input.visible_window(viewport_w);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" / ", theme::accent()),
+            Span::raw(visible),
+        ])),
+        input_area,
+    );
+    let cursor_x = input_area.x + 3 + cursor_col;
+    if cursor_x < input_area.right() && input_area.height > 0 {
+        frame.set_cursor_position(Position::new(cursor_x, input_area.y));
+    }
+
+    let matches = app.search_matches();
+    let mut items = Vec::new();
+    if matches.is_empty() {
+        items.push(ListItem::new(Span::styled(
+            " No matching messages.",
+            theme::dim(),
+        )));
+    } else {
+        let selected = app.search_selected.min(matches.len().saturating_sub(1));
+        let visible_h = results_area.height as usize;
+        let skip = if selected >= visible_h && visible_h > 0 {
+            selected + 1 - visible_h
+        } else {
+            0
+        };
+        for (i, &msg_idx) in matches.iter().enumerate().skip(skip).take(visible_h.max(1)) {
+            let msg = &app.messages[msg_idx];
+            let is_sel = i == selected;
+            let prefix = if is_sel { " > " } else { "   " };
+            let pane_lbl = app.pane_label(&app.msg_pane(msg));
+            let (_, time) = super::chat::format_local_time(msg.timestamp_ms);
+            let snippet: String = msg.text.chars().take(40).collect();
+            let style = if is_sel {
+                Style::new().fg(theme::ACCENT).bold()
+            } else {
+                Style::new().fg(theme::FG)
+            };
+            items.push(ListItem::new(Line::from(vec![
+                Span::styled(prefix, style),
+                Span::styled(format!("[{pane_lbl}] "), theme::dim()),
+                Span::styled(format!("[{time}] "), Style::new().fg(theme::TIMESTAMP)),
+                Span::styled(format!("{}: ", msg.sender_nick), style),
+                Span::styled(snippet, style),
+            ])));
+        }
+    }
+    frame.render_widget(List::new(items), results_area);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            format!(
+                " {} match(es)  [Up/Down] select  [Enter] jump  [Esc] close",
+                matches.len()
+            ),
+            theme::dim(),
+        )),
+        footer_area,
+    );
+}
+
+fn render_verify(
+    frame: &mut Frame,
+    peer_id: mesh_node::NodeId,
+    pub_key: &[u8; 32],
+    nick: &str,
+    safety_number: &str,
+    emojis: &[&'static str; 4],
+    verified: bool,
+) {
+    let w = 68u16.min(frame.area().width.saturating_sub(2));
+    let h = 14u16.min(frame.area().height.saturating_sub(2));
+    let area = super::centered_rect(w, h, frame.area());
+    frame.render_widget(Clear, area);
+
+    let border_color = if verified {
+        theme::SELF_MSG
+    } else {
+        theme::ACCENT
+    };
+    let block = Block::bordered()
+        .title(" Verify Safety Number (SAS) ")
+        .title_alignment(Alignment::Center)
+        .border_style(Style::new().fg(border_color));
+
+    let short = crypto::to_hex(&pub_key[..4]);
+    let status_span = if verified {
+        Span::styled("✓ VERIFIED", Style::new().fg(theme::SELF_MSG).bold())
+    } else {
+        Span::styled("Unverified", Style::new().fg(theme::SYSTEM_MSG).bold())
+    };
+    let emoji_line = emojis.join("  ");
+
+    let text = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(" Peer:   ", theme::dim()),
+            Span::styled(nick, Style::new().fg(theme::FG).bold()),
+            Span::styled(format!("  [{short}] ({peer_id})"), theme::dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(" Status: ", theme::dim()),
+            status_span,
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(" Number: ", theme::dim()),
+            Span::styled(safety_number, Style::new().fg(theme::ACCENT).bold()),
+        ]),
+        Line::from(vec![
+            Span::styled(" Emojis: ", theme::dim()),
+            Span::styled(emoji_line, Style::new().fg(theme::FG).bold()),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            " Compare these out-of-band (voice/in-person) with your peer.",
+            theme::dim(),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            " [v] toggle verified  [Enter / Esc] close",
+            theme::dim(),
+        )),
+    ];
+
+    frame.render_widget(
+        Paragraph::new(text).block(block).wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn render_knocks(frame: &mut Frame, app: &App) {
@@ -398,8 +589,8 @@ fn render_diag(frame: &mut Frame, app: &App) {
 }
 
 fn render_help(frame: &mut Frame) {
-    let w = 66u16.min(frame.area().width.saturating_sub(2));
-    let h = 31u16.min(frame.area().height.saturating_sub(2));
+    let w = 74u16.min(frame.area().width.saturating_sub(2));
+    let h = 34u16.min(frame.area().height.saturating_sub(2));
     let area = super::centered_rect(w, h, frame.area());
     frame.render_widget(Clear, area);
 
@@ -410,97 +601,97 @@ fn render_help(frame: &mut Frame) {
 
     let text = vec![
         Line::from(vec![
-            Span::styled(" /dm <n|hex> <m> ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Direct message (nick or hex prefix)", theme::dim()),
+            Span::styled(" /join <#room>  /part  ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Open/switch room or close current pane", theme::dim()),
         ]),
         Line::from(vec![
-            Span::styled(" /invite-link    ", Style::new().fg(theme::FG).bold()),
-            Span::styled("[uses] [ttl_min] [--no-relay-token]", theme::dim()),
+            Span::styled(" /dm <n|hex> [msg]     ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Open DM pane or send direct message", theme::dim()),
         ]),
         Line::from(vec![
-            Span::styled(" /invite [key]   ", Style::new().fg(theme::FG).bold()),
+            Span::styled(" /reply <id> <text>    ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Reply to message (#4-hex prefix)", theme::dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(" /react <id> <emoji>   ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Add or toggle emoji reaction", theme::dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(" /edit <id> <text>     ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Edit your own message", theme::dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(" /delete <id>          ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Delete your own message", theme::dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(" /search [query]       ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Search messages (Ctrl+F)", theme::dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(" /verify <n|hex>       ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Verify peer safety number (SAS)", theme::dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(" /status [text]        ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Set or clear presence status", theme::dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(" /invite-link [u] [m]  ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Create one-step invite link (--no-relay-token)", theme::dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(" /invite [key]         ", Style::new().fg(theme::FG).bold()),
             Span::styled("Invite by 64-char hex pub key", theme::dim()),
         ]),
         Line::from(vec![
-            Span::styled(" /approve <n|hex>", Style::new().fg(theme::FG).bold()),
-            Span::styled(" Approve a pending join request", theme::dim()),
+            Span::styled(" /approve /deny <n|h>  ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Approve or deny pending join request", theme::dim()),
         ]),
         Line::from(vec![
-            Span::styled(" /deny <n|hex>   ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Deny & mute a join request (10m)", theme::dim()),
-        ]),
-        Line::from(vec![
-            Span::styled(" /revoke <n|hex> ", Style::new().fg(theme::FG).bold()),
+            Span::styled(" /revoke <n|hex>       ", Style::new().fg(theme::FG).bold()),
             Span::styled("Revoke a member (with confirmation)", theme::dim()),
         ]),
         Line::from(vec![
             Span::styled(" /seed add|list|remove ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Manage bootstrap seeds live", theme::dim()),
+            Span::styled("Manage bootstrap seeds (/reconnect)", theme::dim()),
         ]),
         Line::from(vec![
-            Span::styled(" /reconnect      ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Reset backoffs & redial seeds now", theme::dim()),
+            Span::styled(" /nick <name>  /diag   ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Change nick / network diagnostics", theme::dim()),
         ]),
         Line::from(vec![
-            Span::styled(" /nick <name>    ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Change your nickname", theme::dim()),
+            Span::styled(" /members /me /ticket  ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Members / identity / copy ticket", theme::dim()),
         ]),
         Line::from(vec![
-            Span::styled(" /members  /me   ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Show members / identity & ticket", theme::dim()),
-        ]),
-        Line::from(vec![
-            Span::styled(" /ticket  /clear ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Copy ticket / clear chat window", theme::dim()),
-        ]),
-        Line::from(vec![
-            Span::styled(" /diag  /status  ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Show network, relay & path diagnostics", theme::dim()),
-        ]),
-        Line::from(vec![
-            Span::styled(" /help  /quit    ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Show help / exit (//text for literal /)", theme::dim()),
+            Span::styled(" /clear /help /quit    ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Clear view / help / exit (//literal)", theme::dim()),
         ]),
         Line::from(""),
         Line::from(vec![
-            Span::styled(" F1 / Alt+H      ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Help popup", theme::dim()),
+            Span::styled(" Alt+1..9  Ctrl+N/P    ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Switch panes (Alt+Left/Right)", theme::dim()),
         ]),
         Line::from(vec![
-            Span::styled(" F2 / Alt+M      ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Member list", theme::dim()),
+            Span::styled(" Ctrl+F    Alt+S       ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Search messages / toggle sidebar", theme::dim()),
         ]),
         Line::from(vec![
-            Span::styled(" F3 / Alt+E      ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Your identity, ticket & invite link", theme::dim()),
+            Span::styled(" Tab       Up / Down   ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Complete /cmd, #room, @nick / input history", theme::dim()),
         ]),
         Line::from(vec![
-            Span::styled(" F4 / Alt+I      ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Invite popup", theme::dim()),
+            Span::styled(" F1..F6  Alt+H/M/E/I/K/D ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Help, Members, Me, Invite, Knocks, Diag", theme::dim()),
         ]),
         Line::from(vec![
-            Span::styled(" F5 / Alt+K      ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Pending join requests (knocks)", theme::dim()),
+            Span::styled(" PgUp/Dn  Alt+Up/Dn    ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Scroll page / 1 line (Ctrl+Home/End)", theme::dim()),
         ]),
         Line::from(vec![
-            Span::styled(" F6 / Alt+D      ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Network & path diagnostics (/diag)", theme::dim()),
-        ]),
-        Line::from(vec![
-            Span::styled(" PgUp/PgDn       ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Scroll page (Alt+Up/Dn: 1 line)", theme::dim()),
-        ]),
-        Line::from(vec![
-            Span::styled(" Ctrl+Home/End   ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Jump to top / bottom", theme::dim()),
-        ]),
-        Line::from(vec![
-            Span::styled(" Ctrl+W / Ctrl+U ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Delete word / clear input", theme::dim()),
-        ]),
-        Line::from(vec![
-            Span::styled(" Ctrl+C          ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Quit", theme::dim()),
+            Span::styled(" Ctrl+W / Ctrl+U / ^C  ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Delete word / clear input / Quit", theme::dim()),
         ]),
         Line::from(""),
         Line::from(Span::styled(" [Enter / Esc] close", theme::dim())),

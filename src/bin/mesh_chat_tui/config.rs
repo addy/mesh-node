@@ -3,7 +3,11 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatConfig {
     pub nick: String,
     /// Seed peers to bootstrap from: node tickets (`endpoint…`) or bare NodeIds.
@@ -14,6 +18,15 @@ pub struct ChatConfig {
     pub founder_pub_key: Option<String>,
     #[serde(default)]
     pub wan_mode: bool,
+    /// Whether peers must be invited/approved to join (default `true`).
+    #[serde(default = "default_true")]
+    pub require_invitation: bool,
+    /// Emit terminal BEL on `@mention` or incoming DM (default `true`).
+    #[serde(default = "default_true")]
+    pub notifications: bool,
+    /// 64-char lowercase hex public keys verified via `/verify`.
+    #[serde(default)]
+    pub verified_peers: Vec<String>,
     /// `[relay]` table: which relays to use (+ optional access token).
     #[serde(default)]
     pub relay: RelaySettings,
@@ -22,11 +35,72 @@ pub struct ChatConfig {
     pub discovery: DiscoverySettings,
 }
 
+impl Default for ChatConfig {
+    fn default() -> Self {
+        Self {
+            nick: String::new(),
+            seed_peers: Vec::new(),
+            founder_pub_key: None,
+            wan_mode: false,
+            require_invitation: true,
+            notifications: true,
+            verified_peers: Vec::new(),
+            relay: RelaySettings::default(),
+            discovery: DiscoverySettings::default(),
+        }
+    }
+}
+
+/// Validate a `--profile` name: 1..=64 ASCII alphanumeric, `-`, or `_` characters;
+/// rejects path separators, `..`, and control characters.
+pub fn validate_profile_name(profile: &str) -> Result<(), String> {
+    if profile.is_empty() || profile.len() > 64 {
+        return Err("profile name must be 1..=64 characters".into());
+    }
+    if profile.contains("..") || profile.contains('/') || profile.contains('\\') {
+        return Err(format!("invalid profile name '{profile}': path traversal not allowed"));
+    }
+    if !profile
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "invalid profile name '{profile}': only ASCII letters, digits, '-' and '_' are allowed"
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve the data directory for `profile`, respecting `--config-dir` and
+/// preserving legacy `~/.config/mesh-chat` when it already exists.
+pub fn resolve_profile_dir(
+    config_dir_override: Option<&Path>,
+    profile: &str,
+) -> Result<PathBuf, String> {
+    validate_profile_name(profile)?;
+    let base_dir = match config_dir_override {
+        Some(dir) => dir.to_path_buf(),
+        None => {
+            let legacy = dirs::home_dir().map(|h| h.join(".config").join("mesh-chat"));
+            if let Some(legacy_dir) = legacy.filter(|p| p.exists()) {
+                legacy_dir
+            } else {
+                dirs::config_dir()
+                    .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
+                    .expect("no home or config directory")
+                    .join("mesh-chat")
+            }
+        }
+    };
+    if profile == "default" {
+        Ok(base_dir)
+    } else {
+        Ok(base_dir.join("profiles").join(profile))
+    }
+}
+
 pub fn config_dir() -> PathBuf {
-    dirs::home_dir()
-        .expect("no home directory")
-        .join(".config")
-        .join("mesh-chat")
+    resolve_profile_dir(None, "default").expect("default profile name is always valid")
 }
 
 /// Create `dir` (and parents) and harden its permissions to `0700` on Unix.
@@ -40,13 +114,12 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Load `identity.key`, creating a random one (`0600` on Unix) only if the
+/// Load `identity.key` in `dir`, creating a random one (`0600` on Unix) only if the
 /// file does not exist. Any other read error, or a file that is not exactly 32
 /// bytes, is an error and the file is left untouched: replacing it would
 /// silently lose the user's identity.
-pub fn load_or_create_identity() -> Result<[u8; 32], String> {
-    let dir = config_dir();
-    let _ = ensure_private_dir(&dir);
+pub fn load_or_create_identity_in(dir: &Path) -> Result<[u8; 32], String> {
+    let _ = ensure_private_dir(dir);
     load_or_create_identity_at(&dir.join("identity.key"))
 }
 
@@ -102,8 +175,8 @@ pub fn parse_config(data: &str) -> Result<ChatConfig, String> {
 
 /// `Ok(None)`: no config yet (run setup). `Err`: the file exists but is
 /// unreadable or invalid; the caller must show it and must not overwrite it.
-pub fn load_config() -> Result<Option<ChatConfig>, String> {
-    let path = config_dir().join("config.toml");
+pub fn load_config_in(dir: &Path) -> Result<Option<ChatConfig>, String> {
+    let path = dir.join("config.toml");
     let data = match std::fs::read_to_string(&path) {
         Ok(data) => data,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -114,8 +187,8 @@ pub fn load_config() -> Result<Option<ChatConfig>, String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-pub fn save_config(config: &ChatConfig) -> std::io::Result<()> {
-    save_config_to(&config_dir().join("config.toml"), config)
+pub fn save_config_in(dir: &Path, config: &ChatConfig) -> std::io::Result<()> {
+    save_config_to(&dir.join("config.toml"), config)
 }
 
 fn save_config_to(path: &Path, config: &ChatConfig) -> io::Result<()> {
@@ -166,14 +239,10 @@ pub struct KnownPeersFile {
     pub peers: Vec<String>,
 }
 
-fn known_peers_path() -> PathBuf {
-    config_dir().join("known_peers.toml")
-}
-
-/// Load recently seen alive peer NodeIds/tickets from `known_peers.toml`.
+/// Load recently seen alive peer NodeIds/tickets from `known_peers.toml` in `dir`.
 /// Missing or unreadable files return an empty list without blocking startup.
-pub fn load_known_peers() -> Vec<String> {
-    load_known_peers_from(&known_peers_path())
+pub fn load_known_peers_in(dir: &Path) -> Vec<String> {
+    load_known_peers_from(&dir.join("known_peers.toml"))
 }
 
 fn load_known_peers_from(path: &Path) -> Vec<String> {
@@ -186,9 +255,9 @@ fn load_known_peers_from(path: &Path) -> Vec<String> {
 }
 
 /// Atomically persist up to [`MAX_KNOWN_PEERS`] recently seen peer IDs/tickets
-/// to `known_peers.toml` (`0o600` on Unix).
-pub fn save_known_peers(peers: &[String]) -> io::Result<()> {
-    save_known_peers_to(&known_peers_path(), peers)
+/// to `known_peers.toml` (`0o600` on Unix) in `dir`.
+pub fn save_known_peers_in(dir: &Path, peers: &[String]) -> io::Result<()> {
+    save_known_peers_to(&dir.join("known_peers.toml"), peers)
 }
 
 fn save_known_peers_to(path: &Path, peers: &[String]) -> io::Result<()> {
@@ -434,26 +503,10 @@ fn parse_legacy_plaintext_history(data: &[u8]) -> Vec<StoredMsgV2> {
     msgs
 }
 
-fn history_path() -> PathBuf {
-    config_dir().join("history.bin")
-}
-
-/// Load encrypted `MCH2` history (or migrate legacy plaintext v1 history atomically).
+/// Load encrypted `MCH2` history from `dir/history.bin` (or migrate legacy plaintext v1 history atomically).
 /// Returns an `Err` if the file is `MCH2` encrypted with a different key or tampered.
-pub fn try_load_history(keypair_seed: &[u8; 32]) -> Result<Vec<StoredMsgV2>, String> {
-    try_load_history_from(&history_path(), keypair_seed)
-}
-
-/// Convenience wrapper returning an empty vec on error (logging a warning).
-#[allow(dead_code)]
-pub fn load_history(keypair_seed: &[u8; 32]) -> Vec<StoredMsgV2> {
-    match try_load_history(keypair_seed) {
-        Ok(msgs) => msgs,
-        Err(e) => {
-            tracing::warn!("Could not load encrypted chat history: {e}");
-            Vec::new()
-        }
-    }
+pub fn try_load_history_in(dir: &Path, keypair_seed: &[u8; 32]) -> Result<Vec<StoredMsgV2>, String> {
+    try_load_history_from(&dir.join("history.bin"), keypair_seed)
 }
 
 fn try_load_history_from(
@@ -512,9 +565,9 @@ fn try_load_history_from(
     }
 }
 
-pub fn append_history(keypair_seed: &[u8; 32], msg: &StoredMsgV2) {
+pub fn append_history_in(dir: &Path, keypair_seed: &[u8; 32], msg: &StoredMsgV2) {
     if let Err(e) = append_history_to_with_cap(
-        &history_path(),
+        &dir.join("history.bin"),
         keypair_seed,
         msg,
         MAX_HISTORY_FILE_BYTES,
@@ -1034,5 +1087,49 @@ mdns = false
             assert_eq!(mode, 0o600, "{mode:o}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_name_validation_and_dir_isolation() {
+        assert!(validate_profile_name("default").is_ok());
+        assert!(validate_profile_name("work_01-prod").is_ok());
+        assert!(validate_profile_name("").is_err());
+        assert!(validate_profile_name("../escape").is_err());
+        assert!(validate_profile_name("foo/bar").is_err());
+        assert!(validate_profile_name("foo\\bar").is_err());
+        assert!(validate_profile_name("has space").is_err());
+        assert!(validate_profile_name(&"a".repeat(65)).is_err());
+
+        let base = temp_dir("profiles");
+        let default_dir = resolve_profile_dir(Some(&base), "default").unwrap();
+        let work_dir = resolve_profile_dir(Some(&base), "work").unwrap();
+        assert_eq!(default_dir, base);
+        assert_eq!(work_dir, base.join("profiles").join("work"));
+        assert_ne!(default_dir, work_dir);
+        assert!(resolve_profile_dir(Some(&base), "../bad").is_err());
+
+        // Verify isolated config saves in separate profiles
+        let mut cfg_a = ChatConfig::default();
+        cfg_a.nick = "alice".into();
+        cfg_a.verified_peers = vec!["aa".repeat(32)];
+        let mut cfg_b = ChatConfig::default();
+        cfg_b.nick = "bob".into();
+        cfg_b.require_invitation = false;
+        cfg_b.notifications = false;
+
+        save_config_in(&default_dir, &cfg_a).unwrap();
+        save_config_in(&work_dir, &cfg_b).unwrap();
+
+        let loaded_a = load_config_in(&default_dir).unwrap().unwrap();
+        let loaded_b = load_config_in(&work_dir).unwrap().unwrap();
+        assert_eq!(loaded_a.nick, "alice");
+        assert!(loaded_a.require_invitation);
+        assert!(loaded_a.notifications);
+        assert_eq!(loaded_a.verified_peers, vec!["aa".repeat(32)]);
+        assert_eq!(loaded_b.nick, "bob");
+        assert!(!loaded_b.require_invitation);
+        assert!(!loaded_b.notifications);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,31 +1,99 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
 use futures::StreamExt;
 use iroh::RelayMode;
 use iroh_tickets::endpoint::EndpointTicket;
-use mesh_node::chat::message::Channel;
+use mesh_node::chat::message::{validate_room_name, Channel};
 use mesh_node::crypto;
 use mesh_node::event::MeshEvent;
 use mesh_node::identity::NodeId;
 use mesh_node::membership::actor::MemberInfo;
 use mesh_node::netcfg::{
     self, check_ticket_relay_mismatch, describe_home_relay, parse_invite_bundle, parse_seed,
-    DiscoverySettings, RelayBundle, RelayChoice, RelaySettings,
+    DiscoverySettings, NetArgs, RelayBundle, RelayChoice, RelaySettings,
 };
 use mesh_node::protocol::messages::RejectReason;
 use mesh_node::{
-    KnockInfo, MeshConfig, MeshNode, NodeDiagnostics, PeerLinkDiag, SeedState,
+    ChatContent, KnockInfo, MeshConfig, MeshNode, NodeDiagnostics, PeerLinkDiag, SeedState,
 };
 use ratatui::DefaultTerminal;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 
 use crate::config::{self, ChatConfig};
 use crate::ui;
 use crate::ui::input::TextInput;
+
+const INPUT_HISTORY_CAP: usize = 50;
+
+const KNOWN_COMMANDS: &[&str] = &[
+    "/approve",
+    "/clear",
+    "/delete",
+    "/deny",
+    "/diag",
+    "/dm",
+    "/edit",
+    "/help",
+    "/invite",
+    "/invite-link",
+    "/join",
+    "/knocks",
+    "/me",
+    "/members",
+    "/nick",
+    "/part",
+    "/quit",
+    "/react",
+    "/reconnect",
+    "/reply",
+    "/revoke",
+    "/search",
+    "/seed",
+    "/status",
+    "/ticket",
+    "/verify",
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct LaunchOptions {
+    pub nick: Option<String>,
+    pub seeds: Vec<String>,
+    pub join: Option<String>,
+    pub wan: bool,
+    pub no_invite_only: bool,
+    pub net: NetArgs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ActivePane {
+    General,
+    Room(String),
+    Direct(NodeId),
+}
+
+#[derive(Debug, Clone)]
+struct TabCompletionState {
+    prefix_start: usize,
+    candidates: Vec<String>,
+    idx: usize,
+    last_result: String,
+}
+
+pub struct StartedNode {
+    pub node: MeshNode,
+    pub events: broadcast::Receiver<MeshEvent>,
+    pub initial_members: Vec<MemberInfo>,
+    pub initial_diag: NodeDiagnostics,
+    pub connection_count: usize,
+    pub relay_mode: RelayMode,
+    pub min_degree: usize,
+    pub seed_count: usize,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Screen {
@@ -39,6 +107,15 @@ pub enum Popup {
     Members,
     Knocks,
     Diag,
+    Search,
+    Verify {
+        peer_id: NodeId,
+        pub_key: [u8; 32],
+        nick: String,
+        safety_number: String,
+        emojis: [&'static str; 4],
+        verified: bool,
+    },
     Help,
     Identity,
     Confirm(String),
@@ -84,12 +161,25 @@ pub struct ChatMsg {
     pub text: String,
     pub timestamp_ms: u64,
     pub author_sig: Option<[u8; 64]>,
+    pub reply_to: Option<[u8; 16]>,
+    pub reactions: Vec<(String, Vec<[u8; 32]>)>,
+    pub edited: bool,
+    pub deleted: bool,
+    pub delivered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     SendBroadcast(String),
+    SendRoom(String, String),
     SendDM(NodeId, String, String),
+    SendContent {
+        channel: Channel,
+        content: ChatContent,
+        dm_target_nick: Option<String>,
+    },
+    SendTyping(Channel),
+    SetStatus(String),
     Invite([u8; 32]),
     Revoke([u8; 32]),
     SetNick(String),
@@ -113,6 +203,8 @@ pub enum Action {
 
 pub struct App {
     pub should_quit: bool,
+    pub data_dir: PathBuf,
+    launch: LaunchOptions,
     pub screen: Screen,
     pub setup_step: u8,
     pub setup_input: TextInput,
@@ -120,25 +212,42 @@ pub struct App {
     pub setup_hint: Option<String>,
     /// Validation error shown under the current setup step.
     pub setup_error: Option<String>,
+    /// Set when `--join` pre-configured seed/relay/discovery and only nick is needed.
+    setup_join_preconfigured: bool,
     /// Single-use join token parsed from a `mesh-invite://v1/...` link (RAM only; never persisted).
     pub pending_join_token: Option<[u8; 32]>,
 
     pub keypair_seed: [u8; 32],
     pub our_pub_key: [u8; 32],
     pub our_nick: String,
+    pub our_status: Option<String>,
     pub our_ticket: Option<String>,
 
     pub node: Option<MeshNode>,
+    pub node_starting: bool,
 
     pub messages: Vec<ChatMsg>,
     pub input: TextInput,
+    pub input_history: VecDeque<String>,
+    pub history_idx: Option<usize>,
+    pub history_draft: String,
+    tab_state: Option<TabCompletionState>,
+
+    pub panes: Vec<ActivePane>,
+    pub active_pane_idx: usize,
+    pub unread_counts: HashMap<ActivePane, usize>,
+    pub highlighted_msg_id: Option<[u8; 16]>,
+
     pub scroll_offset: usize,
     pub auto_scroll: bool,
     pub unread_while_scrolled: usize,
     pub last_max_scroll: Cell<Option<usize>>,
     pub last_msg_inner_width: Cell<u16>,
+    pub last_frame_width: Cell<u16>,
+    pub sidebar_visible: Option<bool>,
 
     pub members: Vec<MemberInfo>,
+    pub members_scroll: usize,
     pub pending_knocks: Vec<KnockInfo>,
     pub knocks_selected: usize,
     pub peer_links: HashMap<NodeId, PeerLinkDiag>,
@@ -147,8 +256,13 @@ pub struct App {
     pub min_degree: usize,
     pub diag_scroll: u16,
 
+    pub typing_peers: HashMap<(ActivePane, NodeId), Instant>,
+    last_typing_sent: Option<(ActivePane, Instant)>,
+
     pub popup: Option<Popup>,
     pub popup_input: TextInput,
+    pub search_input: TextInput,
+    pub search_selected: usize,
 
     pub status: Option<(String, Instant)>,
     /// Persistent rejection banner (cleared on ConnectionEstablished or Esc).
@@ -165,33 +279,54 @@ pub struct App {
     seen_nodes: std::collections::HashSet<NodeId>,
     seen_msg_ids: std::collections::HashSet<([u8; 32], [u8; 16])>,
     last_saved_known_peers: Vec<String>,
-    persist_history: bool,
+    pub persist_history: bool,
     has_synced_history: bool,
 }
 
 impl App {
+    #[allow(dead_code)]
     pub fn new() -> Self {
+        Self::with_options(config::config_dir(), LaunchOptions::default())
+    }
+
+    pub fn with_options(data_dir: PathBuf, launch: LaunchOptions) -> Self {
         Self {
             should_quit: false,
+            data_dir,
+            launch,
             screen: Screen::Setup,
             setup_step: 0,
             setup_input: TextInput::new(),
             setup_hint: None,
             setup_error: None,
+            setup_join_preconfigured: false,
             pending_join_token: None,
             keypair_seed: [0u8; 32],
             our_pub_key: [0u8; 32],
             our_nick: String::new(),
+            our_status: None,
             our_ticket: None,
             node: None,
+            node_starting: false,
             messages: Vec::new(),
             input: TextInput::new(),
+            input_history: VecDeque::new(),
+            history_idx: None,
+            history_draft: String::new(),
+            tab_state: None,
+            panes: vec![ActivePane::General],
+            active_pane_idx: 0,
+            unread_counts: HashMap::new(),
+            highlighted_msg_id: None,
             scroll_offset: 0,
             auto_scroll: true,
             unread_while_scrolled: 0,
             last_max_scroll: Cell::new(None),
             last_msg_inner_width: Cell::new(0),
+            last_frame_width: Cell::new(80),
+            sidebar_visible: None,
             members: Vec::new(),
+            members_scroll: 0,
             pending_knocks: Vec::new(),
             knocks_selected: 0,
             peer_links: HashMap::new(),
@@ -199,8 +334,12 @@ impl App {
             relay_health: RelayHealth::Connecting,
             min_degree: 2,
             diag_scroll: 0,
+            typing_peers: HashMap::new(),
+            last_typing_sent: None,
             popup: None,
             popup_input: TextInput::new(),
+            search_input: TextInput::new(),
+            search_selected: 0,
             status: None,
             rejection_banner: None,
             connection_count: 0,
@@ -217,11 +356,47 @@ impl App {
         }
     }
 
+    /// Apply `--join` invite bundle into `self.config` and `self.pending_join_token`.
+    pub fn apply_invite_bundle_str(&mut self, link: &str) -> Result<String, String> {
+        let mut bundle = parse_invite_bundle(link).map_err(|e| format!("Invalid invite link: {e}"))?;
+        let relay_cfg = bundle
+            .relay
+            .as_ref()
+            .map(RelayBundle::to_settings)
+            .unwrap_or_default();
+        let discovery_cfg = bundle.discovery.clone().unwrap_or_default();
+        if let Err(e) = relay_cfg.to_relay_mode_with_env_token(None) {
+            bundle.zeroize_secrets();
+            return Err(format!("Invalid invite relay: {e}"));
+        }
+        if let Err(e) = discovery_cfg.to_address_lookup() {
+            bundle.zeroize_secrets();
+            return Err(format!("Invalid invite discovery: {e}"));
+        }
+        let seed_str = EndpointTicket::new(bundle.seed.clone()).to_string();
+        if !self.config.seed_peers.contains(&seed_str) {
+            self.config.seed_peers.insert(0, seed_str);
+        }
+        self.config.founder_pub_key = bundle.founder_pub_key.map(|k| crypto::to_hex(&k));
+        self.config.relay = relay_cfg;
+        self.config.discovery = discovery_cfg;
+        // Keep join_token in RAM only — NEVER written to config.toml!
+        self.pending_join_token = bundle.join_token.take();
+        let status = match bundle.sponsor_nick.as_deref() {
+            Some(s) if !s.trim().is_empty() => {
+                format!("Joining via {}'s invite...", sanitize_text(s))
+            }
+            _ => "Joining via invite link...".into(),
+        };
+        bundle.zeroize_secrets();
+        Ok(status)
+    }
+
     pub async fn run(mut self, mut terminal: DefaultTerminal) -> color_eyre::Result<()> {
         // Load identity.key, or create it if missing. Never replace an existing
         // file we can't use: exit with the error instead (main restores the
         // terminal first).
-        self.keypair_seed = config::load_or_create_identity().map_err(|e| {
+        self.keypair_seed = config::load_or_create_identity_in(&self.data_dir).map_err(|e| {
             color_eyre::eyre::eyre!(
                 "{e}\nidentity.key was not changed; fix or move it, then restart."
             )
@@ -233,14 +408,83 @@ impl App {
         // screen and left untouched (never fall through to setup, which would
         // overwrite it).
         let mut start_now = false;
-        match config::load_config() {
+        let launch = self.launch.clone();
+        match config::load_config_in(&self.data_dir) {
             Ok(Some(cfg)) => {
                 self.our_nick = cfg.nick.clone();
                 self.config = cfg;
+                if let Some(ref nick) = launch.nick {
+                    let trimmed = nick.trim();
+                    if !trimmed.is_empty() {
+                        self.our_nick = trimmed.to_string();
+                        self.config.nick = self.our_nick.clone();
+                    }
+                }
+                if let Some(ref join_link) = launch.join {
+                    match self.apply_invite_bundle_str(join_link) {
+                        Ok(status) => self.set_status(status),
+                        Err(e) => self.popup = Some(Popup::Error(e)),
+                    }
+                }
+                for seed in &launch.seeds {
+                    if !self.config.seed_peers.contains(seed) {
+                        self.config.seed_peers.push(seed.clone());
+                    }
+                }
+                if launch.wan {
+                    self.config.wan_mode = true;
+                }
+                if launch.no_invite_only {
+                    self.config.require_invitation = false;
+                }
+                crate::apply_net_args_if_set(&mut self.config, &launch.net);
                 self.screen = Screen::Chat;
                 start_now = true;
             }
-            Ok(None) => self.screen = Screen::Setup,
+            Ok(None) => {
+                if launch.wan {
+                    self.config.wan_mode = true;
+                }
+                if launch.no_invite_only {
+                    self.config.require_invitation = false;
+                }
+                for seed in &launch.seeds {
+                    if !self.config.seed_peers.contains(seed) {
+                        self.config.seed_peers.push(seed.clone());
+                    }
+                }
+                let mut join_ok = false;
+                if let Some(ref join_link) = launch.join {
+                    match self.apply_invite_bundle_str(join_link) {
+                        Ok(status) => {
+                            self.set_status(status);
+                            join_ok = true;
+                        }
+                        Err(e) => {
+                            self.setup_error = Some(e);
+                        }
+                    }
+                }
+                crate::apply_net_args_if_set(&mut self.config, &launch.net);
+
+                if let Some(ref nick) = launch.nick {
+                    let trimmed = nick.trim();
+                    if !trimmed.is_empty() {
+                        self.our_nick = trimmed.to_string();
+                        self.config.nick = self.our_nick.clone();
+                        self.setup_input.set(trimmed);
+                    }
+                }
+
+                if join_ok && !self.our_nick.is_empty() {
+                    let _ = config::save_config_in(&self.data_dir, &self.config);
+                    self.screen = Screen::Chat;
+                    start_now = true;
+                } else {
+                    self.setup_join_preconfigured = join_ok;
+                    self.screen = Screen::Setup;
+                }
+            }
             Err(e) => {
                 self.screen = Screen::Chat;
                 self.relay_label = "config error".into();
@@ -252,7 +496,7 @@ impl App {
 
         // Load encrypted persisted chat history from disk (migrating legacy v1 automatically).
         self.persist_history = true;
-        match config::try_load_history(&self.keypair_seed) {
+        match config::try_load_history_in(&self.data_dir, &self.keypair_seed) {
             Ok(records) => {
                 for stored in records {
                     if !stored.is_system
@@ -264,13 +508,28 @@ impl App {
                     }
                     let (is_dm, room, dm_peer_id, dm_target_nick) = match stored.channel {
                         config::StoredChannel::Broadcast => (false, None, None, None),
-                        config::StoredChannel::Room(r) => (false, Some(sanitize_text(&r)), None, None),
-                        config::StoredChannel::Direct { peer_id, peer_nick } => (
-                            true,
-                            None,
-                            peer_id,
-                            peer_nick.map(|s| sanitize_text(&s)),
-                        ),
+                        config::StoredChannel::Room(r) => {
+                            let safe_r = sanitize_text(&r);
+                            self.ensure_pane(ActivePane::Room(safe_r.clone()));
+                            (false, Some(safe_r), None, None)
+                        }
+                        config::StoredChannel::Direct { peer_id, peer_nick } => {
+                            if let Some(bytes) = peer_id {
+                                if let Ok(ep) = iroh::EndpointId::from_bytes(&bytes) {
+                                    self.ensure_pane(ActivePane::Direct(NodeId(ep)));
+                                }
+                            }
+                            (
+                                true,
+                                None,
+                                peer_id,
+                                peer_nick.map(|s| sanitize_text(&s)),
+                            )
+                        }
+                    };
+                    let (body, reply_to) = match ChatContent::decode(stored.text.as_bytes()) {
+                        ChatContent::Text { body, reply_to } => (sanitize_text(&body), reply_to),
+                        _ => (sanitize_text(&stored.text), None),
                     };
                     self.messages.push(ChatMsg {
                         msg_id: stored.msg_id,
@@ -282,9 +541,14 @@ impl App {
                         dm_peer_id,
                         dm_target_nick,
                         is_system: stored.is_system,
-                        text: sanitize_text(&stored.text),
+                        text: body,
                         timestamp_ms: stored.timestamp_ms,
                         author_sig: stored.author_sig,
+                        reply_to,
+                        reactions: Vec::new(),
+                        edited: false,
+                        deleted: false,
+                        delivered: false,
                     });
                 }
             }
@@ -293,11 +557,12 @@ impl App {
             }
         }
 
-        // If we have config, start node immediately
+        // Start node in a background task so the TUI renders immediately and Ctrl+C always exits!
         let mut mesh_rx: Option<broadcast::Receiver<MeshEvent>> = None;
+        let mut start_node_rx: Option<oneshot::Receiver<Result<StartedNode, String>>> = None;
         if start_now {
-            match self.start_node().await {
-                Ok(rx) => mesh_rx = Some(rx),
+            match self.spawn_start_node() {
+                Ok(rx) => start_node_rx = Some(rx),
                 Err(e) => {
                     self.popup = Some(Popup::Error(format!("Start failed: {e}")));
                 }
@@ -328,6 +593,23 @@ impl App {
                     self.handle_crossterm_event(event);
                 }
 
+                started = recv_start(&mut start_node_rx) => {
+                    self.node_starting = false;
+                    start_node_rx = None;
+                    match started {
+                        Ok(Ok(s)) => {
+                            mesh_rx = Some(self.install_started_node(s));
+                        }
+                        Ok(Err(e)) => {
+                            self.relay_label = "start failed".into();
+                            self.popup = Some(Popup::Error(format!("Start failed: {e}")));
+                        }
+                        Err(_) => {
+                            self.relay_label = "start cancelled".into();
+                        }
+                    }
+                }
+
                 mesh_event = recv_mesh(&mut mesh_rx) => {
                     if let Ok(ev) = mesh_event {
                         self.handle_mesh_event(ev);
@@ -345,8 +627,8 @@ impl App {
             if self.screen == Screen::Setup && !self.our_nick.is_empty() && self.setup_step == 255
             {
                 self.screen = Screen::Chat;
-                match self.start_node().await {
-                    Ok(rx) => mesh_rx = Some(rx),
+                match self.spawn_start_node() {
+                    Ok(rx) => start_node_rx = Some(rx),
                     Err(e) => {
                         self.popup = Some(Popup::Error(format!("Start failed: {e}")));
                     }
@@ -364,7 +646,7 @@ impl App {
         Ok(())
     }
 
-    async fn start_node(&mut self) -> color_eyre::Result<broadcast::Receiver<MeshEvent>> {
+    fn spawn_start_node(&mut self) -> Result<oneshot::Receiver<Result<StartedNode, String>>, String> {
         let mut seed_peers = Vec::new();
         let mut seen_seed_ids = std::collections::HashSet::new();
         for seed in &self.config.seed_peers {
@@ -376,7 +658,7 @@ impl App {
             }
         }
         // Load fallback bootstrap seeds from known_peers.toml (ONB-05).
-        let cached_peers = config::load_known_peers();
+        let cached_peers = config::load_known_peers_in(&self.data_dir);
         self.last_saved_known_peers = cached_peers.clone();
         for peer_str in &cached_peers {
             if let Some(ticket) = parse_seed(peer_str) {
@@ -394,7 +676,7 @@ impl App {
             Some(hex) => crypto::from_hex(hex).and_then(|b| <[u8; 32]>::try_from(b).ok()),
             None if self.config.seed_peers.is_empty() && self.our_pub_key != [0u8; 32] => {
                 self.config.founder_pub_key = Some(crypto::to_hex(&self.our_pub_key));
-                let _ = config::save_config(&self.config);
+                let _ = config::save_config_in(&self.data_dir, &self.config);
                 Some(self.our_pub_key)
             }
             None => None,
@@ -418,27 +700,21 @@ impl App {
             bind_addr: None,
             seed_peers,
             keypair_seed: Some(self.keypair_seed),
-            require_invitation: true,
+            require_invitation: self.config.require_invitation,
             founder_pub_key,
-            trust_store_path: Some(config::config_dir().join("trust.bin")),
+            trust_store_path: Some(self.data_dir.join("trust.bin")),
             initial_nick: Some(self.our_nick.clone()),
             join_token,
             max_discovery_retries: retries,
             recovery_base_delay: base_delay,
             ..base
         };
-        netcfg::apply_settings(&mut config, &self.config.relay, &self.config.discovery).map_err(
-            |e| color_eyre::eyre::eyre!("{e} (check [relay] / [discovery] in config.toml)"),
-        )?;
+        netcfg::apply_settings(&mut config, &self.config.relay, &self.config.discovery)
+            .map_err(|e| format!("{e} (check [relay] / [discovery] in config.toml)"))?;
         let relay_mode = config.relay_mode.clone();
+        let min_degree = config.min_degree;
         self.relay_label = describe_home_relay(None, &relay_mode);
-
-        let node = MeshNode::start(config)
-            .await
-            .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
-        node.set_nick(&self.our_nick)
-            .await
-            .map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
+        self.node_starting = true;
 
         // Seed ChatActor with persisted signed Broadcast/Room history ONLY so it
         // can serve authentic sync responses (NEVER load DMs or unsigned legacy records!).
@@ -459,21 +735,45 @@ impl App {
                 author_sig: m.author_sig,
             })
             .collect();
-        if !persisted.is_empty() {
-            let _ = node.load_chat_history(persisted).await;
-        }
+        let our_nick = self.our_nick.clone();
 
-        self.our_ticket = Some(node.ticket().to_string());
-        self.relay_label = describe_home_relay(node.home_relay().as_ref(), &relay_mode);
-        self.relay_mode = Some(relay_mode);
-        self.connection_count = node.connections().await.len();
-        let initial_diag = node.diagnostics().await;
-        self.apply_diagnostics(initial_diag);
-        // Subscribe, then snapshot: peers that joined while start() was blocked
-        // on its readiness wait emitted their NodeJoined before we subscribed.
-        let (rx, members) = node.subscribe_with_members().await;
-        self.node = Some(node);
-        self.members = members;
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let res = async move {
+                let node = MeshNode::start(config).await.map_err(|e| e.to_string())?;
+                node.set_nick(&our_nick).await.map_err(|e| e.to_string())?;
+                if !persisted.is_empty() {
+                    let _ = node.load_chat_history(persisted).await;
+                }
+                let connection_count = node.connections().await.len();
+                let initial_diag = node.diagnostics().await;
+                let (events, initial_members) = node.subscribe_with_members().await;
+                Ok(StartedNode {
+                    node,
+                    events,
+                    initial_members,
+                    initial_diag,
+                    connection_count,
+                    relay_mode,
+                    min_degree,
+                    seed_count,
+                })
+            }
+            .await;
+            let _ = tx.send(res);
+        });
+        Ok(rx)
+    }
+
+    fn install_started_node(&mut self, started: StartedNode) -> broadcast::Receiver<MeshEvent> {
+        self.our_ticket = Some(started.node.ticket().to_string());
+        self.relay_label = describe_home_relay(started.node.home_relay().as_ref(), &started.relay_mode);
+        self.relay_mode = Some(started.relay_mode);
+        self.connection_count = started.connection_count;
+        self.min_degree = started.min_degree;
+        self.apply_diagnostics(started.initial_diag);
+        self.node = Some(started.node);
+        self.members = started.initial_members;
         self.sort_members();
         let joined: Vec<NodeId> = self.members.iter().map(|m| m.node_id).collect();
         for id in joined {
@@ -484,13 +784,13 @@ impl App {
         }
         let status = if self.connection_count > 0 {
             format!("Connected ({} links)", self.connection_count)
-        } else if seed_count > 0 {
-            format!("Connecting to {seed_count} seed(s)...")
+        } else if started.seed_count > 0 {
+            format!("Connecting to {} seed(s)...", started.seed_count)
         } else {
             "Listening (no peers yet)".into()
         };
         self.set_status(status);
-        Ok(rx)
+        started.events
     }
 
     pub fn apply_diagnostics(&mut self, diag: NodeDiagnostics) {
@@ -530,9 +830,33 @@ impl App {
                             None,
                             rec.timestamp_ms,
                             rec.author_sig,
+                            None,
                         );
                     }
                     Some(Err(e)) => self.set_status(format!("Send failed: {e}")),
+                    None => self.set_status("Not connected to mesh".into()),
+                }
+            }
+            Action::SendRoom(room, text) => {
+                let res = match &self.node {
+                    Some(node) => Some(node.send_room_chat_with_record(&room, text.as_bytes()).await),
+                    None => None,
+                };
+                match res {
+                    Some(Ok(rec)) => {
+                        self.push_own_msg(
+                            rec.msg_id,
+                            &text,
+                            false,
+                            Some(room),
+                            None,
+                            None,
+                            rec.timestamp_ms,
+                            rec.author_sig,
+                            None,
+                        );
+                    }
+                    Some(Err(e)) => self.set_status(format!("Room send failed: {e}")),
                     None => self.set_status("Not connected to mesh".into()),
                 }
             }
@@ -552,9 +876,92 @@ impl App {
                             Some(target_nick),
                             rec.timestamp_ms,
                             rec.author_sig,
+                            None,
                         );
                     }
                     Some(Err(e)) => self.set_status(format!("DM failed: {e}")),
+                    None => self.set_status("Not connected to mesh".into()),
+                }
+            }
+            Action::SendContent {
+                channel,
+                content,
+                dm_target_nick,
+            } => {
+                let encoded = match content.encode() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.set_status(format!("Encode failed: {e}"));
+                        return;
+                    }
+                };
+                let res = match (&self.node, &channel) {
+                    (Some(node), Channel::Broadcast) => {
+                        Some(node.send_chat_with_record(&encoded).await)
+                    }
+                    (Some(node), Channel::Room(r)) => {
+                        Some(node.send_room_chat_with_record(r, &encoded).await)
+                    }
+                    (Some(node), Channel::Direct(target)) => {
+                        Some(node.send_direct_chat_with_record(*target, &encoded).await)
+                    }
+                    (None, _) => None,
+                };
+                match res {
+                    Some(Ok(rec)) => {
+                        let our_pk = self.our_pub_key;
+                        match content {
+                            ChatContent::Text { body, reply_to } => {
+                                let (is_dm, room, dm_peer_id) = match channel {
+                                    Channel::Broadcast => (false, None, None),
+                                    Channel::Room(r) => (false, Some(r), None),
+                                    Channel::Direct(target) => {
+                                        (true, None, Some(*target.as_bytes()))
+                                    }
+                                };
+                                self.push_own_msg(
+                                    rec.msg_id,
+                                    &body,
+                                    is_dm,
+                                    room,
+                                    dm_peer_id,
+                                    dm_target_nick,
+                                    rec.timestamp_ms,
+                                    rec.author_sig,
+                                    reply_to,
+                                );
+                            }
+                            other => {
+                                self.apply_content_mutation(our_pk, other);
+                            }
+                        }
+                    }
+                    Some(Err(e)) => self.set_status(format!("Send failed: {e}")),
+                    None => self.set_status("Not connected to mesh".into()),
+                }
+            }
+            Action::SendTyping(channel) => {
+                if let Some(node) = &self.node {
+                    let _ = node.send_typing(channel).await;
+                }
+            }
+            Action::SetStatus(text) => {
+                let res = match &self.node {
+                    Some(node) => Some(node.set_status(&text).await),
+                    None => None,
+                };
+                match res {
+                    Some(Ok(())) => {
+                        let trimmed = sanitize_text(text.trim());
+                        if trimmed.is_empty() {
+                            self.our_status = None;
+                            self.set_status("Status cleared".into());
+                        } else {
+                            self.our_status = Some(trimmed.clone());
+                            self.set_status(format!("Status set: {trimmed}"));
+                        }
+                    }
+                    Some(Err(e)) => self.set_status(format!("Status failed: {e}")),
                     None => self.set_status("Not connected to mesh".into()),
                 }
             }
@@ -599,7 +1006,7 @@ impl App {
                     Some(Ok(())) => {
                         self.our_nick = new_nick.clone();
                         self.config.nick = new_nick.clone();
-                        if let Err(e) = config::save_config(&self.config) {
+                        if let Err(e) = config::save_config_in(&self.data_dir, &self.config) {
                             self.set_status(format!(
                                 "Nick set to {new_nick} (config save failed: {e})"
                             ));
@@ -658,7 +1065,7 @@ impl App {
                         }
                         updated.truncate(config::MAX_KNOWN_PEERS);
                         if updated != self.last_saved_known_peers {
-                            if config::save_known_peers(&updated).is_ok() {
+                            if config::save_known_peers_in(&self.data_dir, &updated).is_ok() {
                                 self.last_saved_known_peers = updated;
                             }
                         }
@@ -879,7 +1286,178 @@ impl App {
             .unwrap_or(0)
     }
 
-    fn handle_mesh_event(&mut self, event: MeshEvent) {
+    pub fn active_pane(&self) -> &ActivePane {
+        self.panes
+            .get(self.active_pane_idx)
+            .unwrap_or(&ActivePane::General)
+    }
+
+    pub fn ensure_pane(&mut self, pane: ActivePane) -> usize {
+        if let Some(idx) = self.panes.iter().position(|p| p == &pane) {
+            idx
+        } else {
+            self.panes.push(pane);
+            self.panes.len() - 1
+        }
+    }
+
+    pub fn switch_to_pane_idx(&mut self, idx: usize) {
+        if idx < self.panes.len() {
+            self.active_pane_idx = idx;
+            let pane = self.panes[idx].clone();
+            self.unread_counts.remove(&pane);
+            self.jump_to_bottom();
+        }
+    }
+
+    pub fn switch_to_pane(&mut self, pane: ActivePane) {
+        let idx = self.ensure_pane(pane);
+        self.switch_to_pane_idx(idx);
+    }
+
+    pub fn pane_label(&self, pane: &ActivePane) -> String {
+        match pane {
+            ActivePane::General => "#general".into(),
+            ActivePane::Room(r) => format!("#{r}"),
+            ActivePane::Direct(id) => {
+                let nick = self
+                    .members
+                    .iter()
+                    .find(|m| m.node_id == *id)
+                    .and_then(|m| m.nick.as_deref().map(sanitize_text))
+                    .unwrap_or_else(|| crypto::to_hex(&id.as_bytes()[..4]));
+                format!("@{nick}")
+            }
+        }
+    }
+
+    pub fn msg_pane(&self, msg: &ChatMsg) -> ActivePane {
+        if msg.is_system {
+            return ActivePane::General;
+        }
+        if msg.is_dm {
+            if let Some(bytes) = msg.dm_peer_id {
+                if let Ok(ep) = iroh::EndpointId::from_bytes(&bytes) {
+                    return ActivePane::Direct(NodeId(ep));
+                }
+            }
+            return ActivePane::General;
+        }
+        if let Some(ref r) = msg.room {
+            ActivePane::Room(r.clone())
+        } else {
+            ActivePane::General
+        }
+    }
+
+    pub fn active_channel(&self) -> Channel {
+        match self.active_pane() {
+            ActivePane::General => Channel::Broadcast,
+            ActivePane::Room(r) => Channel::Room(r.clone()),
+            ActivePane::Direct(id) => Channel::Direct(*id),
+        }
+    }
+
+    pub fn is_sidebar_shown(&self, frame_width: u16) -> bool {
+        self.sidebar_visible.unwrap_or(frame_width >= 70)
+    }
+
+    pub fn is_peer_verified(&self, pub_key: &[u8; 32]) -> bool {
+        let hex = crypto::to_hex(pub_key);
+        self.config
+            .verified_peers
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(&hex))
+    }
+
+    pub fn active_typing_nicks(&self) -> Vec<String> {
+        let active = self.active_pane();
+        let mut nicks: Vec<String> = self
+            .typing_peers
+            .iter()
+            .filter(|((pane, _), when)| pane == active && when.elapsed() <= Duration::from_secs(5))
+            .map(|((_, peer), _)| self.nick_for_node(*peer))
+            .collect();
+        nicks.sort();
+        nicks.dedup();
+        nicks
+    }
+
+    pub fn search_matches(&self) -> Vec<usize> {
+        let query = self.search_input.as_str().trim().to_lowercase();
+        let mut out = Vec::new();
+        for (idx, m) in self.messages.iter().enumerate().rev() {
+            if m.is_system || m.deleted {
+                continue;
+            }
+            if query.is_empty()
+                || m.text.to_lowercase().contains(&query)
+                || m.sender_nick.to_lowercase().contains(&query)
+            {
+                out.push(idx);
+                if out.len() >= 50 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn apply_content_mutation(&mut self, sender_pub_key: [u8; 32], content: ChatContent) {
+        match content {
+            ChatContent::Reaction {
+                target,
+                emoji,
+                remove,
+            } => {
+                let clean_emoji = sanitize_text(&emoji);
+                if clean_emoji.is_empty() {
+                    return;
+                }
+                if let Some(msg) = self.messages.iter_mut().find(|m| m.msg_id == target) {
+                    if remove {
+                        if let Some(pos) = msg.reactions.iter().position(|(e, _)| e == &clean_emoji)
+                        {
+                            msg.reactions[pos].1.retain(|pk| pk != &sender_pub_key);
+                            if msg.reactions[pos].1.is_empty() {
+                                msg.reactions.remove(pos);
+                            }
+                        }
+                    } else if let Some((_, senders)) =
+                        msg.reactions.iter_mut().find(|(e, _)| e == &clean_emoji)
+                    {
+                        if !senders.contains(&sender_pub_key) {
+                            senders.push(sender_pub_key);
+                        }
+                    } else {
+                        msg.reactions.push((clean_emoji, vec![sender_pub_key]));
+                    }
+                }
+            }
+            ChatContent::Edit { target, new_body } => {
+                if let Some(msg) = self.messages.iter_mut().find(|m| m.msg_id == target) {
+                    // Strict sender verification: ignore forged edits from other peers!
+                    if msg.sender_pub_key == sender_pub_key && !msg.deleted {
+                        msg.text = sanitize_text(&new_body);
+                        msg.edited = true;
+                    }
+                }
+            }
+            ChatContent::Delete { target } => {
+                if let Some(msg) = self.messages.iter_mut().find(|m| m.msg_id == target) {
+                    // Strict sender verification: ignore forged deletes from other peers!
+                    if msg.sender_pub_key == sender_pub_key {
+                        msg.text = "[deleted]".into();
+                        msg.deleted = true;
+                        msg.reactions.clear();
+                    }
+                }
+            }
+            ChatContent::Text { .. } => {}
+        }
+    }
+
+    pub fn handle_mesh_event(&mut self, event: MeshEvent) {
         match event {
             MeshEvent::ChatMessageReceived {
                 msg_id,
@@ -899,26 +1477,70 @@ impl App {
                 let (is_dm, room, dm_peer_id) = match channel {
                     Channel::Broadcast => (false, None, None),
                     Channel::Room(r) => (false, Some(sanitize_text(&r)), None),
-                    Channel::Direct(_) => (true, None, Some(sender_pub_key)),
+                    Channel::Direct(target) => {
+                        let peer_bytes = if is_self {
+                            *target.as_bytes()
+                        } else {
+                            sender_node_id
+                                .map(|id| *id.as_bytes())
+                                .unwrap_or(sender_pub_key)
+                        };
+                        (true, None, Some(peer_bytes))
+                    }
                 };
-                let text = sanitize_text(&String::from_utf8_lossy(&plaintext));
-                self.push_msg(ChatMsg {
-                    msg_id,
-                    sender_nick: nick,
-                    sender_pub_key,
-                    is_self,
-                    is_dm,
-                    room,
-                    dm_peer_id,
-                    dm_target_nick: None,
-                    is_system: false,
-                    text,
-                    timestamp_ms,
-                    author_sig: Some(author_sig),
-                });
-                if self.auto_scroll {
-                    self.scroll_offset = 0;
+                match ChatContent::decode(&plaintext) {
+                    ChatContent::Text { body, reply_to } => {
+                        let text = sanitize_text(&body);
+                        let mentioned = !is_self && contains_mention(&text, &self.our_nick);
+                        if self.config.notifications && !is_self && (is_dm || mentioned) {
+                            emit_terminal_bell();
+                        }
+                        self.push_msg(ChatMsg {
+                            msg_id,
+                            sender_nick: nick,
+                            sender_pub_key,
+                            is_self,
+                            is_dm,
+                            room,
+                            dm_peer_id,
+                            dm_target_nick: None,
+                            is_system: false,
+                            text,
+                            timestamp_ms,
+                            author_sig: Some(author_sig),
+                            reply_to,
+                            reactions: Vec::new(),
+                            edited: false,
+                            deleted: false,
+                            delivered: false,
+                        });
+                        if self.auto_scroll {
+                            self.scroll_offset = 0;
+                        }
+                    }
+                    mutation => {
+                        self.apply_content_mutation(sender_pub_key, mutation);
+                    }
                 }
+            }
+            MeshEvent::MessageDelivered { peer, msg_id } => {
+                let peer_bytes = *peer.as_bytes();
+                if let Some(msg) = self.messages.iter_mut().find(|m| {
+                    m.is_self
+                        && m.is_dm
+                        && m.msg_id == msg_id
+                        && m.dm_peer_id == Some(peer_bytes)
+                }) {
+                    msg.delivered = true;
+                }
+            }
+            MeshEvent::PeerTyping { peer, channel } => {
+                let pane = match channel {
+                    Channel::Broadcast => ActivePane::General,
+                    Channel::Room(r) => ActivePane::Room(sanitize_text(&r)),
+                    Channel::Direct(_) => ActivePane::Direct(peer),
+                };
+                self.typing_peers.insert((pane, peer), Instant::now());
             }
             MeshEvent::NodeJoined(id) => {
                 if !self.seen_nodes.contains(&id)
@@ -1045,7 +1667,15 @@ impl App {
                     Screen::Setup => self.setup_input.insert_str(&s),
                     Screen::Chat => match self.popup {
                         Some(Popup::Invite) => self.popup_input.insert_str(&s),
-                        None => self.input.insert_str(&s),
+                        Some(Popup::Search) => {
+                            self.search_input.insert_str(&s);
+                            self.search_selected = 0;
+                        }
+                        None => {
+                            self.input.insert_str(&s);
+                            self.history_idx = None;
+                            self.tab_state = None;
+                        }
                         _ => {}
                     },
                 }
@@ -1090,9 +1720,12 @@ impl App {
                     return false;
                 }
                 self.our_nick = val;
-                self.setup_step = 1;
                 self.setup_hint = None;
                 self.setup_input.clear();
+                if self.setup_join_preconfigured {
+                    return true;
+                }
+                self.setup_step = 1;
                 false
             }
             1 => {
@@ -1211,7 +1844,7 @@ impl App {
                 let done = self.setup_submit(val);
                 if done {
                     self.config.nick = self.our_nick.clone();
-                    match config::save_config(&self.config) {
+                    match config::save_config_in(&self.data_dir, &self.config) {
                         Ok(()) => self.setup_step = 255, // signal transition
                         Err(e) => {
                             self.setup_error = Some(format!("Could not save config: {e}"))
@@ -1271,12 +1904,53 @@ impl App {
     }
 
     fn handle_chat_key(&mut self, key: KeyEvent) {
+        if key.code != KeyCode::Tab {
+            self.tab_state = None;
+        }
         match key.code {
             KeyCode::Enter => self.submit_input(),
+            KeyCode::Tab => self.handle_tab_completion(),
             KeyCode::PageUp => self.scroll_up(10),
             KeyCode::PageDown => self.scroll_down(10),
             KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => self.scroll_up(1),
             KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => self.scroll_down(1),
+            KeyCode::Up => self.history_prev(),
+            KeyCode::Down => self.history_next(),
+            KeyCode::Left if key.modifiers.contains(KeyModifiers::ALT) => {
+                if !self.panes.is_empty() {
+                    let prev = (self.active_pane_idx + self.panes.len() - 1) % self.panes.len();
+                    self.switch_to_pane_idx(prev);
+                }
+            }
+            KeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
+                if !self.panes.is_empty() {
+                    let next = (self.active_pane_idx + 1) % self.panes.len();
+                    self.switch_to_pane_idx(next);
+                }
+            }
+            KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if !self.panes.is_empty() {
+                    let next = (self.active_pane_idx + 1) % self.panes.len();
+                    self.switch_to_pane_idx(next);
+                }
+            }
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if !self.panes.is_empty() {
+                    let prev = (self.active_pane_idx + self.panes.len() - 1) % self.panes.len();
+                    self.switch_to_pane_idx(prev);
+                }
+            }
+            KeyCode::Char(c @ '1'..='9') if key.modifiers.contains(KeyModifiers::ALT) => {
+                let idx = (c as usize) - ('1' as usize);
+                self.switch_to_pane_idx(idx);
+            }
+            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::ALT) => {
+                let currently_shown = self.is_sidebar_shown(self.last_frame_width.get());
+                self.sidebar_visible = Some(!currently_shown);
+            }
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_search_popup("");
+            }
             KeyCode::Home if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.auto_scroll = false;
                 self.scroll_offset = self.last_max_scroll.get().unwrap_or(usize::MAX);
@@ -1290,8 +1964,10 @@ impl App {
             KeyCode::Esc => {
                 if !self.input.is_empty() {
                     self.input.clear();
+                    self.history_idx = None;
                 } else {
                     self.rejection_banner = None;
+                    self.highlighted_msg_id = None;
                 }
             }
             KeyCode::F(1) => {
@@ -1301,9 +1977,11 @@ impl App {
                 self.popup = Some(Popup::Help);
             }
             KeyCode::F(2) => {
+                self.members_scroll = 0;
                 self.popup = Some(Popup::Members);
             }
             KeyCode::Char('m') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.members_scroll = 0;
                 self.popup = Some(Popup::Members);
             }
             KeyCode::F(3) => {
@@ -1333,9 +2011,226 @@ impl App {
                 self.open_diag_popup();
             }
             _ => {
-                self.input.handle_key(key);
+                let was_char = matches!(key.code, KeyCode::Char(_));
+                if self.input.handle_key(key) {
+                    self.history_idx = None;
+                    if was_char
+                        && self.node.is_some()
+                        && !self.input.as_str().starts_with('/')
+                        && !self.input.is_empty()
+                    {
+                        self.maybe_emit_typing();
+                    }
+                }
             }
         }
+    }
+
+    fn maybe_emit_typing(&mut self) {
+        let pane = self.active_pane().clone();
+        let should_send = match &self.last_typing_sent {
+            Some((prev_pane, when)) => prev_pane != &pane || when.elapsed() >= Duration::from_secs(3),
+            None => true,
+        };
+        if should_send {
+            self.last_typing_sent = Some((pane, Instant::now()));
+            let channel = self.active_channel();
+            self.pending_actions.push(Action::SendTyping(channel));
+        }
+    }
+
+    fn history_prev(&mut self) {
+        if self.input_history.is_empty() {
+            return;
+        }
+        match self.history_idx {
+            None => {
+                self.history_draft = self.input.as_str().to_string();
+                self.history_idx = Some(0);
+                self.input.set(&self.input_history[0]);
+            }
+            Some(idx) if idx + 1 < self.input_history.len() => {
+                let next = idx + 1;
+                self.history_idx = Some(next);
+                self.input.set(&self.input_history[next]);
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn history_next(&mut self) {
+        match self.history_idx {
+            Some(0) => {
+                self.history_idx = None;
+                let draft = self.history_draft.clone();
+                self.input.set(&draft);
+            }
+            Some(idx) => {
+                let prev = idx - 1;
+                self.history_idx = Some(prev);
+                self.input.set(&self.input_history[prev]);
+            }
+            None => {}
+        }
+    }
+
+    fn handle_tab_completion(&mut self) {
+        if let Some(mut state) = self.tab_state.take() {
+            if !state.candidates.is_empty() && self.input.as_str() == state.last_result {
+                state.idx = (state.idx + 1) % state.candidates.len();
+                let prefix = self.input.as_str()[..state.prefix_start].to_string();
+                let completed = format!("{prefix}{}", state.candidates[state.idx]);
+                self.input.set(&completed);
+                state.last_result = completed;
+                self.tab_state = Some(state);
+                return;
+            }
+        }
+
+        let current = self.input.as_str();
+        if current.is_empty() {
+            return;
+        }
+
+        // Case 1: completing a leading /command
+        if current.starts_with('/') && !current.contains(char::is_whitespace) {
+            let lower = current.to_ascii_lowercase();
+            let candidates: Vec<String> = KNOWN_COMMANDS
+                .iter()
+                .filter(|cmd| cmd.starts_with(&lower))
+                .map(|cmd| format!("{cmd} "))
+                .collect();
+            if !candidates.is_empty() {
+                let first = candidates[0].clone();
+                self.input.set(&first);
+                if candidates.len() > 1 {
+                    self.tab_state = Some(TabCompletionState {
+                        prefix_start: 0,
+                        candidates,
+                        idx: 0,
+                        last_result: first,
+                    });
+                }
+            }
+            return;
+        }
+
+        // Find start of last whitespace-delimited token
+        let token_start = current
+            .rfind(char::is_whitespace)
+            .map(|i| i + current[i..].chars().next().map_or(1, char::len_utf8))
+            .unwrap_or(0);
+        let token = &current[token_start..];
+        let before = &current[..token_start];
+
+        // Case 2: #room completion
+        if token.starts_with('#') {
+            let lower = token.to_ascii_lowercase();
+            let mut candidates: Vec<String> = self
+                .panes
+                .iter()
+                .filter_map(|p| match p {
+                    ActivePane::General => Some("#general".to_string()),
+                    ActivePane::Room(r) => Some(format!("#{r}")),
+                    ActivePane::Direct(_) => None,
+                })
+                .filter(|r| r.to_ascii_lowercase().starts_with(&lower))
+                .map(|r| format!("{r} "))
+                .collect();
+            candidates.sort();
+            candidates.dedup();
+            if !candidates.is_empty() {
+                let completed = format!("{before}{}", candidates[0]);
+                self.input.set(&completed);
+                if candidates.len() > 1 {
+                    self.tab_state = Some(TabCompletionState {
+                        prefix_start: token_start,
+                        candidates,
+                        idx: 0,
+                        last_result: completed,
+                    });
+                }
+            }
+            return;
+        }
+
+        // Case 3: @nick mention completion
+        if let Some(nick_prefix) = token.strip_prefix('@') {
+            let lower = nick_prefix.to_ascii_lowercase();
+            let mut candidates: Vec<String> = self
+                .members
+                .iter()
+                .filter_map(|m| m.nick.as_deref().map(sanitize_text))
+                .filter(|n| n.to_ascii_lowercase().starts_with(&lower))
+                .map(|n| format!("@{n} "))
+                .collect();
+            candidates.sort();
+            candidates.dedup();
+            if !candidates.is_empty() {
+                let completed = format!("{before}{}", candidates[0]);
+                self.input.set(&completed);
+                if candidates.len() > 1 {
+                    self.tab_state = Some(TabCompletionState {
+                        prefix_start: token_start,
+                        candidates,
+                        idx: 0,
+                        last_result: completed,
+                    });
+                }
+            }
+            return;
+        }
+
+        // Case 4: member nick completion after /dm, /verify, /revoke, /approve, /deny
+        let first_cmd = current.split_whitespace().next().unwrap_or("");
+        let arg_count = before.split_whitespace().count();
+        if arg_count == 1
+            && matches!(
+                first_cmd,
+                "/dm" | "/verify" | "/revoke" | "/approve" | "/deny"
+            )
+        {
+            let lower = token.to_ascii_lowercase();
+            let mut candidates: Vec<String> = Vec::new();
+            if matches!(first_cmd, "/approve" | "/deny") {
+                for k in &self.pending_knocks {
+                    if let Some(ref nick) = k.nick {
+                        let clean = sanitize_text(nick);
+                        if clean.to_ascii_lowercase().starts_with(&lower) {
+                            candidates.push(format!("{clean} "));
+                        }
+                    }
+                }
+            }
+            for m in &self.members {
+                if let Some(ref nick) = m.nick {
+                    let clean = sanitize_text(nick);
+                    if clean.to_ascii_lowercase().starts_with(&lower) {
+                        candidates.push(format!("{clean} "));
+                    }
+                }
+            }
+            candidates.sort();
+            candidates.dedup();
+            if !candidates.is_empty() {
+                let completed = format!("{before}{}", candidates[0]);
+                self.input.set(&completed);
+                if candidates.len() > 1 {
+                    self.tab_state = Some(TabCompletionState {
+                        prefix_start: token_start,
+                        candidates,
+                        idx: 0,
+                        last_result: completed,
+                    });
+                }
+            }
+        }
+    }
+
+    fn open_search_popup(&mut self, initial_query: &str) {
+        self.search_input.set(initial_query);
+        self.search_selected = 0;
+        self.popup = Some(Popup::Search);
     }
 
     fn open_diag_popup(&mut self) {
@@ -1491,10 +2386,98 @@ impl App {
                 }
                 _ => {}
             },
+            Some(Popup::Members) => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') => {
+                    self.popup = None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.members_scroll = self.members_scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let max_scroll = self.members.len();
+                    self.members_scroll = (self.members_scroll + 1).min(max_scroll);
+                }
+                KeyCode::PageUp => {
+                    self.members_scroll = self.members_scroll.saturating_sub(8);
+                }
+                KeyCode::PageDown => {
+                    let max_scroll = self.members.len();
+                    self.members_scroll = (self.members_scroll + 8).min(max_scroll);
+                }
+                _ => {}
+            },
+            Some(Popup::Search) => match key.code {
+                KeyCode::Esc => {
+                    self.popup = None;
+                }
+                KeyCode::Up => {
+                    self.search_selected = self.search_selected.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    let matches = self.search_matches();
+                    if !matches.is_empty() {
+                        self.search_selected = (self.search_selected + 1).min(matches.len() - 1);
+                    }
+                }
+                KeyCode::Enter => {
+                    let matches = self.search_matches();
+                    if let Some(&msg_idx) = matches.get(self.search_selected) {
+                        if let Some(msg) = self.messages.get(msg_idx) {
+                            let pane = self.msg_pane(msg);
+                            let target_id = msg.msg_id;
+                            self.switch_to_pane(pane);
+                            self.highlighted_msg_id = Some(target_id);
+                        }
+                    }
+                    self.popup = None;
+                }
+                _ => {
+                    if self.search_input.handle_key(key) {
+                        self.search_selected = 0;
+                    }
+                }
+            },
+            Some(Popup::Verify {
+                pub_key, nick, ..
+            }) => {
+                let pub_key = *pub_key;
+                let nick = nick.clone();
+                match key.code {
+                    KeyCode::Char('v') | KeyCode::Char('V') => {
+                        let hex = crypto::to_hex(&pub_key);
+                        let now_verified = if let Some(pos) = self
+                            .config
+                            .verified_peers
+                            .iter()
+                            .position(|v| v.eq_ignore_ascii_case(&hex))
+                        {
+                            self.config.verified_peers.remove(pos);
+                            false
+                        } else {
+                            self.config.verified_peers.push(hex);
+                            true
+                        };
+                        if let Some(Popup::Verify { verified, .. }) = self.popup.as_mut() {
+                            *verified = now_verified;
+                        }
+                        if self.persist_history {
+                            let _ = config::save_config_in(&self.data_dir, &self.config);
+                        }
+                        self.set_status(if now_verified {
+                            format!("Verified safety number for {nick}")
+                        } else {
+                            format!("Removed verification for {nick}")
+                        });
+                    }
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') => {
+                        self.popup = None;
+                    }
+                    _ => {}
+                }
+            }
             Some(Popup::Confirm(_))
             | Some(Popup::Error(_))
-            | Some(Popup::Help)
-            | Some(Popup::Members) => match key.code {
+            | Some(Popup::Help) => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') => {
                     self.popup = None;
                 }
@@ -1543,17 +2526,83 @@ impl App {
         }
     }
 
+    fn resolve_msg_prefix(&self, raw_prefix: &str) -> Result<usize, String> {
+        let trimmed = raw_prefix.trim().trim_start_matches('#');
+        if trimmed.len() < 4 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("Message prefix must be at least 4 hex characters".into());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let active = self.active_pane();
+
+        // Prefer matches in the active pane first
+        let active_matches: Vec<usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                !m.is_system
+                    && &self.msg_pane(m) == active
+                    && crypto::to_hex(&m.msg_id).starts_with(&lower)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        let matches = if !active_matches.is_empty() {
+            active_matches
+        } else {
+            self.messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| !m.is_system && crypto::to_hex(&m.msg_id).starts_with(&lower))
+                .map(|(i, _)| i)
+                .collect()
+        };
+
+        match matches.as_slice() {
+            [idx] => Ok(*idx),
+            [] => Err(format!("No message matching prefix '{trimmed}'")),
+            _ => Err(format!(
+                "Ambiguous message prefix '{trimmed}' ({} matches) — use more hex chars",
+                matches.len()
+            )),
+        }
+    }
+
+    fn send_plain_to_active_pane(&mut self, text: String) {
+        match self.active_pane().clone() {
+            ActivePane::General => self.pending_actions.push(Action::SendBroadcast(text)),
+            ActivePane::Room(r) => self.pending_actions.push(Action::SendRoom(r, text)),
+            ActivePane::Direct(peer) => {
+                let nick = self.nick_for_node(peer);
+                self.pending_actions.push(Action::SendDM(peer, nick, text));
+            }
+        }
+    }
+
+    fn active_dm_target_nick(&self) -> Option<String> {
+        match self.active_pane() {
+            ActivePane::Direct(peer) => Some(self.nick_for_node(*peer)),
+            _ => None,
+        }
+    }
+
     fn submit_input(&mut self) {
         let text = self.input.take();
         let text = text.trim().to_string();
+        self.history_idx = None;
+        self.history_draft.clear();
+        self.tab_state = None;
         if text.is_empty() {
             return;
+        }
+        if self.input_history.front().map(String::as_str) != Some(text.as_str()) {
+            self.input_history.push_front(text.clone());
+            self.input_history.truncate(INPUT_HISTORY_CAP);
         }
         self.jump_to_bottom();
 
         if let Some(literal) = text.strip_prefix("//") {
-            self.pending_actions
-                .push(Action::SendBroadcast(format!("/{literal}")));
+            self.send_plain_to_active_pane(format!("/{literal}"));
             return;
         }
 
@@ -1564,30 +2613,207 @@ impl App {
             };
 
             match cmd {
-                "/dm" => {
-                    let Some((target, msg)) = rest.split_once(char::is_whitespace) else {
-                        self.set_status("Usage: /dm <nick|hex> <message>".into());
-                        return;
-                    };
-                    let msg = msg.trim();
-                    if msg.is_empty() {
-                        self.set_status("Usage: /dm <nick|hex> <message>".into());
+                "/join" => {
+                    let room = rest.trim().trim_start_matches('#').to_ascii_lowercase();
+                    if room.is_empty() || !validate_room_name(&room) {
+                        self.set_status("Usage: /join <#room> (1..=64 non-whitespace chars)".into());
                         return;
                     }
+                    self.switch_to_pane(ActivePane::Room(room.clone()));
+                    self.set_status(format!("Joined #{room}"));
+                }
+                "/part" => {
+                    if self.active_pane_idx == 0 {
+                        self.set_status("Cannot leave #general".into());
+                    } else {
+                        let removed = self.panes.remove(self.active_pane_idx);
+                        let label = self.pane_label(&removed);
+                        self.unread_counts.remove(&removed);
+                        self.switch_to_pane_idx(0);
+                        self.set_status(format!("Closed {label}"));
+                    }
+                }
+                "/dm" => {
+                    if rest.is_empty() {
+                        self.set_status("Usage: /dm <nick|hex> [message]".into());
+                        return;
+                    }
+                    let (target, maybe_msg) = match rest.split_once(char::is_whitespace) {
+                        Some((t, m)) => (t, Some(m.trim())),
+                        None => (rest, None),
+                    };
                     match self.resolve_member_target(target) {
                         Ok(m) => {
+                            let peer_id = m.node_id;
                             let target_nick = m
                                 .nick
                                 .as_deref()
                                 .map(sanitize_text)
                                 .unwrap_or_else(|| crypto::to_hex(&m.pub_key[..4]));
-                            self.pending_actions.push(Action::SendDM(
-                                m.node_id,
-                                target_nick,
-                                msg.to_string(),
-                            ));
+                            self.switch_to_pane(ActivePane::Direct(peer_id));
+                            if let Some(msg) = maybe_msg.filter(|s| !s.is_empty()) {
+                                self.pending_actions.push(Action::SendDM(
+                                    peer_id,
+                                    target_nick,
+                                    msg.to_string(),
+                                ));
+                            } else {
+                                self.set_status(format!("Opened DM with @{target_nick}"));
+                            }
                         }
                         Err(err) => self.set_status(err),
+                    }
+                }
+                "/reply" => {
+                    let Some((prefix, body)) = rest.split_once(char::is_whitespace) else {
+                        self.set_status("Usage: /reply <msg_prefix> <text>".into());
+                        return;
+                    };
+                    let body = body.trim();
+                    if body.is_empty() {
+                        self.set_status("Usage: /reply <msg_prefix> <text>".into());
+                        return;
+                    }
+                    match self.resolve_msg_prefix(prefix) {
+                        Ok(idx) => {
+                            let target_id = self.messages[idx].msg_id;
+                            let channel = self.active_channel();
+                            let dm_target_nick = self.active_dm_target_nick();
+                            self.pending_actions.push(Action::SendContent {
+                                channel,
+                                content: ChatContent::Text {
+                                    body: body.to_string(),
+                                    reply_to: Some(target_id),
+                                },
+                                dm_target_nick,
+                            });
+                        }
+                        Err(e) => self.set_status(e),
+                    }
+                }
+                "/react" => {
+                    let Some((prefix, emoji)) = rest.split_once(char::is_whitespace) else {
+                        self.set_status("Usage: /react <msg_prefix> <emoji>".into());
+                        return;
+                    };
+                    let emoji = emoji.trim();
+                    if emoji.is_empty() {
+                        self.set_status("Usage: /react <msg_prefix> <emoji>".into());
+                        return;
+                    }
+                    match self.resolve_msg_prefix(prefix) {
+                        Ok(idx) => {
+                            let target_id = self.messages[idx].msg_id;
+                            let already = self.messages[idx]
+                                .reactions
+                                .iter()
+                                .any(|(e, senders)| e == emoji && senders.contains(&self.our_pub_key));
+                            let channel = self.active_channel();
+                            let dm_target_nick = self.active_dm_target_nick();
+                            self.pending_actions.push(Action::SendContent {
+                                channel,
+                                content: ChatContent::Reaction {
+                                    target: target_id,
+                                    emoji: emoji.to_string(),
+                                    remove: already,
+                                },
+                                dm_target_nick,
+                            });
+                        }
+                        Err(e) => self.set_status(e),
+                    }
+                }
+                "/edit" => {
+                    let Some((prefix, new_body)) = rest.split_once(char::is_whitespace) else {
+                        self.set_status("Usage: /edit <msg_prefix> <new_text>".into());
+                        return;
+                    };
+                    let new_body = new_body.trim();
+                    if new_body.is_empty() {
+                        self.set_status("Usage: /edit <msg_prefix> <new_text>".into());
+                        return;
+                    }
+                    match self.resolve_msg_prefix(prefix) {
+                        Ok(idx) => {
+                            if self.messages[idx].sender_pub_key != self.our_pub_key {
+                                self.set_status("You can only edit your own messages".into());
+                                return;
+                            }
+                            if self.messages[idx].deleted {
+                                self.set_status("Cannot edit a deleted message".into());
+                                return;
+                            }
+                            let target_id = self.messages[idx].msg_id;
+                            let channel = self.active_channel();
+                            let dm_target_nick = self.active_dm_target_nick();
+                            self.pending_actions.push(Action::SendContent {
+                                channel,
+                                content: ChatContent::Edit {
+                                    target: target_id,
+                                    new_body: new_body.to_string(),
+                                },
+                                dm_target_nick,
+                            });
+                        }
+                        Err(e) => self.set_status(e),
+                    }
+                }
+                "/delete" => {
+                    if rest.is_empty() {
+                        self.set_status("Usage: /delete <msg_prefix>".into());
+                        return;
+                    }
+                    match self.resolve_msg_prefix(rest) {
+                        Ok(idx) => {
+                            if self.messages[idx].sender_pub_key != self.our_pub_key {
+                                self.set_status("You can only delete your own messages".into());
+                                return;
+                            }
+                            let target_id = self.messages[idx].msg_id;
+                            let channel = self.active_channel();
+                            let dm_target_nick = self.active_dm_target_nick();
+                            self.pending_actions.push(Action::SendContent {
+                                channel,
+                                content: ChatContent::Delete { target: target_id },
+                                dm_target_nick,
+                            });
+                        }
+                        Err(e) => self.set_status(e),
+                    }
+                }
+                "/search" => {
+                    self.open_search_popup(rest);
+                }
+                "/status" => {
+                    self.pending_actions.push(Action::SetStatus(rest.to_string()));
+                }
+                "/verify" => {
+                    if rest.is_empty() {
+                        self.set_status("Usage: /verify <nick|hex>".into());
+                        return;
+                    }
+                    match self.resolve_member_target(rest) {
+                        Ok(m) => {
+                            let peer_id = m.node_id;
+                            let pub_key = m.pub_key;
+                            let nick = m
+                                .nick
+                                .as_deref()
+                                .map(sanitize_text)
+                                .unwrap_or_else(|| crypto::to_hex(&pub_key[..4]));
+                            let safety_number = crypto::safety_number(&self.our_pub_key, &pub_key);
+                            let emojis = crypto::safety_emojis(&self.our_pub_key, &pub_key);
+                            let verified = self.is_peer_verified(&pub_key);
+                            self.popup = Some(Popup::Verify {
+                                peer_id,
+                                pub_key,
+                                nick,
+                                safety_number,
+                                emojis,
+                                verified,
+                            });
+                        }
+                        Err(e) => self.set_status(e),
                     }
                 }
                 "/invite" => {
@@ -1632,6 +2858,7 @@ impl App {
                     }
                 }
                 "/members" => {
+                    self.members_scroll = 0;
                     self.popup = Some(Popup::Members);
                 }
                 "/me" => {
@@ -1658,7 +2885,7 @@ impl App {
                 "/quit" => {
                     self.should_quit = true;
                 }
-                "/diag" | "/status" => {
+                "/diag" => {
                     self.open_diag_popup();
                 }
                 _ => {
@@ -1666,7 +2893,7 @@ impl App {
                 }
             }
         } else {
-            self.pending_actions.push(Action::SendBroadcast(text));
+            self.send_plain_to_active_pane(text);
         }
     }
 
@@ -1855,7 +3082,7 @@ impl App {
                     self.config.seed_peers.push(arg.to_string());
                 }
                 if self.persist_history {
-                    if let Err(e) = config::save_config(&self.config) {
+                    if let Err(e) = config::save_config_in(&self.data_dir, &self.config) {
                         self.set_status(format!("Seed added (config save failed: {e})"));
                     }
                 }
@@ -1912,7 +3139,7 @@ impl App {
                 if let Some(i) = target_idx {
                     let removed_raw = self.config.seed_peers.remove(i);
                     if self.persist_history {
-                        let _ = config::save_config(&self.config);
+                        let _ = config::save_config_in(&self.data_dir, &self.config);
                     }
                     if let Some(ticket) = parse_seed(&removed_raw) {
                         let peer = NodeId(ticket.endpoint_addr().id);
@@ -1971,9 +3198,18 @@ impl App {
             return;
         }
 
-        if !self.auto_scroll {
+        let pane = self.msg_pane(&msg);
+        if !msg.is_system && pane != ActivePane::General {
+            self.ensure_pane(pane.clone());
+        }
+        let is_active_pane = &pane == self.active_pane();
+        if !msg.is_system && !is_active_pane && !msg.is_self {
+            *self.unread_counts.entry(pane).or_insert(0) += 1;
+        }
+
+        if is_active_pane && !self.auto_scroll {
             let added_rows =
-                ui::chat::msg_wrapped_rows(&msg, self.last_msg_inner_width.get());
+                ui::chat::msg_wrapped_rows(self, &msg, self.last_msg_inner_width.get());
             self.scroll_offset = self.scroll_offset.saturating_add(added_rows);
             if !msg.is_system {
                 self.unread_while_scrolled = self.unread_while_scrolled.saturating_add(1);
@@ -1991,7 +3227,8 @@ impl App {
             } else {
                 config::StoredChannel::Broadcast
             };
-            config::append_history(
+            config::append_history_in(
+                &self.data_dir,
                 &self.keypair_seed,
                 &config::StoredMsgV2 {
                     msg_id: msg.msg_id,
@@ -2020,6 +3257,7 @@ impl App {
         dm_target_nick: Option<String>,
         timestamp_ms: u64,
         author_sig: Option<[u8; 64]>,
+        reply_to: Option<[u8; 16]>,
     ) {
         self.push_msg(ChatMsg {
             msg_id,
@@ -2034,6 +3272,11 @@ impl App {
             text: text.to_string(),
             timestamp_ms,
             author_sig,
+            reply_to,
+            reactions: Vec::new(),
+            edited: false,
+            deleted: false,
+            delivered: false,
         });
     }
 
@@ -2051,6 +3294,11 @@ impl App {
             text,
             timestamp_ms: now_ms(),
             author_sig: None,
+            reply_to: None,
+            reactions: Vec::new(),
+            edited: false,
+            deleted: false,
+            delivered: false,
         });
     }
 
@@ -2072,13 +3320,17 @@ impl App {
         self.status = Some((msg, Instant::now()));
     }
 
-    fn on_tick(&mut self) {
+    pub fn on_tick(&mut self) {
         // Expire status messages after 5 seconds
         if let Some((_, when)) = &self.status {
             if when.elapsed() > Duration::from_secs(5) {
                 self.status = None;
             }
         }
+
+        // Expire typing indicators after 5 seconds
+        self.typing_peers
+            .retain(|_, when| when.elapsed() <= Duration::from_secs(5));
 
         // Drain deferred join logs once 500ms elapses or nick has propagated
         if !self.pending_join_logs.is_empty() {
@@ -2218,6 +3470,55 @@ pub fn copy_to_clipboard_osc52(text: &str) {
     let mut stdout = std::io::stdout();
     let _ = write!(stdout, "\x1b]52;c;{encoded}\x07");
     let _ = stdout.flush();
+}
+
+/// Case-insensitive word-boundary check for `@our_nick` mentions.
+pub fn contains_mention(text: &str, our_nick: &str) -> bool {
+    let nick = our_nick.trim();
+    if nick.is_empty() {
+        return false;
+    }
+    let lower_text = text.to_lowercase();
+    let needle = format!("@{}", nick.to_lowercase());
+    let mut start = 0;
+    while let Some(pos) = lower_text[start..].find(&needle) {
+        let abs_pos = start + pos;
+        let before_ok = abs_pos == 0
+            || !lower_text[..abs_pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let after_pos = abs_pos + needle.len();
+        let after_ok = after_pos == lower_text.len()
+            || !lower_text[after_pos..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs_pos + 1;
+    }
+    false
+}
+
+/// Emit a terminal BEL (`\x07`) notification (skipped during unit tests).
+fn emit_terminal_bell() {
+    #[cfg(not(test))]
+    {
+        let mut stdout = std::io::stdout();
+        let _ = write!(stdout, "\x07");
+        let _ = stdout.flush();
+    }
+}
+
+async fn recv_start(
+    rx: &mut Option<oneshot::Receiver<Result<StartedNode, String>>>,
+) -> Result<Result<StartedNode, String>, oneshot::error::RecvError> {
+    match rx {
+        Some(rx) => rx.await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn recv_mesh(
@@ -2388,6 +3689,11 @@ mod tests {
             text: "hello".into(),
             timestamp_ms: 42_000,
             author_sig: Some([0x11; 64]),
+            reply_to: None,
+            reactions: Vec::new(),
+            edited: false,
+            deleted: false,
+            delivered: false,
         };
         app.push_msg(msg.clone());
         app.push_msg(msg);
@@ -2408,6 +3714,11 @@ mod tests {
             text: "hello".into(),
             timestamp_ms: 42_000,
             author_sig: Some([0x22; 64]),
+            reply_to: None,
+            reactions: Vec::new(),
+            edited: false,
+            deleted: false,
+            delivered: false,
         };
         app.push_msg(msg2);
         assert_eq!(app.messages.len(), 2);
@@ -2665,5 +3976,370 @@ mod tests {
         app.input.set("/reconnect");
         app.submit_input();
         assert_eq!(app.pending_actions, vec![Action::Reconnect]);
+    }
+
+    #[test]
+    fn input_history_up_down_and_tab_completion() {
+        let mut app = App::new();
+        let bob_id = NodeId::random();
+        app.members = vec![
+            MemberInfo {
+                node_id: bob_id,
+                pub_key: *bob_id.as_bytes(),
+                nick: Some("bob".into()),
+                status: None,
+            },
+            MemberInfo {
+                node_id: NodeId::random(),
+                pub_key: [0x22; 32],
+                nick: Some("bobby".into()),
+                status: None,
+            },
+        ];
+        app.ensure_pane(ActivePane::Room("ops".into()));
+
+        // Input history Up/Down with draft restoration
+        app.input.set("first message");
+        app.submit_input();
+        app.input.set("second message");
+        app.submit_input();
+        app.input.set("draft");
+
+        app.handle_chat_key(key(KeyCode::Up));
+        assert_eq!(app.input.as_str(), "second message");
+        app.handle_chat_key(key(KeyCode::Up));
+        assert_eq!(app.input.as_str(), "first message");
+        app.handle_chat_key(key(KeyCode::Down));
+        assert_eq!(app.input.as_str(), "second message");
+        app.handle_chat_key(key(KeyCode::Down));
+        assert_eq!(app.input.as_str(), "draft");
+
+        // Tab completion for /commands (cycling /invite and /invite-link)
+        app.input.set("/inv");
+        app.handle_chat_key(key(KeyCode::Tab));
+        assert_eq!(app.input.as_str(), "/invite ");
+        app.handle_chat_key(key(KeyCode::Tab));
+        assert_eq!(app.input.as_str(), "/invite-link ");
+
+        // Tab completion for #rooms
+        app.input.set("/join #op");
+        app.handle_chat_key(key(KeyCode::Tab));
+        assert_eq!(app.input.as_str(), "/join #ops ");
+
+        // Tab completion for @nick and /dm nick
+        app.input.set("hey @bo");
+        app.handle_chat_key(key(KeyCode::Tab));
+        assert_eq!(app.input.as_str(), "hey @bob ");
+        app.handle_chat_key(key(KeyCode::Tab));
+        assert_eq!(app.input.as_str(), "hey @bobby ");
+
+        app.input.set("/dm bo");
+        app.handle_chat_key(key(KeyCode::Tab));
+        assert_eq!(app.input.as_str(), "/dm bob ");
+    }
+
+    #[test]
+    fn multi_pane_switching_unread_badges_and_channel_routing() {
+        let mut app = App::new();
+        app.our_nick = "alice".into();
+        let bob_id = NodeId::random();
+        app.members = vec![MemberInfo {
+            node_id: bob_id,
+            pub_key: *bob_id.as_bytes(),
+            nick: Some("bob".into()),
+            status: None,
+        }];
+
+        // /join #ops creates Room pane and routes plain text to SendRoom
+        app.input.set("/join #OPS");
+        app.submit_input();
+        assert_eq!(app.active_pane(), &ActivePane::Room("ops".into()));
+        app.pending_actions.clear();
+        app.input.set("deploying now");
+        app.submit_input();
+        assert_eq!(
+            app.pending_actions,
+            vec![Action::SendRoom("ops".into(), "deploying now".into())]
+        );
+
+        // /dm bob (no message) opens Direct pane and routes plain text to SendDM
+        app.pending_actions.clear();
+        app.input.set("/dm bob");
+        app.submit_input();
+        assert_eq!(app.active_pane(), &ActivePane::Direct(bob_id));
+        assert!(app.pending_actions.is_empty());
+        app.input.set("secret hi");
+        app.submit_input();
+        assert_eq!(
+            app.pending_actions,
+            vec![Action::SendDM(bob_id, "bob".into(), "secret hi".into())]
+        );
+
+        // Alt+1 jumps back to #general
+        app.handle_chat_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+        assert_eq!(app.active_pane(), &ActivePane::General);
+
+        // Incoming message to #ops while on #general increments unread count
+        app.handle_mesh_event(MeshEvent::ChatMessageReceived {
+            msg_id: [0x11; 16],
+            sender_pub_key: *bob_id.as_bytes(),
+            sender_node_id: Some(bob_id),
+            channel: Channel::Room("ops".into()),
+            plaintext: b"server up".to_vec(),
+            timestamp_ms: 1000,
+            author_sig: [0u8; 64],
+        });
+        assert_eq!(
+            app.unread_counts.get(&ActivePane::Room("ops".into())),
+            Some(&1)
+        );
+
+        // Ctrl+N switches to #ops and clears its unread badge
+        app.handle_chat_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert_eq!(app.active_pane(), &ActivePane::Room("ops".into()));
+        assert!(!app.unread_counts.contains_key(&ActivePane::Room("ops".into())));
+
+        // /part closes #ops and returns to #general; /part on #general is refused
+        app.input.set("/part");
+        app.submit_input();
+        assert_eq!(app.active_pane(), &ActivePane::General);
+        assert!(!app.panes.contains(&ActivePane::Room("ops".into())));
+        app.input.set("/part");
+        app.submit_input();
+        assert_eq!(app.panes.len(), 2); // General + Direct(bob)
+    }
+
+    #[test]
+    fn rich_chat_content_reactions_and_sender_verified_edit_delete() {
+        let mut app = App::new();
+        app.our_nick = "alice".into();
+        app.our_pub_key = [0xAA; 32];
+        let bob_pk = [0xBB; 32];
+        let mallory_pk = [0xCC; 32];
+        let orig_id = [0x12, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+        // Incoming original message from Bob
+        let encoded_text = ChatContent::Text {
+            body: "hello world".into(),
+            reply_to: None,
+        }
+        .encode()
+        .unwrap();
+        app.handle_mesh_event(MeshEvent::ChatMessageReceived {
+            msg_id: orig_id,
+            sender_pub_key: bob_pk,
+            sender_node_id: None,
+            channel: Channel::Broadcast,
+            plaintext: encoded_text,
+            timestamp_ms: 10_000,
+            author_sig: [0u8; 64],
+        });
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].text, "hello world");
+
+        // Reactions from Alice & Bob aggregate and deduplicate per sender
+        let react_add = ChatContent::Reaction {
+            target: orig_id,
+            emoji: "👍".into(),
+            remove: false,
+        }
+        .encode()
+        .unwrap();
+        app.handle_mesh_event(MeshEvent::ChatMessageReceived {
+            msg_id: [2u8; 16],
+            sender_pub_key: app.our_pub_key,
+            sender_node_id: None,
+            channel: Channel::Broadcast,
+            plaintext: react_add.clone(),
+            timestamp_ms: 10_100,
+            author_sig: [0u8; 64],
+        });
+        app.handle_mesh_event(MeshEvent::ChatMessageReceived {
+            msg_id: [3u8; 16],
+            sender_pub_key: app.our_pub_key, // duplicate from same sender
+            sender_node_id: None,
+            channel: Channel::Broadcast,
+            plaintext: react_add.clone(),
+            timestamp_ms: 10_200,
+            author_sig: [0u8; 64],
+        });
+        app.handle_mesh_event(MeshEvent::ChatMessageReceived {
+            msg_id: [4u8; 16],
+            sender_pub_key: bob_pk,
+            sender_node_id: None,
+            channel: Channel::Broadcast,
+            plaintext: react_add,
+            timestamp_ms: 10_300,
+            author_sig: [0u8; 64],
+        });
+        assert_eq!(app.messages[0].reactions.len(), 1);
+        assert_eq!(app.messages[0].reactions[0].0, "👍");
+        assert_eq!(app.messages[0].reactions[0].1.len(), 2);
+
+        // /react on already-reacted message emits remove=true
+        app.pending_actions.clear();
+        app.input.set("/react 1234 👍");
+        app.submit_input();
+        assert_eq!(
+            app.pending_actions,
+            vec![Action::SendContent {
+                channel: Channel::Broadcast,
+                content: ChatContent::Reaction {
+                    target: orig_id,
+                    emoji: "👍".into(),
+                    remove: true,
+                },
+                dm_target_nick: None,
+            }]
+        );
+
+        // NEGATIVE TEST: Mallory's forged Edit and Delete MUST be ignored!
+        let forged_edit = ChatContent::Edit {
+            target: orig_id,
+            new_body: "HACKED".into(),
+        }
+        .encode()
+        .unwrap();
+        app.handle_mesh_event(MeshEvent::ChatMessageReceived {
+            msg_id: [5u8; 16],
+            sender_pub_key: mallory_pk,
+            sender_node_id: None,
+            channel: Channel::Broadcast,
+            plaintext: forged_edit,
+            timestamp_ms: 10_400,
+            author_sig: [0u8; 64],
+        });
+        assert_eq!(app.messages[0].text, "hello world");
+        assert!(!app.messages[0].edited);
+
+        let forged_delete = ChatContent::Delete { target: orig_id }.encode().unwrap();
+        app.handle_mesh_event(MeshEvent::ChatMessageReceived {
+            msg_id: [6u8; 16],
+            sender_pub_key: mallory_pk,
+            sender_node_id: None,
+            channel: Channel::Broadcast,
+            plaintext: forged_delete,
+            timestamp_ms: 10_500,
+            author_sig: [0u8; 64],
+        });
+        assert_eq!(app.messages[0].text, "hello world");
+        assert!(!app.messages[0].deleted);
+
+        // Legitimate Edit from Bob succeeds
+        let real_edit = ChatContent::Edit {
+            target: orig_id,
+            new_body: "hello edited".into(),
+        }
+        .encode()
+        .unwrap();
+        app.handle_mesh_event(MeshEvent::ChatMessageReceived {
+            msg_id: [7u8; 16],
+            sender_pub_key: bob_pk,
+            sender_node_id: None,
+            channel: Channel::Broadcast,
+            plaintext: real_edit,
+            timestamp_ms: 10_600,
+            author_sig: [0u8; 64],
+        });
+        assert_eq!(app.messages[0].text, "hello edited");
+        assert!(app.messages[0].edited);
+
+        // Legitimate Delete from Bob tombstones message
+        let real_delete = ChatContent::Delete { target: orig_id }.encode().unwrap();
+        app.handle_mesh_event(MeshEvent::ChatMessageReceived {
+            msg_id: [8u8; 16],
+            sender_pub_key: bob_pk,
+            sender_node_id: None,
+            channel: Channel::Broadcast,
+            plaintext: real_delete,
+            timestamp_ms: 10_700,
+            author_sig: [0u8; 64],
+        });
+        assert_eq!(app.messages[0].text, "[deleted]");
+        assert!(app.messages[0].deleted);
+        assert!(app.messages[0].reactions.is_empty());
+    }
+
+    #[test]
+    fn dm_delivery_ack_typing_expiry_mentions_search_and_verify_persistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "mesh-tui-verify-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = App::with_options(dir.clone(), LaunchOptions::default());
+        app.persist_history = true;
+        app.our_nick = "alice".into();
+        app.our_pub_key = [0x11; 32];
+        let bob_id = NodeId::random();
+        app.members = vec![MemberInfo {
+            node_id: bob_id,
+            pub_key: *bob_id.as_bytes(),
+            nick: Some("bob".into()),
+            status: Some("coding".into()),
+        }];
+
+        // DM delivery ACK upgrades delivered=false -> true
+        let dm_id = [0x55; 16];
+        app.push_own_msg(
+            dm_id,
+            "ping",
+            true,
+            None,
+            Some(*bob_id.as_bytes()),
+            Some("bob".into()),
+            1000,
+            None,
+            None,
+        );
+        assert!(!app.messages[0].delivered);
+        app.handle_mesh_event(MeshEvent::MessageDelivered {
+            peer: bob_id,
+            msg_id: dm_id,
+        });
+        assert!(app.messages[0].delivered);
+
+        // Typing indicator displays and expires after 5s
+        app.handle_mesh_event(MeshEvent::PeerTyping {
+            peer: bob_id,
+            channel: Channel::Broadcast,
+        });
+        assert_eq!(app.active_typing_nicks(), vec!["bob".to_string()]);
+        app.typing_peers.insert(
+            (ActivePane::General, bob_id),
+            Instant::now() - Duration::from_secs(6),
+        );
+        app.on_tick();
+        assert!(app.active_typing_nicks().is_empty());
+
+        // @mention boundary checks
+        assert!(contains_mention("hey @Alice!", "alice"));
+        assert!(contains_mention("@alice", "alice"));
+        assert!(!contains_mention("email bob@alice.com", "alice"));
+        assert!(!contains_mention("hi @alice2", "alice"));
+
+        // /search filters and Enter jumps to DM pane
+        app.input.set("/search ping");
+        app.submit_input();
+        assert_eq!(app.popup, Some(Popup::Search));
+        assert_eq!(app.search_matches().len(), 1);
+        app.handle_popup_key(key(KeyCode::Enter));
+        assert_eq!(app.popup, None);
+        assert_eq!(app.active_pane(), &ActivePane::Direct(bob_id));
+        assert_eq!(app.highlighted_msg_id, Some(dm_id));
+
+        // /verify opens Popup::Verify, 'v' toggles and persists verified_peers in config.toml
+        app.input.set("/verify bob");
+        app.submit_input();
+        assert!(matches!(app.popup, Some(Popup::Verify { verified: false, .. })));
+        app.handle_popup_key(key(KeyCode::Char('v')));
+        assert!(matches!(app.popup, Some(Popup::Verify { verified: true, .. })));
+        assert!(app.is_peer_verified(bob_id.as_bytes()));
+        let saved = config::load_config_in(&dir).unwrap().unwrap();
+        assert_eq!(saved.verified_peers, vec![crypto::to_hex(bob_id.as_bytes())]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

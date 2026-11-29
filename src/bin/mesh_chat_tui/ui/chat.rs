@@ -1,4 +1,5 @@
-use mesh_node::LinkPathKind;
+use chrono::{Local, NaiveDate, TimeZone};
+use mesh_node::{crypto, LinkPathKind};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Clear, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation, Wrap};
 
@@ -7,34 +8,119 @@ use crate::app::{sanitize_text, App, ChatMsg, RelayHealth};
 use super::theme;
 
 pub fn render(frame: &mut Frame, app: &App) {
-    let has_banner = app.rejection_banner.is_some();
-    let (main_area, banner_area, status_bar) = if has_banner {
-        let [main, banner, status] = Layout::vertical([
-            Constraint::Min(0),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .areas(frame.area());
-        (main, Some(banner), status)
-    } else {
-        let [main, status] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
-        (main, None, status)
-    };
+    app.last_frame_width.set(frame.area().width);
 
-    let [chat_area, sidebar] =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(22)]).areas(main_area);
+    let has_starting = app.node_starting;
+    let has_banner = app.rejection_banner.is_some();
+
+    let mut constraints = vec![Constraint::Length(1)]; // tab bar
+    if has_starting {
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Min(0)); // main area
+    if has_banner {
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Length(1)); // status bar
+
+    let chunks = Layout::vertical(constraints).split(frame.area());
+    let mut idx = 0;
+    let tab_area = chunks[idx];
+    idx += 1;
+    let starting_area = if has_starting {
+        let a = chunks[idx];
+        idx += 1;
+        Some(a)
+    } else {
+        None
+    };
+    let main_area = chunks[idx];
+    idx += 1;
+    let banner_area = if has_banner {
+        let a = chunks[idx];
+        idx += 1;
+        Some(a)
+    } else {
+        None
+    };
+    let status_bar = chunks[idx];
+
+    render_tab_bar(frame, app, tab_area);
+    if let Some(area) = starting_area {
+        render_starting_banner(frame, area);
+    }
+
+    let show_sidebar = app.is_sidebar_shown(frame.area().width);
+    let (chat_area, sidebar_area) = if show_sidebar {
+        let [chat, side] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(22)]).areas(main_area);
+        (chat, Some(side))
+    } else {
+        (main_area, None)
+    };
 
     let [messages_area, input_area] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).areas(chat_area);
 
     render_messages(frame, app, messages_area);
     render_input(frame, app, input_area);
-    render_sidebar(frame, app, sidebar);
+    if let Some(side) = sidebar_area {
+        render_sidebar(frame, app, side);
+    }
     if let (Some(banner_rect), Some(ref msg)) = (banner_area, &app.rejection_banner) {
         render_rejection_banner(frame, msg, banner_rect);
     }
     render_status(frame, app, status_bar);
+}
+
+fn render_tab_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let mut spans = vec![Span::raw(" ")];
+    let max_w = area.width as usize;
+    let mut used = 1usize;
+
+    for (i, pane) in app.panes.iter().enumerate() {
+        let is_active = i == app.active_pane_idx;
+        let label = app.pane_label(pane);
+        let unread = app.unread_counts.get(pane).copied().unwrap_or(0);
+        let tab_text = if unread > 0 {
+            format!("[{} {label} ({unread})]", i + 1)
+        } else {
+            format!("[{} {label}]", i + 1)
+        };
+        let tw = Span::raw(&tab_text).width() + 1;
+        if used + tw > max_w && i > 0 {
+            if used + 2 <= max_w {
+                spans.push(Span::styled("…", theme::dim()));
+            }
+            break;
+        }
+        let style = if is_active {
+            Style::new().fg(theme::BG).bg(theme::ACCENT).bold()
+        } else if unread > 0 {
+            Style::new().fg(theme::ACCENT).bold()
+        } else {
+            theme::dim()
+        };
+        spans.push(Span::styled(tab_text, style));
+        spans.push(Span::raw(" "));
+        used += tw;
+    }
+
+    let paragraph = Paragraph::new(Line::from(spans))
+        .style(Style::new().bg(Color::from_u32(0x001e293b)));
+    frame.render_widget(paragraph, area);
+}
+
+fn render_starting_banner(frame: &mut Frame, area: Rect) {
+    let line = Line::from(vec![
+        Span::styled(" ◌ ", Style::new().fg(theme::SYSTEM_MSG).bold()),
+        Span::styled(
+            "Starting mesh node… (Ctrl+C to cancel)",
+            Style::new().fg(theme::SYSTEM_MSG).bold(),
+        ),
+    ]);
+    let paragraph = Paragraph::new(line).style(Style::new().bg(Color::from_u32(0x001e293b)));
+    frame.render_widget(paragraph, area);
 }
 
 fn render_rejection_banner(frame: &mut Frame, msg: &str, area: Rect) {
@@ -54,23 +140,48 @@ fn render_rejection_banner(frame: &mut Frame, msg: &str, area: Rect) {
 }
 
 /// Compute the wrapped visual row count for a single message at `inner_width`.
-pub fn msg_wrapped_rows(msg: &ChatMsg, inner_width: u16) -> usize {
+pub fn msg_wrapped_rows(app: &App, msg: &ChatMsg, inner_width: u16) -> usize {
     if inner_width == 0 {
         return 1;
     }
-    super::wrapped_line_count(&[msg_to_line(msg)], inner_width).max(1)
+    let lines = msg_to_lines(app, msg);
+    super::wrapped_line_count(&lines, inner_width).max(1)
 }
 
 fn render_messages(frame: &mut Frame, app: &App, area: Rect) {
+    let title = format!(" {} ", app.pane_label(app.active_pane()));
     let block = Block::bordered()
-        .title(" mesh-chat ")
+        .title(title)
         .title_alignment(Alignment::Center)
         .border_style(theme::border_style());
 
     let inner = block.inner(area);
     let visible_height = inner.height as usize;
 
-    let lines: Vec<Line> = app.messages.iter().map(msg_to_line).collect();
+    let active = app.active_pane();
+    let mut lines: Vec<Line> = Vec::new();
+    let mut last_date: Option<NaiveDate> = None;
+
+    for msg in &app.messages {
+        if &app.msg_pane(msg) != active {
+            continue;
+        }
+        let (msg_date, _) = format_local_time(msg.timestamp_ms);
+        if let Some(d) = msg_date {
+            if let Some(prev) = last_date {
+                if prev != d {
+                    let divider = format!("── {} ──", d.format("%Y-%m-%d"));
+                    lines.push(
+                        Line::from(Span::styled(divider, theme::dim()))
+                            .alignment(Alignment::Center),
+                    );
+                }
+            }
+            last_date = Some(d);
+        }
+        lines.extend(msg_to_lines(app, msg));
+    }
+
     let total_rows = super::wrapped_line_count(&lines, inner.width);
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
 
@@ -125,7 +236,16 @@ fn render_messages(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_input(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().border_style(theme::border_style());
+    let typing = app.active_typing_nicks();
+    let mut block = Block::bordered().border_style(theme::border_style());
+    if !typing.is_empty() {
+        let hint = if typing.len() == 1 {
+            format!(" {} is typing… ", typing[0])
+        } else {
+            format!(" {} are typing… ", typing.join(", "))
+        };
+        block = block.title(Span::styled(hint, Style::new().fg(theme::ACCENT).italic()));
+    }
     let inner = block.inner(area);
 
     // Reserve 2 cols for "> "
@@ -151,10 +271,16 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         .title(title)
         .border_style(theme::border_style());
 
-    let mut items = vec![ListItem::new(Line::from(vec![
+    let mut self_spans = vec![
         Span::styled("* ", Style::new().fg(theme::SELF_MSG)),
         Span::styled(&app.our_nick, Style::new().fg(theme::SELF_MSG)),
-    ]))];
+    ];
+    if let Some(ref st) = app.our_status {
+        if !st.is_empty() {
+            self_spans.push(Span::styled(format!(" ({st})"), theme::dim()));
+        }
+    }
+    let mut items = vec![ListItem::new(Line::from(self_spans))];
 
     for m in &app.members {
         let nick = m
@@ -171,10 +297,20 @@ fn render_sidebar(frame: &mut Frame, app: &App, area: Rect) {
             },
             None => ("○ ", theme::dim()),
         };
-        items.push(ListItem::new(Line::from(vec![
+        let mut spans = vec![
             Span::styled(dot, dot_style),
             Span::styled(nick, Style::new().fg(color)),
-        ])));
+        ];
+        if app.is_peer_verified(&m.pub_key) {
+            spans.push(Span::styled(" ✓", Style::new().fg(theme::SELF_MSG).bold()));
+        }
+        if let Some(ref st) = m.status {
+            let clean = sanitize_text(st);
+            if !clean.is_empty() {
+                spans.push(Span::styled(format!(" {clean}"), theme::dim()));
+            }
+        }
+        items.push(ListItem::new(Line::from(spans)));
     }
 
     let list = List::new(items).block(block);
@@ -253,41 +389,57 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(paragraph, area);
 }
 
-fn msg_to_line(msg: &ChatMsg) -> Line<'_> {
-    let time = format_time(msg.timestamp_ms);
-    let mut spans = vec![Span::styled(
+fn msg_to_lines<'a>(app: &'a App, msg: &'a ChatMsg) -> Vec<Line<'a>> {
+    let mut out = Vec::new();
+    let (_, time) = format_local_time(msg.timestamp_ms);
+    let is_highlighted = app.highlighted_msg_id == Some(msg.msg_id);
+
+    // Optional reply quote line
+    if let Some(reply_id) = msg.reply_to {
+        if !msg.deleted {
+            let quote = match app.messages.iter().find(|m| m.msg_id == reply_id) {
+                Some(target) => {
+                    let snippet: String = target.text.chars().take(60).collect();
+                    let ellipsis = if target.text.chars().count() > 60 { "…" } else { "" };
+                    format!("  ↳ {}: {snippet}{ellipsis}", target.sender_nick)
+                }
+                None => format!("  ↳ [#{}]", crypto::to_hex(&reply_id[..2])),
+            };
+            out.push(Line::from(Span::styled(quote, theme::dim())));
+        }
+    }
+
+    let mut spans = Vec::new();
+    if is_highlighted {
+        spans.push(Span::styled("► ", Style::new().fg(theme::ACCENT).bold()));
+    }
+    spans.push(Span::styled(
         format!("[{time}] "),
         Style::new().fg(theme::TIMESTAMP),
-    )];
+    ));
 
     if msg.is_system {
         spans.push(Span::styled(
             &msg.text,
             Style::new().fg(theme::SYSTEM_MSG).italic(),
         ));
-    } else if msg.is_dm {
-        let dm_tag = match &msg.dm_target_nick {
-            Some(target) => format!("[DM -> {target}] "),
-            None => "[DM] ".to_string(),
-        };
-        spans.push(Span::styled(dm_tag, Style::new().fg(theme::DM_COLOR).bold()));
-        let color = if msg.is_self {
-            theme::SELF_MSG
-        } else {
-            theme::nick_color(&msg.sender_pub_key)
-        };
-        spans.push(Span::styled(
-            format!("{}: ", msg.sender_nick),
-            Style::new().fg(color).bold(),
-        ));
-        spans.push(Span::styled(&msg.text, Style::new().fg(theme::FG).italic()));
     } else {
-        if let Some(ref room) = msg.room {
+        let short_id = crypto::to_hex(&msg.msg_id[..2]);
+        spans.push(Span::styled(format!("#{short_id} "), theme::dim()));
+
+        if msg.is_dm {
+            let dm_tag = match &msg.dm_target_nick {
+                Some(target) => format!("[DM -> {target}] "),
+                None => "[DM] ".to_string(),
+            };
+            spans.push(Span::styled(dm_tag, Style::new().fg(theme::DM_COLOR).bold()));
+        } else if let Some(ref room) = msg.room {
             spans.push(Span::styled(
                 format!("[#{room}] "),
                 Style::new().fg(theme::ACCENT).bold(),
             ));
         }
+
         let color = if msg.is_self {
             theme::SELF_MSG
         } else {
@@ -297,17 +449,103 @@ fn msg_to_line(msg: &ChatMsg) -> Line<'_> {
             format!("{}: ", msg.sender_nick),
             Style::new().fg(color).bold(),
         ));
-        spans.push(Span::raw(&msg.text));
+
+        if msg.deleted {
+            spans.push(Span::styled("[deleted]", theme::dim().italic()));
+        } else {
+            let body_style = if msg.is_dm {
+                Style::new().fg(theme::FG).italic()
+            } else {
+                Style::new().fg(theme::FG)
+            };
+            spans.extend(mention_spans(&msg.text, &app.our_nick, body_style));
+            if msg.edited {
+                spans.push(Span::styled(" (edited)", theme::dim().italic()));
+            }
+        }
+
+        if msg.is_self && msg.is_dm {
+            if msg.delivered {
+                spans.push(Span::styled(" ✓✓", Style::new().fg(theme::SELF_MSG).bold()));
+            } else {
+                spans.push(Span::styled(" ✓", theme::dim()));
+            }
+        }
     }
 
-    Line::from(spans)
+    out.push(Line::from(spans));
+
+    // Optional reactions line
+    if !msg.reactions.is_empty() && !msg.deleted {
+        let mut r_spans = vec![Span::raw("  ")];
+        for (emoji, senders) in &msg.reactions {
+            r_spans.push(Span::styled(
+                format!("[{emoji} {}] ", senders.len()),
+                Style::new().fg(theme::ACCENT),
+            ));
+        }
+        out.push(Line::from(r_spans));
+    }
+
+    out
 }
 
-fn format_time(timestamp_ms: u64) -> String {
+fn mention_spans<'a>(text: &'a str, our_nick: &str, base_style: Style) -> Vec<Span<'a>> {
+    let nick = our_nick.trim();
+    if nick.is_empty() {
+        return vec![Span::styled(text, base_style)];
+    }
+    let lower_text = text.to_lowercase();
+    let needle = format!("@{}", nick.to_lowercase());
+    // Fast path when byte lengths differ due to unicode case-folding
+    if lower_text.len() != text.len() {
+        return vec![Span::styled(text, base_style)];
+    }
+
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+    while let Some(rel) = lower_text[search_from..].find(&needle) {
+        let abs = search_from + rel;
+        let end = abs + needle.len();
+        let before_ok = abs == 0
+            || !lower_text[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let after_ok = end == lower_text.len()
+            || !lower_text[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        if before_ok && after_ok {
+            if abs > cursor {
+                spans.push(Span::styled(&text[cursor..abs], base_style));
+            }
+            spans.push(Span::styled(
+                &text[abs..end],
+                Style::new().fg(theme::ACCENT).bold(),
+            ));
+            cursor = end;
+            search_from = end;
+        } else {
+            search_from = abs + 1;
+        }
+    }
+    if cursor < text.len() || spans.is_empty() {
+        spans.push(Span::styled(&text[cursor..], base_style));
+    }
+    spans
+}
+
+pub fn format_local_time(timestamp_ms: u64) -> (Option<NaiveDate>, String) {
+    if let Some(dt) = Local.timestamp_millis_opt(timestamp_ms as i64).single() {
+        return (Some(dt.date_naive()), dt.format("%H:%M").to_string());
+    }
     let secs = (timestamp_ms / 1000) % 86400;
     let h = secs / 3600;
     let m = (secs % 3600) / 60;
-    format!("{h:02}:{m:02}")
+    (None, format!("{h:02}:{m:02}"))
 }
 
 #[cfg(test)]
@@ -403,6 +641,11 @@ mod tests {
                 text: format!("msg {i}: {}", "longword ".repeat(15)),
                 timestamp_ms: 1000 * i as u64,
                 author_sig: None,
+                reply_to: None,
+                reactions: Vec::new(),
+                edited: false,
+                deleted: false,
+                delivered: false,
             });
         }
         app.messages.push(ChatMsg {
@@ -418,6 +661,11 @@ mod tests {
             text: "NEWEST_TAIL_MARKER".into(),
             timestamp_ms: 9000,
             author_sig: None,
+            reply_to: None,
+            reactions: Vec::new(),
+            edited: false,
+            deleted: false,
+            delivered: false,
         });
 
         let text = screen_with_size(&app, 60, 14);
@@ -585,5 +833,126 @@ mod tests {
         ));
         assert_eq!(app.popup, Some(Popup::Diag));
         assert!(app.pending_actions.contains(&Action::RefreshDiagnostics));
+    }
+
+    #[test]
+    fn tab_bar_rich_messages_typing_verify_date_dividers_and_responsive_sidebar() {
+        use crate::app::ActivePane;
+        use mesh_node::membership::actor::MemberInfo;
+        use std::time::Instant;
+
+        let mut app = App::new();
+        app.our_nick = "alice".into();
+        app.our_pub_key = [0x11; 32];
+        app.node_starting = true;
+        let bob_id = mesh_node::NodeId::random();
+        app.members = vec![MemberInfo {
+            node_id: bob_id,
+            pub_key: *bob_id.as_bytes(),
+            nick: Some("bob".into()),
+            status: Some("in-call".into()),
+        }];
+        app.config
+            .verified_peers
+            .push(crypto::to_hex(bob_id.as_bytes()));
+        app.ensure_pane(ActivePane::Room("ops".into()));
+        app.unread_counts.insert(ActivePane::Room("ops".into()), 3);
+
+        // Two messages on different days (2 days apart) + reply + reaction + mention + edited
+        let day1_ms: u64 = 1_700_000_000_000;
+        let day2_ms: u64 = day1_ms + 2 * 86_400_000;
+        let msg1_id = [0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        app.messages.push(ChatMsg {
+            msg_id: msg1_id,
+            sender_nick: "bob".into(),
+            sender_pub_key: *bob_id.as_bytes(),
+            is_self: false,
+            is_dm: false,
+            room: None,
+            dm_peer_id: None,
+            dm_target_nick: None,
+            is_system: false,
+            text: "hey @alice check this".into(),
+            timestamp_ms: day1_ms,
+            author_sig: None,
+            reply_to: None,
+            reactions: vec![("👍".into(), vec![[1u8; 32], [2u8; 32]])],
+            edited: true,
+            deleted: false,
+            delivered: false,
+        });
+        app.messages.push(ChatMsg {
+            msg_id: [0xef, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            sender_nick: "alice".into(),
+            sender_pub_key: app.our_pub_key,
+            is_self: true,
+            is_dm: false,
+            room: None,
+            dm_peer_id: None,
+            dm_target_nick: None,
+            is_system: false,
+            text: "got it!".into(),
+            timestamp_ms: day2_ms,
+            author_sig: None,
+            reply_to: Some(msg1_id),
+            reactions: Vec::new(),
+            edited: false,
+            deleted: false,
+            delivered: false,
+        });
+        app.typing_peers
+            .insert((ActivePane::General, bob_id), Instant::now());
+
+        // Wide frame: shows tab bar, starting banner, date divider, reply, reactions, edited, typing, verified sidebar
+        let wide = screen_with_size(&app, 100, 24);
+        assert!(wide.contains("[1 #general]"), "{wide}");
+        assert!(wide.contains("[2 #ops (3)]"), "{wide}");
+        assert!(wide.contains("Starting mesh node"), "{wide}");
+        assert!(wide.contains("── 2023-11-"), "{wide}");
+        assert!(wide.contains("#abcd"), "{wide}");
+        assert!(wide.contains("(edited)"), "{wide}");
+        assert!(wide.contains("[👍") && wide.contains("2]"), "{wide}");
+        assert!(wide.contains("↳ bob: hey @alice"), "{wide}");
+        assert!(wide.contains("bob is typing…"), "{wide}");
+        assert!(wide.contains("Members (2)"), "{wide}");
+        assert!(wide.contains("✓"), "{wide}");
+
+        // Narrow frame (<70 cols): sidebar auto-hides!
+        let narrow = screen_with_size(&app, 60, 24);
+        assert!(!narrow.contains("Members (2)"), "sidebar must auto-hide on narrow frames:\n{narrow}");
+
+        // DM delivery checkmark ✓ -> ✓✓ rendering
+        let dm_id = [0x99; 16];
+        app.messages.push(ChatMsg {
+            msg_id: dm_id,
+            sender_nick: "alice".into(),
+            sender_pub_key: app.our_pub_key,
+            is_self: true,
+            is_dm: true,
+            room: None,
+            dm_peer_id: Some(*bob_id.as_bytes()),
+            dm_target_nick: Some("bob".into()),
+            is_system: false,
+            text: "private ping".into(),
+            timestamp_ms: day2_ms + 1000,
+            author_sig: None,
+            reply_to: None,
+            reactions: Vec::new(),
+            edited: false,
+            deleted: false,
+            delivered: false,
+        });
+        app.switch_to_pane(ActivePane::Direct(bob_id));
+        let dm_sent = screen_with_size(&app, 100, 20);
+        assert!(dm_sent.contains("private ping ✓") && !dm_sent.contains("private ping ✓✓"), "{dm_sent}");
+        app.messages.last_mut().unwrap().delivered = true;
+        let dm_acked = screen_with_size(&app, 100, 20);
+        assert!(dm_acked.contains("private ping ✓✓"), "{dm_acked}");
+
+        // Popup::Members shows verified shield and Scuttlebutt status
+        app.popup = Some(Popup::Members);
+        let members_view = screen_with_size(&app, 100, 20);
+        assert!(members_view.contains("in-call"), "{members_view}");
+        assert!(members_view.contains("bob ✓"), "{members_view}");
     }
 }
