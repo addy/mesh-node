@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use crate::chat::message::Channel;
 use crate::identity::NodeId;
 use crate::protocol::messages::RejectReason;
@@ -77,5 +79,38 @@ pub enum MeshEvent {
     PeerTyping {
         peer: NodeId,
         channel: Channel,
+    },
+    /// A peer offered a file for E2EE transfer over `mesh-node/file/1`.
+    FileOfferReceived {
+        transfer_id: [u8; 16],
+        sender_pub_key: [u8; 32],
+        sender_node_id: Option<NodeId>,
+        channel: Channel,
+        filename: String,
+        size: u64,
+        sha256: [u8; 32],
+    },
+    /// Throttled progress update for an active inbound file transfer.
+    FileTransferProgress {
+        transfer_id: [u8; 16],
+        peer: NodeId,
+        filename: String,
+        bytes_done: u64,
+        total_bytes: u64,
+    },
+    /// An inbound file transfer completed and passed SHA-256 verification.
+    FileTransferCompleted {
+        transfer_id: [u8; 16],
+        peer: NodeId,
+        filename: String,
+        path: PathBuf,
+        bytes: u64,
+    },
+    /// An inbound file transfer failed (rejected, disconnected, tampered, or I/O error).
+    FileTransferFailed {
+        transfer_id: [u8; 16],
+        peer: NodeId,
+        filename: String,
+        reason: String,
     },
 }

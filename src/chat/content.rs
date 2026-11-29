@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 use crate::chat::message::MAX_PLAINTEXT_LEN;
@@ -9,6 +11,9 @@ pub const CONTENT_MAGIC_V1: u8 = 0x01;
 
 /// Maximum UTF-8 byte length of a reaction emoji string.
 pub const MAX_EMOJI_LEN: usize = 32;
+
+/// Maximum UTF-8 byte length of a file offer filename.
+pub const MAX_FILENAME_LEN: usize = 256;
 
 /// Maximum UTF-8 byte length of a structured text/edit body (leaving headroom
 /// for the magic prefix, enum discriminant, and bincode framing inside
@@ -37,6 +42,15 @@ pub enum ChatContent {
     },
     Delete {
         target: [u8; 16],
+    },
+    FileOffer {
+        transfer_id: [u8; 16],
+        filename: String,
+        size: u64,
+        sha256: [u8; 32],
+        /// Random 32-byte per-transfer ChaCha20-Poly1305 key, protected end-to-end
+        /// inside the Double Ratchet (DM) or Epoch Sender Keys (Broadcast/Room) ciphertext!
+        transfer_key: [u8; 32],
     },
 }
 
@@ -82,11 +96,14 @@ impl ChatContent {
         }
     }
 
-    /// Plain text preview for display/search, when this variant carries a text body.
-    pub fn display_text(&self) -> Option<&str> {
+    /// Plain text preview for display/search, when this variant carries a displayable summary.
+    pub fn display_text(&self) -> Option<Cow<'_, str>> {
         match self {
-            ChatContent::Text { body, .. } => Some(body.as_str()),
-            ChatContent::Edit { new_body, .. } => Some(new_body.as_str()),
+            ChatContent::Text { body, .. } => Some(Cow::Borrowed(body.as_str())),
+            ChatContent::Edit { new_body, .. } => Some(Cow::Borrowed(new_body.as_str())),
+            ChatContent::FileOffer { filename, size, .. } => {
+                Some(Cow::Owned(format!("[file offer: {filename} ({size} bytes)]")))
+            }
             ChatContent::Reaction { .. } | ChatContent::Delete { .. } => None,
         }
     }
@@ -118,6 +135,14 @@ impl ChatContent {
                 }
             }
             ChatContent::Delete { .. } => {}
+            ChatContent::FileOffer { filename, .. } => {
+                if filename.is_empty() || filename.len() > MAX_FILENAME_LEN {
+                    return Err(MeshError::InvalidInput(format!(
+                        "file offer filename length {} must be 1..={MAX_FILENAME_LEN} bytes",
+                        filename.len()
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -155,6 +180,13 @@ mod tests {
                 new_body: "corrected text".into(),
             },
             ChatContent::Delete { target },
+            ChatContent::FileOffer {
+                transfer_id: target,
+                filename: "report-2026.pdf".into(),
+                size: 131_072,
+                sha256: [0xCDu8; 32],
+                transfer_key: [0xEFu8; 32],
+            },
         ];
 
         for case in cases {
@@ -212,6 +244,39 @@ mod tests {
             empty_emoji.encode(),
             Err(MeshError::InvalidInput(_))
         ));
+
+        let empty_filename = ChatContent::FileOffer {
+            transfer_id: target,
+            filename: String::new(),
+            size: 10,
+            sha256: [0u8; 32],
+            transfer_key: [1u8; 32],
+        };
+        assert!(matches!(
+            empty_filename.encode(),
+            Err(MeshError::InvalidInput(_))
+        ));
+
+        let long_filename = ChatContent::FileOffer {
+            transfer_id: target,
+            filename: "f".repeat(MAX_FILENAME_LEN + 1),
+            size: 10,
+            sha256: [0u8; 32],
+            transfer_key: [1u8; 32],
+        };
+        assert!(matches!(
+            long_filename.encode(),
+            Err(MeshError::InvalidInput(_))
+        ));
+
+        let max_filename = ChatContent::FileOffer {
+            transfer_id: target,
+            filename: "f".repeat(MAX_FILENAME_LEN),
+            size: 10,
+            sha256: [0u8; 32],
+            transfer_key: [1u8; 32],
+        };
+        assert!(max_filename.encode().is_ok());
     }
 
     #[test]
@@ -244,14 +309,15 @@ mod tests {
     }
 
     #[test]
-    fn display_text_returns_body_for_text_and_edit_only() {
+    fn display_text_returns_expected_summary() {
         let target = [0u8; 16];
         assert_eq!(
             ChatContent::Text {
                 body: "hi".into(),
                 reply_to: None,
             }
-            .display_text(),
+            .display_text()
+            .as_deref(),
             Some("hi")
         );
         assert_eq!(
@@ -259,8 +325,21 @@ mod tests {
                 target,
                 new_body: "updated".into(),
             }
-            .display_text(),
+            .display_text()
+            .as_deref(),
             Some("updated")
+        );
+        assert_eq!(
+            ChatContent::FileOffer {
+                transfer_id: target,
+                filename: "hello.txt".into(),
+                size: 42,
+                sha256: [0u8; 32],
+                transfer_key: [0u8; 32],
+            }
+            .display_text()
+            .as_deref(),
+            Some("[file offer: hello.txt (42 bytes)]")
         );
         assert_eq!(
             ChatContent::Reaction {

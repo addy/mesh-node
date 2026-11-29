@@ -44,6 +44,7 @@ fn test_config() -> MeshConfig {
         initial_nick: None,
         join_token: None,
         ephemeral_mode: false,
+        max_file_size_bytes: mesh_node::DEFAULT_MAX_FILE_SIZE,
     }
 }
 
@@ -2902,4 +2903,266 @@ async fn planned_dual_signed_key_rotation_admits_new_key_and_evicts_old_key() {
     bob_old_retry.shutdown().await.unwrap();
     bob_new.shutdown().await.unwrap();
     node_a.shutdown().await.unwrap();
+}
+
+/// End-to-end E2EE multi-chunk DM file transfer over `mesh-node/file/1`:
+/// Alice offers a ~200 KiB file via `Channel::Direct(bob)` -> Bob receives
+/// `FileOfferReceived` -> Bob calls `accept_file` -> receives `FileTransferProgress`
+/// and `FileTransferCompleted` -> saved file matches source bytes & SHA-256
+/// identically, and zero `.part` files remain!
+#[tokio::test]
+async fn e2ee_dm_file_transfer_multi_chunk_roundtrip() {
+    use mesh_node::chat::message::Channel;
+    use sha2::{Digest, Sha256};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "mesh_node_file_e2e_{}",
+        uuid::Uuid::new_v4()
+    ));
+    let src_dir = tmp.join("src");
+    let dest_dir = tmp.join("dest");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dest_dir).unwrap();
+
+    // ~200 KiB deterministic payload spanning 4 x 64 KiB chunks.
+    let src_bytes: Vec<u8> = (0..(200 * 1024 + 317))
+        .map(|i| ((i * 31 + 17) % 251) as u8)
+        .collect();
+    let expected_sha: [u8; 32] = Sha256::digest(&src_bytes).into();
+    let src_path = src_dir.join("archive.bin");
+    std::fs::write(&src_path, &src_bytes).unwrap();
+
+    let node_a = MeshNode::start(test_config()).await.unwrap();
+    sleep(Duration::from_millis(200)).await;
+
+    let node_b = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let mut events_b = node_b.subscribe();
+
+    // Wait for mutual membership discovery so Alice can resolve Bob's key & prekey.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        let a_has_b = node_a.members().await.iter().any(|m| m.node_id == node_b.id());
+        let b_has_a = node_b.members().await.iter().any(|m| m.node_id == node_a.id());
+        if a_has_b && b_has_a {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+
+    let offer_info = node_a
+        .offer_file(Channel::Direct(node_b.id()), &src_path)
+        .await
+        .expect("Alice must offer file cleanly");
+    assert_eq!(offer_info.filename, "archive.bin");
+    assert_eq!(offer_info.size, src_bytes.len() as u64);
+    assert_eq!(offer_info.sha256, expected_sha);
+
+    // Bob waits for FileOfferReceived.
+    let mut got_offer = None;
+    let wait_offer = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(ev) = events_b.recv().await {
+            if let MeshEvent::FileOfferReceived {
+                transfer_id,
+                filename,
+                size,
+                sha256,
+                sender_node_id,
+                ..
+            } = ev
+            {
+                if transfer_id == offer_info.transfer_id {
+                    got_offer = Some((filename, size, sha256, sender_node_id));
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(wait_offer.is_ok(), "timed out waiting for FileOfferReceived");
+    let (rec_name, rec_size, rec_sha, rec_sender) = got_offer.expect("must receive offer");
+    assert_eq!(rec_name, "archive.bin");
+    assert_eq!(rec_size, src_bytes.len() as u64);
+    assert_eq!(rec_sha, expected_sha);
+    assert_eq!(rec_sender, Some(node_a.id()));
+    assert_eq!(node_b.pending_file_offers().await.len(), 1);
+
+    // Bob accepts the file over secondary mesh-node/file/1 QUIC stream.
+    let saved_path = node_b
+        .accept_file(offer_info.transfer_id, &dest_dir)
+        .await
+        .expect("Bob must accept and decrypt multi-chunk file");
+
+    // Verify FileTransferProgress and FileTransferCompleted events fired.
+    let mut saw_progress = false;
+    let mut saw_completed = false;
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(ev) = events_b.recv().await {
+            match ev {
+                MeshEvent::FileTransferProgress {
+                    transfer_id,
+                    bytes_done,
+                    total_bytes,
+                    ..
+                } if transfer_id == offer_info.transfer_id => {
+                    saw_progress = true;
+                    assert!(bytes_done <= total_bytes);
+                }
+                MeshEvent::FileTransferCompleted {
+                    transfer_id,
+                    path,
+                    bytes,
+                    ..
+                } if transfer_id == offer_info.transfer_id => {
+                    saw_completed = true;
+                    assert_eq!(path, saved_path);
+                    assert_eq!(bytes, src_bytes.len() as u64);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(saw_progress, "must emit FileTransferProgress");
+    assert!(saw_completed, "must emit FileTransferCompleted");
+
+    // Verify saved file bytes & SHA-256 match identically and no .part file lingers.
+    let downloaded = std::fs::read(&saved_path).unwrap();
+    assert_eq!(downloaded.len(), src_bytes.len());
+    assert_eq!(downloaded, src_bytes);
+    let dl_sha: [u8; 32] = Sha256::digest(&downloaded).into();
+    assert_eq!(dl_sha, expected_sha);
+    assert!(node_b.pending_file_offers().await.is_empty());
+
+    let entries: Vec<String> = std::fs::read_dir(&dest_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["archive.bin".to_string()]);
+
+    node_b.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Authorization & size-cap security invariants:
+/// - In a 3-node mesh (A, B, C), A offers a DM file to B -> admitted third party C
+///   attempting to fetch A's `transfer_id` over `mesh-node/file/1` MUST be rejected!
+/// - Offering a file larger than `max_file_size_bytes` returns `Err(MeshError::InvalidInput(_))`.
+#[tokio::test]
+async fn file_transfer_authorization_and_size_cap_security() {
+    use mesh_node::chat::message::Channel;
+    use mesh_node::file_transfer::{
+        encode_stream_request, FileStreamRequest, STREAM_STATUS_REJECTED,
+    };
+    use mesh_node::MeshError;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "mesh_node_file_sec_{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let ok_file = tmp.join("secret.txt");
+    std::fs::write(&ok_file, b"for bob only").unwrap();
+    let oversized_file = tmp.join("too_big.bin");
+    std::fs::write(&oversized_file, vec![0xAAu8; 4096]).unwrap();
+
+    let node_a = MeshNode::start(MeshConfig {
+        max_file_size_bytes: 1024,
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    sleep(Duration::from_millis(200)).await;
+
+    // Seed both B and C directly to A so both are admitted peers on A.
+    let node_b = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let node_c = MeshNode::start(MeshConfig {
+        seed_peers: vec![seed_to(&node_a)],
+        ..test_config()
+    })
+    .await
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        let members_a = node_a.members().await;
+        let has_b = members_a.iter().any(|m| m.node_id == node_b.id());
+        let has_c = members_a.iter().any(|m| m.node_id == node_c.id());
+        let conns_a = node_a.connections().await;
+        if has_b && has_c && conns_a.contains(&node_b.id()) && conns_a.contains(&node_c.id()) {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+
+    // 1. Oversized file is rejected immediately with InvalidInput.
+    let oversize_err = node_a
+        .offer_file(Channel::Direct(node_b.id()), &oversized_file)
+        .await;
+    assert!(
+        matches!(oversize_err, Err(MeshError::InvalidInput(_))),
+        "expected InvalidInput for oversized file, got: {oversize_err:?}"
+    );
+
+    // 2. A offers DM file exclusively to B.
+    let offer = node_a
+        .offer_file(Channel::Direct(node_b.id()), &ok_file)
+        .await
+        .expect("offer within cap must succeed");
+
+    // 3. Admitted third party C tries to pull A's DM transfer_id over mesh-node/file/1 -> REJECTED!
+    let (conn, mut send, mut recv) = node_c
+        .open_file_stream(node_a.id())
+        .await
+        .expect("C is admitted on A so QUIC file stream opens");
+    let frame = encode_stream_request(&FileStreamRequest {
+        transfer_id: offer.transfer_id,
+    })
+    .unwrap();
+    send.write_all(&frame).await.unwrap();
+    let _ = send.finish();
+
+    let mut status = [0xFFu8; 1];
+    tokio::time::timeout(Duration::from_secs(3), recv.read_exact(&mut status))
+        .await
+        .expect("must receive rejection status promptly")
+        .expect("status read must succeed");
+    assert_eq!(
+        status[0], STREAM_STATUS_REJECTED,
+        "unauthorized third party C must be rejected for B's DM offer"
+    );
+    conn.close(iroh::endpoint::VarInt::from_u32(0), b"done");
+
+    // 4. B can still decline cleanly (removing from pending offers).
+    let wait_b = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < wait_b {
+        if node_b
+            .pending_file_offers()
+            .await
+            .iter()
+            .any(|o| o.transfer_id == offer.transfer_id)
+        {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(node_b.decline_file(offer.transfer_id).await);
+    assert!(node_b.pending_file_offers().await.is_empty());
+
+    node_c.shutdown().await.unwrap();
+    node_b.shutdown().await.unwrap();
+    node_a.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -8,6 +8,7 @@ use mesh_node::chat::content::{ChatContent, CONTENT_MAGIC_V1};
 use mesh_node::chat::message::{validate_room_name, Channel, DecryptedChatMessage};
 use mesh_node::crypto;
 use mesh_node::diag::{run_doctor, LinkPathKind, NodeDiagnostics};
+use mesh_node::file_transfer::{format_human_size, sanitize_filename};
 use mesh_node::membership::actor::MemberInfo;
 use mesh_node::netcfg::{
     apply_settings, check_ticket_relay_mismatch, describe_home_relay, load_or_create_identity,
@@ -154,6 +155,21 @@ enum JsonCommand {
     Diag,
     Verify {
         peer: String,
+    },
+    SendFile {
+        #[serde(default)]
+        to: Option<String>,
+        #[serde(default)]
+        room: Option<String>,
+        path: String,
+    },
+    AcceptFile {
+        transfer_id: String,
+        #[serde(default)]
+        dest_dir: Option<String>,
+    },
+    DeclineFile {
+        transfer_id: String,
     },
     Quit,
 }
@@ -365,6 +381,43 @@ fn resolve_knock_cli(knocks: &[mesh_node::KnockInfo], query: &str) -> Result<Nod
     }
 }
 
+fn resolve_transfer_id_cli(
+    offers: &[mesh_node::PendingFileOffer],
+    query: &str,
+) -> Result<[u8; 16], String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err("Specify a transfer ID prefix (e.g. first 8 hex chars)".into());
+    }
+    if trimmed.len() == 32 {
+        if let Some(bytes) = crypto::from_hex(trimmed) {
+            if let Ok(arr) = <[u8; 16]>::try_from(bytes.as_slice()) {
+                return Ok(arr);
+            }
+        }
+    }
+    if trimmed.len() < 4 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Transfer ID prefix must be at least 4 hex characters".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let matches: Vec<[u8; 16]> = offers
+        .iter()
+        .filter(|o| crypto::to_hex(&o.transfer_id).starts_with(&lower))
+        .map(|o| o.transfer_id)
+        .collect();
+    match matches.as_slice() {
+        [single] => Ok(*single),
+        [] => Err(format!("No pending file offer matching '{trimmed}'")),
+        _ => Err(format!(
+            "Ambiguous transfer ID prefix '{trimmed}' — specify more hex characters"
+        )),
+    }
+}
+
+fn default_download_dir() -> PathBuf {
+    dirs::download_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
 // ── JSON-Lines serialization helpers ────────────────────────────────────────
 
 fn emit_json(value: &Value) {
@@ -406,6 +459,19 @@ fn content_to_json(content: &ChatContent) -> Value {
         ChatContent::Delete { target } => json!({
             "type": "delete",
             "target": crypto::to_hex(target),
+        }),
+        ChatContent::FileOffer {
+            transfer_id,
+            filename,
+            size,
+            sha256,
+            ..
+        } => json!({
+            "type": "file_offer",
+            "transfer_id": crypto::to_hex(transfer_id),
+            "filename": sanitize_filename(filename),
+            "size": size,
+            "sha256": crypto::to_hex(sha256),
         }),
     }
 }
@@ -460,6 +526,76 @@ fn json_typing_event(peer: NodeId, channel: &Channel) -> Value {
         "event": "typing",
         "peer": peer.to_string(),
         "channel": channel_to_json(channel),
+    })
+}
+
+fn json_file_offer_event(
+    transfer_id: &[u8; 16],
+    sender_pub_key: &[u8; 32],
+    sender_node_id: Option<NodeId>,
+    channel: &Channel,
+    filename: &str,
+    size: u64,
+    sha256: &[u8; 32],
+) -> Value {
+    json!({
+        "event": "file_offer",
+        "transfer_id": crypto::to_hex(transfer_id),
+        "sender_pub_key": crypto::to_hex(sender_pub_key),
+        "sender_node_id": sender_node_id.map(|id| id.to_string()),
+        "channel": channel_to_json(channel),
+        "filename": filename,
+        "size": size,
+        "sha256": crypto::to_hex(sha256),
+    })
+}
+
+fn json_file_progress_event(
+    transfer_id: &[u8; 16],
+    peer: NodeId,
+    filename: &str,
+    bytes_done: u64,
+    total_bytes: u64,
+) -> Value {
+    json!({
+        "event": "file_progress",
+        "transfer_id": crypto::to_hex(transfer_id),
+        "peer": peer.to_string(),
+        "filename": filename,
+        "bytes_done": bytes_done,
+        "total_bytes": total_bytes,
+    })
+}
+
+fn json_file_complete_event(
+    transfer_id: &[u8; 16],
+    peer: NodeId,
+    filename: &str,
+    path: &std::path::Path,
+    bytes: u64,
+) -> Value {
+    json!({
+        "event": "file_complete",
+        "transfer_id": crypto::to_hex(transfer_id),
+        "peer": peer.to_string(),
+        "filename": filename,
+        "path": path.display().to_string(),
+        "bytes": bytes,
+    })
+}
+
+fn json_file_failed_event(
+    transfer_id: &[u8; 16],
+    peer: NodeId,
+    filename: &str,
+    reason: &str,
+) -> Value {
+    json!({
+        "event": "file_failed",
+        "transfer_id": crypto::to_hex(transfer_id),
+        "peer": peer.to_string(),
+        "filename": filename,
+        "reason": reason,
     })
 }
 
@@ -703,6 +839,19 @@ fn format_interactive_content(content: &ChatContent) -> String {
         ChatContent::Delete { target } => {
             format!("(deleted {})", &crypto::to_hex(target)[..8])
         }
+        ChatContent::FileOffer {
+            transfer_id,
+            filename,
+            size,
+            ..
+        } => {
+            let safe = sanitize_terminal_text(&sanitize_filename(filename));
+            let short = &crypto::to_hex(transfer_id)[..8];
+            format!(
+                "[file offer: {safe} ({}) — /accept {short}]",
+                format_human_size(*size)
+            )
+        }
     }
 }
 
@@ -869,6 +1018,10 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("Commands:");
         eprintln!("  /dm <nick|hex> <msg>                  - Direct message");
         eprintln!("  /room <name> <msg>                    - Send message to #room");
+        eprintln!("  /send <nick|hex|#room> <path>         - Offer E2EE file transfer");
+        eprintln!("  /accept <id_prefix> [dest_dir]        - Accept & download pending file");
+        eprintln!("  /decline <id_prefix>                  - Decline pending file offer");
+        eprintln!("  /transfers                            - List pending file offers");
         eprintln!("  /status [text]                        - Set or clear presence status");
         eprintln!("  /verify <nick|hex>                    - Show safety number & SAS emojis");
         eprintln!("  /invite-link [uses] [ttl] [--no-relay-token] - Mint one-step invite link");
@@ -1467,6 +1620,114 @@ async fn main() -> anyhow::Result<()> {
                             }
                         }
                     }
+                } else if let Some(rest) = line.strip_prefix("/send ") {
+                    let rest = rest.trim();
+                    let Some((target_arg, path_arg)) = rest.split_once(char::is_whitespace) else {
+                        eprintln!("Usage: /send <nick|hex|#room> <path>");
+                        continue;
+                    };
+                    let path_str = path_arg.trim().trim_matches('"');
+                    if path_str.is_empty() {
+                        eprintln!("Usage: /send <nick|hex|#room> <path>");
+                        continue;
+                    }
+                    let channel = if let Some(room) = target_arg.strip_prefix('#') {
+                        if !validate_room_name(room) {
+                            eprintln!("Invalid room name '{room}'.");
+                            continue;
+                        }
+                        Channel::Room(room.to_string())
+                    } else if target_arg.eq_ignore_ascii_case("broadcast")
+                        || target_arg.eq_ignore_ascii_case("all")
+                    {
+                        Channel::Broadcast
+                    } else {
+                        let members = node.members().await;
+                        match resolve_peer_pub_key(&members, target_arg) {
+                            Ok((peer_id, _, _)) => Channel::Direct(peer_id),
+                            Err(e) => {
+                                eprintln!("Cannot send file to '{target_arg}': {e}");
+                                continue;
+                            }
+                        }
+                    };
+                    match node.offer_file(channel, std::path::Path::new(path_str)).await {
+                        Ok(info) => eprintln!(
+                            "Offered file {} ({}) [id: {}]",
+                            sanitize_terminal_text(&info.filename),
+                            format_human_size(info.size),
+                            &crypto::to_hex(&info.transfer_id)[..8]
+                        ),
+                        Err(e) => eprintln!("Failed to offer file: {e}"),
+                    }
+                } else if line == "/send" {
+                    eprintln!("Usage: /send <nick|hex|#room> <path>");
+                } else if line == "/accept" || line.starts_with("/accept ") {
+                    let rest = line.strip_prefix("/accept").unwrap_or("").trim();
+                    let (id_arg, dest_arg) = match rest.split_once(char::is_whitespace) {
+                        Some((i, d)) => (i.trim(), Some(d.trim().trim_matches('"'))),
+                        None => (rest, None),
+                    };
+                    let offers = node.pending_file_offers().await;
+                    let resolved = if id_arg.is_empty() && offers.len() == 1 {
+                        Ok(offers[0].transfer_id)
+                    } else {
+                        resolve_transfer_id_cli(&offers, id_arg)
+                    };
+                    match resolved {
+                        Ok(transfer_id) => {
+                            let dest_dir = dest_arg
+                                .filter(|s| !s.is_empty())
+                                .map(PathBuf::from)
+                                .unwrap_or_else(default_download_dir);
+                            let short = &crypto::to_hex(&transfer_id)[..8];
+                            eprintln!(
+                                "Downloading [{short}] into {}...",
+                                sanitize_terminal_text(&dest_dir.display().to_string())
+                            );
+                            let _ = node.spawn_accept_file(transfer_id, dest_dir);
+                        }
+                        Err(e) => eprintln!("{e}"),
+                    }
+                } else if let Some(id_arg) = line.strip_prefix("/decline ") {
+                    let offers = node.pending_file_offers().await;
+                    match resolve_transfer_id_cli(&offers, id_arg) {
+                        Ok(transfer_id) => {
+                            if node.decline_file(transfer_id).await {
+                                eprintln!(
+                                    "Declined file offer [{}]",
+                                    &crypto::to_hex(&transfer_id)[..8]
+                                );
+                            } else {
+                                eprintln!("Offer not found.");
+                            }
+                        }
+                        Err(e) => eprintln!("{e}"),
+                    }
+                } else if line == "/decline" {
+                    eprintln!("Usage: /decline <id_prefix>");
+                } else if line == "/transfers" {
+                    let offers = node.pending_file_offers().await;
+                    if offers.is_empty() {
+                        eprintln!("No pending file offers.");
+                    } else {
+                        eprintln!("--- Pending file offers ({}) ---", offers.len());
+                        for o in &offers {
+                            let sender = nicks
+                                .get(&o.sender_node_id)
+                                .cloned()
+                                .unwrap_or_else(|| short_id(&o.sender_pub_key));
+                            eprintln!(
+                                "  [{}] {} ({}) from {} — /accept {}",
+                                &crypto::to_hex(&o.transfer_id)[..8],
+                                sanitize_terminal_text(&o.filename),
+                                format_human_size(o.size),
+                                sender,
+                                &crypto::to_hex(&o.transfer_id)[..8]
+                            );
+                        }
+                        eprintln!("---");
+                    }
                 } else if let Some(escaped) = line.strip_prefix("//") {
                     // Explicit escape to broadcast a literal message starting with '/'.
                     let literal = format!("/{escaped}");
@@ -1476,7 +1737,7 @@ async fn main() -> anyhow::Result<()> {
                 } else if line.starts_with('/') {
                     let cmd = line.split_whitespace().next().unwrap_or(&line);
                     eprintln!(
-                        "Unknown command: {cmd}. Use /members, /me, /dm, /room, /status, /verify, /diag, /invite-link, /invite, /approve, /deny, /knocks, /revoke, /seed, /reconnect, /quit (or prefix with // to send literally)."
+                        "Unknown command: {cmd}. Use /members, /me, /dm, /room, /send, /accept, /decline, /transfers, /status, /verify, /diag, /invite-link, /invite, /approve, /deny, /knocks, /revoke, /seed, /reconnect, /quit (or prefix with // to send literally)."
                     );
                 } else {
                     // Broadcast
@@ -1693,6 +1954,111 @@ async fn main() -> anyhow::Result<()> {
                         } else {
                             eprintln!(
                                 "Warning: seed {peer} dial failed: {}",
+                                sanitize_terminal_text(&reason)
+                            );
+                        }
+                    }
+                    Ok(MeshEvent::FileOfferReceived {
+                        transfer_id,
+                        sender_pub_key,
+                        sender_node_id,
+                        channel,
+                        filename,
+                        size,
+                        sha256,
+                    }) => {
+                        if json_mode {
+                            emit_json(&json_file_offer_event(
+                                &transfer_id,
+                                &sender_pub_key,
+                                sender_node_id,
+                                &channel,
+                                &filename,
+                                size,
+                                &sha256,
+                            ));
+                        } else {
+                            let sender = sender_node_id
+                                .and_then(|id| nicks.get(&id).cloned())
+                                .unwrap_or_else(|| short_id(&sender_pub_key));
+                            let short = &crypto::to_hex(&transfer_id)[..8];
+                            eprintln!(
+                                "* File offer from {sender}: {} ({}) — /accept {short} or /decline {short}",
+                                sanitize_terminal_text(&filename),
+                                format_human_size(size)
+                            );
+                        }
+                    }
+                    Ok(MeshEvent::FileTransferProgress {
+                        transfer_id,
+                        peer,
+                        filename,
+                        bytes_done,
+                        total_bytes,
+                    }) => {
+                        if json_mode {
+                            emit_json(&json_file_progress_event(
+                                &transfer_id,
+                                peer,
+                                &filename,
+                                bytes_done,
+                                total_bytes,
+                            ));
+                        } else {
+                            let pct = if total_bytes == 0 {
+                                100
+                            } else {
+                                (bytes_done.min(total_bytes) * 100) / total_bytes
+                            };
+                            eprintln!(
+                                "* Downloading {}: {pct}% ({}/{})",
+                                sanitize_terminal_text(&filename),
+                                format_human_size(bytes_done),
+                                format_human_size(total_bytes)
+                            );
+                        }
+                    }
+                    Ok(MeshEvent::FileTransferCompleted {
+                        transfer_id,
+                        peer,
+                        filename,
+                        path,
+                        bytes,
+                    }) => {
+                        if json_mode {
+                            emit_json(&json_file_complete_event(
+                                &transfer_id,
+                                peer,
+                                &filename,
+                                &path,
+                                bytes,
+                            ));
+                        } else {
+                            eprintln!(
+                                "* Saved {} ({}) -> {}",
+                                sanitize_terminal_text(&filename),
+                                format_human_size(bytes),
+                                sanitize_terminal_text(&path.display().to_string())
+                            );
+                        }
+                    }
+                    Ok(MeshEvent::FileTransferFailed {
+                        transfer_id,
+                        peer,
+                        filename,
+                        reason,
+                    }) => {
+                        if json_mode {
+                            emit_json(&json_file_failed_event(
+                                &transfer_id,
+                                peer,
+                                &filename,
+                                &reason,
+                            ));
+                        } else {
+                            eprintln!(
+                                "* File transfer failed ({}): {}",
+                                sanitize_terminal_text(&filename),
                                 sanitize_terminal_text(&reason)
                             );
                         }
@@ -1985,6 +2351,79 @@ async fn handle_json_command(
                 Err(e) => emit_json(&json_error_event("verify", &e)),
             }
         }
+        JsonCommand::SendFile { to, room, path } => {
+            let channel_res = if let Some(target) = to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let members = node.members().await;
+                resolve_peer_pub_key(&members, target).map(|(id, _, _)| Channel::Direct(id))
+            } else if let Some(r) = room
+                .as_deref()
+                .map(|s| s.trim().trim_start_matches('#'))
+                .filter(|s| !s.is_empty())
+            {
+                if validate_room_name(r) {
+                    Ok(Channel::Room(r.to_string()))
+                } else {
+                    Err(format!("invalid room name '{r}'"))
+                }
+            } else {
+                Ok(Channel::Broadcast)
+            };
+            match channel_res {
+                Ok(channel) => match node.offer_file(channel, std::path::Path::new(&path)).await {
+                    Ok(info) => emit_json(&json!({
+                        "event": "ok",
+                        "cmd": "send_file",
+                        "transfer_id": crypto::to_hex(&info.transfer_id),
+                        "msg_id": crypto::to_hex(&info.msg_id),
+                        "filename": info.filename,
+                        "size": info.size,
+                        "sha256": crypto::to_hex(&info.sha256),
+                    })),
+                    Err(e) => emit_json(&json_error_event("send_file", &e.to_string())),
+                },
+                Err(e) => emit_json(&json_error_event("send_file", &e)),
+            }
+        }
+        JsonCommand::AcceptFile {
+            transfer_id,
+            dest_dir,
+        } => {
+            let offers = node.pending_file_offers().await;
+            match resolve_transfer_id_cli(&offers, &transfer_id) {
+                Ok(id) => {
+                    let dest = dest_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(default_download_dir);
+                    let _ = node.spawn_accept_file(id, dest);
+                    emit_json(&json!({
+                        "event": "ok",
+                        "cmd": "accept_file",
+                        "transfer_id": crypto::to_hex(&id),
+                    }));
+                }
+                Err(e) => emit_json(&json_error_event("accept_file", &e)),
+            }
+        }
+        JsonCommand::DeclineFile { transfer_id } => {
+            let offers = node.pending_file_offers().await;
+            match resolve_transfer_id_cli(&offers, &transfer_id) {
+                Ok(id) => {
+                    if node.decline_file(id).await {
+                        emit_json(&json!({
+                            "event": "ok",
+                            "cmd": "decline_file",
+                            "transfer_id": crypto::to_hex(&id),
+                        }));
+                    } else {
+                        emit_json(&json_error_event("decline_file", "offer not found"));
+                    }
+                }
+                Err(e) => emit_json(&json_error_event("decline_file", &e)),
+            }
+        }
         JsonCommand::Quit => {
             emit_json(&json_ok_event("quit", None));
             return true;
@@ -2207,6 +2646,35 @@ mod tests {
                 r#"{"cmd":"verify","peer":"bob"}"#.into(),
                 JsonCommand::Verify { peer: "bob".into() },
             ),
+            (
+                r#"{"cmd":"send_file","to":"bob","path":"/tmp/a.txt"}"#.into(),
+                JsonCommand::SendFile {
+                    to: Some("bob".into()),
+                    room: None,
+                    path: "/tmp/a.txt".into(),
+                },
+            ),
+            (
+                r#"{"cmd":"send_file","room":"ops","path":"/tmp/b.log"}"#.into(),
+                JsonCommand::SendFile {
+                    to: None,
+                    room: Some("ops".into()),
+                    path: "/tmp/b.log".into(),
+                },
+            ),
+            (
+                format!(r#"{{"cmd":"accept_file","transfer_id":"{msg_hex}","dest_dir":"/tmp"}}"#),
+                JsonCommand::AcceptFile {
+                    transfer_id: msg_hex.into(),
+                    dest_dir: Some("/tmp".into()),
+                },
+            ),
+            (
+                format!(r#"{{"cmd":"decline_file","transfer_id":"{msg_hex}"}}"#),
+                JsonCommand::DeclineFile {
+                    transfer_id: msg_hex.into(),
+                },
+            ),
             (r#"{"cmd":"quit"}"#.into(), JsonCommand::Quit),
         ];
 
@@ -2283,6 +2751,24 @@ mod tests {
             json_diag_event(&diag),
             json_verify_event(&peer_pk, &our_pk),
             json_invite_link_event("mesh-invite://v1/test"),
+            json_file_offer_event(
+                &msg_id,
+                &peer_pk,
+                Some(peer),
+                &Channel::Direct(peer),
+                "photo.png",
+                12345,
+                &our_pk,
+            ),
+            json_file_progress_event(&msg_id, peer, "photo.png", 4096, 12345),
+            json_file_complete_event(
+                &msg_id,
+                peer,
+                "photo.png",
+                std::path::Path::new("/tmp/photo.png"),
+                12345,
+            ),
+            json_file_failed_event(&msg_id, peer, "photo.png", "hash mismatch"),
             json_ok_event("broadcast", Some(&msg_id)),
             json_error_event("dm", "unknown member"),
         ];

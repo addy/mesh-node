@@ -116,6 +116,8 @@ pub struct MeshConfig {
     /// Strict zero-retention forward secrecy mode: when `true`, `ChatActor`
     /// never stores decrypted messages in `ChatHistory` and refuses `SyncRequest`.
     pub ephemeral_mode: bool,
+    /// Maximum offered or accepted file size in bytes (default: 50 MiB).
+    pub max_file_size_bytes: u64,
 }
 
 impl std::fmt::Debug for MeshConfig {
@@ -153,6 +155,7 @@ impl std::fmt::Debug for MeshConfig {
             .field("initial_nick", &self.initial_nick)
             .field("join_token", &self.join_token.map(|_| "<redacted>"))
             .field("ephemeral_mode", &self.ephemeral_mode)
+            .field("max_file_size_bytes", &self.max_file_size_bytes)
             .finish()
     }
 }
@@ -195,6 +198,7 @@ impl Default for MeshConfig {
             initial_nick: None,
             join_token: None,
             ephemeral_mode: false,
+            max_file_size_bytes: crate::file_transfer::DEFAULT_MAX_FILE_SIZE,
         }
     }
 }

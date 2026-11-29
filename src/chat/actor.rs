@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
@@ -7,11 +8,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::chat::content::ChatContent;
 use crate::chat::history::{ChatHistory, DEFAULT_MAX_BYTES, DEFAULT_MAX_MESSAGES};
 use crate::chat::message::*;
 use crate::crypto::{self, Keypair};
 use crate::error::{MeshError, Result};
 use crate::event::MeshEvent;
+use crate::file_transfer::FileTransferManager;
 use crate::identity::{EndpointId, NodeId};
 use crate::membership::actor::MembershipQuery;
 use crate::plumtree::actor::PlumtreeCommand;
@@ -115,6 +118,7 @@ pub struct ChatActor {
     mut_event_rx: broadcast::Receiver<MeshEvent>,
     direct_msg_rx: mpsc::Receiver<(NodeId, Vec<u8>)>,
     ctrl_rx: Option<mpsc::Receiver<ChatControl>>,
+    file_manager: Option<Arc<FileTransferManager>>,
     ephemeral_mode: bool,
     prekey_counter: u32,
     prekeys: VecDeque<(u32, x25519_dalek::StaticSecret)>,
@@ -167,6 +171,7 @@ impl ChatActor {
             mut_event_rx,
             direct_msg_rx,
             ctrl_rx: None,
+            file_manager: None,
             ephemeral_mode: false,
             prekey_counter: 0,
             prekeys: VecDeque::new(),
@@ -201,6 +206,58 @@ impl ChatActor {
     pub fn with_ephemeral_mode(mut self, ephemeral: bool) -> Self {
         self.ephemeral_mode = ephemeral;
         self
+    }
+
+    /// Attach the shared [`FileTransferManager`] so incoming live `ChatContent::FileOffer`
+    /// payloads are automatically registered and emitted as [`MeshEvent::FileOfferReceived`].
+    pub fn with_file_manager(mut self, file_manager: Arc<FileTransferManager>) -> Self {
+        self.file_manager = Some(file_manager);
+        self
+    }
+
+    fn maybe_register_file_offer(
+        &self,
+        sender_pub_key: [u8; 32],
+        sender_node_id: Option<NodeId>,
+        channel: &Channel,
+        plaintext: &[u8],
+    ) {
+        let Some(ref fm) = self.file_manager else {
+            return;
+        };
+        if let ChatContent::FileOffer {
+            transfer_id,
+            filename,
+            size,
+            sha256,
+            transfer_key,
+        } = ChatContent::decode(plaintext)
+        {
+            let mut key = Zeroizing::new(transfer_key);
+            if let Some(peer) = sender_node_id {
+                if let Some(safe_name) = fm.register_inbound_offer(
+                    transfer_id,
+                    sender_pub_key,
+                    peer,
+                    channel.clone(),
+                    &filename,
+                    size,
+                    sha256,
+                    *key,
+                ) {
+                    let _ = self.event_tx.send(MeshEvent::FileOfferReceived {
+                        transfer_id,
+                        sender_pub_key,
+                        sender_node_id: Some(peer),
+                        channel: channel.clone(),
+                        filename: safe_name,
+                        size,
+                        sha256,
+                    });
+                }
+            }
+            key.zeroize();
+        }
     }
 
     /// Override the per-peer `SyncRequest` rate-limit cooldown (useful in tests).
@@ -1358,11 +1415,17 @@ impl ChatActor {
             msg_id: env.msg_id,
             sender_pub_key: env.sender_pub_key,
             sender_node_id: Some(transport_sender),
-            channel,
-            plaintext,
+            channel: channel.clone(),
+            plaintext: plaintext.clone(),
             timestamp_ms: env.timestamp_ms,
             author_sig: author_sig_arr,
         });
+        self.maybe_register_file_offer(
+            env.sender_pub_key,
+            Some(transport_sender),
+            &channel,
+            &plaintext,
+        );
 
         // Best-effort DM delivery ACK sent back point-to-point.
         if let Ok(ack_payload) =
@@ -1671,11 +1734,17 @@ impl ChatActor {
             msg_id: msg.msg_id,
             sender_pub_key: msg.sender_pub_key,
             sender_node_id,
-            channel: msg.channel,
-            plaintext,
+            channel: msg.channel.clone(),
+            plaintext: plaintext.clone(),
             timestamp_ms: msg.timestamp_ms,
             author_sig: author_sig_arr,
         });
+        self.maybe_register_file_offer(
+            msg.sender_pub_key,
+            sender_node_id,
+            &msg.channel,
+            &plaintext,
+        );
     }
 
     async fn maybe_request_sender_key(&mut self, sender_pk: [u8; 32], requested_epoch: u32) {
@@ -1900,10 +1969,16 @@ impl ChatActor {
             sender_pub_key: msg.sender_pub_key,
             sender_node_id,
             channel: msg.channel.clone(),
-            plaintext,
+            plaintext: plaintext.clone(),
             timestamp_ms: msg.timestamp_ms,
             author_sig: author_sig_arr,
         });
+        self.maybe_register_file_offer(
+            msg.sender_pub_key,
+            sender_node_id,
+            &msg.channel,
+            &plaintext,
+        );
 
         // Best-effort DM delivery ACK sent back point-to-point (never persisted in ChatHistory).
         if matches!(msg.channel, Channel::Direct(_)) {

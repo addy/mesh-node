@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -8,13 +9,15 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::chat::actor::{ChatActor, ChatCommand, ChatControl};
-use crate::chat::message::DecryptedChatMessage;
+use crate::chat::content::ChatContent;
+use crate::chat::message::{validate_room_name, Channel, DecryptedChatMessage};
 use crate::config::{AddressLookupMode, MeshConfig};
 use crate::crypto::Keypair;
 use crate::diag::{NodeDiagnostics, PeerLinkDiag, RelayDiag};
 use crate::discovery::actor::{DiscoveryActor, DiscoveryCommand, SeedDiag};
 use crate::error::{MeshError, Result};
 use crate::event::MeshEvent;
+use crate::file_transfer::{hash_local_file, FileOfferInfo, FileTransferManager, PendingFileOffer};
 use crate::identity::{NodeId, NodeInfo};
 use crate::invitation::{self, KeyRotation, Role};
 use crate::membership::actor::{MembershipActor, MembershipQuery};
@@ -41,6 +44,7 @@ pub struct MeshNode {
     mdns_enabled: bool,
     min_degree: usize,
     tcp: Arc<IrohTransport>,
+    file_manager: Arc<FileTransferManager>,
     event_tx: broadcast::Sender<MeshEvent>,
     topology_cmd_tx: mpsc::Sender<TopologyCommand>,
     plumtree_cmd_tx: mpsc::Sender<PlumtreeCommand>,
@@ -88,10 +92,27 @@ impl MeshNode {
         let (incoming_tx, incoming_rx) = mpsc::channel(256);
         let (event_tx, _) = broadcast::channel(256);
         let (disconnect_tx, disconnect_rx) = mpsc::channel(64);
+        let (membership_query_tx, membership_query_rx) = mpsc::channel(32);
+        let shutdown = CancellationToken::new();
+
+        // ── E2EE P2P file transfer manager (holds NO Endpoint ref) ───
+        let file_manager = Arc::new(FileTransferManager::new(
+            config.max_file_size_bytes,
+            event_tx.clone(),
+            Some(membership_query_tx.clone()),
+            shutdown.clone(),
+        ));
 
         // ── iroh transport (endpoint + accept router + mDNS) ─────────
         let tcp = Arc::new(
-            IrohTransport::new(secret_key, &config, incoming_tx, disconnect_tx.clone()).await?,
+            IrohTransport::new_with_file_manager(
+                secret_key,
+                &config,
+                incoming_tx,
+                disconnect_tx.clone(),
+                Some(file_manager.clone()),
+            )
+            .await?,
         );
 
         // ── Actor channels ───────────────────────────────────────────
@@ -112,9 +133,7 @@ impl MeshNode {
 
         // Inter-actor query channels
         let (alive_query_tx, alive_query_rx) = mpsc::channel(16);
-        let (membership_query_tx, membership_query_rx) = mpsc::channel(32);
 
-        let shutdown = CancellationToken::new();
         let departed = DepartedPeers::default();
         let mut actors = Vec::new();
 
@@ -194,7 +213,8 @@ impl MeshNode {
             shutdown.clone(),
         )
         .with_control_rx(chat_ctrl_rx)
-        .with_ephemeral_mode(config.ephemeral_mode);
+        .with_ephemeral_mode(config.ephemeral_mode)
+        .with_file_manager(file_manager.clone());
         actors.push(tokio::spawn(chat_actor.run()));
 
         // ── Discovery actor ──────────────────────────────────────────
@@ -255,6 +275,7 @@ impl MeshNode {
             mdns_enabled,
             min_degree,
             tcp,
+            file_manager,
             event_tx,
             topology_cmd_tx,
             plumtree_cmd_tx,
@@ -483,6 +504,118 @@ impl MeshNode {
             .await
             .map_err(|_| crate::error::MeshError::ActorStopped)?;
         Ok(())
+    }
+
+    /// Offer a local file for end-to-end encrypted P2P transfer over `mesh-node/file/1`.
+    ///
+    /// Computes SHA-256 on a blocking thread, generates a random per-transfer
+    /// ChaCha20-Poly1305 key, registers the outbound offer, and sends a
+    /// [`ChatContent::FileOffer`] over the specified encrypted chat `channel`.
+    pub async fn offer_file(&self, channel: Channel, path: &Path) -> Result<FileOfferInfo> {
+        use rand::RngCore;
+        use zeroize::Zeroizing;
+
+        if let Channel::Room(ref room) = channel {
+            if !validate_room_name(room) {
+                return Err(MeshError::InvalidInput(format!(
+                    "invalid room name '{room}'"
+                )));
+            }
+        }
+
+        let path_owned = path.to_path_buf();
+        let max_size = self.file_manager.max_file_size_bytes();
+        let (safe_name, size, sha256) =
+            tokio::task::spawn_blocking(move || hash_local_file(&path_owned, max_size))
+                .await
+                .map_err(|e| MeshError::Transport(format!("file hash task failed: {e}")))??;
+
+        let mut transfer_id = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut transfer_id);
+        let mut transfer_key = Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(&mut *transfer_key);
+
+        let content = ChatContent::FileOffer {
+            transfer_id,
+            filename: safe_name.clone(),
+            size,
+            sha256,
+            transfer_key: *transfer_key,
+        };
+        let encoded = content.encode()?;
+
+        self.file_manager.register_outbound_offer(
+            transfer_id,
+            path.to_path_buf(),
+            size,
+            channel.clone(),
+            transfer_key,
+        );
+
+        let send_res = match &channel {
+            Channel::Direct(recipient) => self.send_direct_chat_with_record(*recipient, &encoded).await,
+            Channel::Room(room) => self.send_room_chat_with_record(room, &encoded).await,
+            Channel::Broadcast => self.send_chat_with_record(&encoded).await,
+        };
+        let rec = match send_res {
+            Ok(rec) => rec,
+            Err(e) => {
+                self.file_manager.remove_outbound_offer(&transfer_id);
+                return Err(e);
+            }
+        };
+
+        Ok(FileOfferInfo {
+            transfer_id,
+            filename: safe_name,
+            size,
+            sha256,
+            channel,
+            msg_id: rec.msg_id,
+            timestamp_ms: rec.timestamp_ms,
+        })
+    }
+
+    /// Accept and download a pending inbound file offer into `dest_dir`.
+    pub async fn accept_file(&self, transfer_id: [u8; 16], dest_dir: &Path) -> Result<PathBuf> {
+        self.file_manager
+            .accept_file(&self.tcp, transfer_id, dest_dir)
+            .await
+    }
+
+    /// Spawn an asynchronous background download for `transfer_id` into `dest_dir`
+    /// without blocking UI event loops. Progress, completion, and failure are reported
+    /// via `MeshEvent::FileTransfer*`.
+    pub fn spawn_accept_file(
+        &self,
+        transfer_id: [u8; 16],
+        dest_dir: PathBuf,
+    ) -> JoinHandle<Result<PathBuf>> {
+        let fm = self.file_manager.clone();
+        let tcp = self.tcp.clone();
+        tokio::spawn(async move { fm.accept_file(&tcp, transfer_id, &dest_dir).await })
+    }
+
+    /// List all unexpired pending inbound file offers.
+    pub async fn pending_file_offers(&self) -> Vec<PendingFileOffer> {
+        self.file_manager.pending_inbound_offers()
+    }
+
+    /// Decline and remove a pending inbound file offer (zeroizing its transfer key).
+    pub async fn decline_file(&self, transfer_id: [u8; 16]) -> bool {
+        self.file_manager.decline_inbound_offer(transfer_id)
+    }
+
+    /// Open a raw secondary `mesh-node/file/1` bidirectional QUIC stream to `peer`.
+    pub async fn open_file_stream(
+        &self,
+        peer: NodeId,
+    ) -> Result<(
+        iroh::endpoint::Connection,
+        iroh::endpoint::SendStream,
+        iroh::endpoint::RecvStream,
+    )> {
+        self.tcp.open_file_stream(peer).await
     }
 
     /// Invite a node (by pub_key) with an explicit [`Role`] and optional expiration

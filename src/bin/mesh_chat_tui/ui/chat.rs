@@ -379,6 +379,21 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::styled(pill, Style::new().fg(theme::ERROR).bold()));
     }
 
+    if let Some(ref xfer) = app.active_transfer {
+        let pct = if xfer.total_bytes == 0 {
+            100usize
+        } else {
+            ((xfer.bytes_done.min(xfer.total_bytes) * 100) / xfer.total_bytes) as usize
+        };
+        let filled = (pct * 10) / 100;
+        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
+        spans.push(Span::styled(" | ", theme::dim()));
+        spans.push(Span::styled(
+            format!("↓ {} {pct}% [{bar}]", xfer.filename),
+            Style::new().fg(theme::ACCENT).bold(),
+        ));
+    }
+
     if let Some((ref msg, _)) = app.status {
         spans.push(Span::styled(" | ", theme::dim()));
         spans.push(Span::styled(msg, Style::new().fg(theme::SYSTEM_MSG)));
@@ -954,5 +969,85 @@ mod tests {
         let members_view = screen_with_size(&app, 100, 20);
         assert!(members_view.contains("in-call"), "{members_view}");
         assert!(members_view.contains("bob ✓"), "{members_view}");
+    }
+
+    #[test]
+    fn file_offer_and_transfer_progress_render_cleanly() {
+        use mesh_node::chat::message::Channel;
+        use mesh_node::event::MeshEvent;
+        use mesh_node::membership::actor::MemberInfo;
+        use mesh_node::ChatContent;
+
+        let mut app = App::new();
+        app.our_nick = "alice".into();
+        app.our_pub_key = [0x11; 32];
+        let bob_id = mesh_node::NodeId::random();
+        app.members = vec![MemberInfo {
+            node_id: bob_id,
+            pub_key: *bob_id.as_bytes(),
+            nick: Some("bob".into()),
+            status: None,
+        }];
+
+        let transfer_id = [0xab, 0xcd, 0xef, 0x01, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+        let payload = ChatContent::FileOffer {
+            transfer_id,
+            filename: "diagram.png".into(),
+            size: 204_800,
+            sha256: [0x22; 32],
+            transfer_key: [0x33; 32],
+        }
+        .encode()
+        .unwrap();
+
+        app.handle_mesh_event(MeshEvent::ChatMessageReceived {
+            msg_id: [0x44; 16],
+            sender_pub_key: *bob_id.as_bytes(),
+            sender_node_id: Some(bob_id),
+            channel: Channel::Broadcast,
+            plaintext: payload,
+            timestamp_ms: 1_700_000_000_000,
+            author_sig: [0u8; 64],
+        });
+        app.handle_mesh_event(MeshEvent::FileOfferReceived {
+            transfer_id,
+            sender_pub_key: *bob_id.as_bytes(),
+            sender_node_id: Some(bob_id),
+            channel: Channel::Broadcast,
+            filename: "diagram.png".into(),
+            size: 204_800,
+            sha256: [0x22; 32],
+        });
+
+        let offer_screen = screen_with_size(&app, 140, 20);
+        assert!(offer_screen.contains("diagram.png"), "{offer_screen}");
+        assert!(offer_screen.contains("/accept abcdef01"), "{offer_screen}");
+
+        // Progress event renders compact progress bar in status bar.
+        app.handle_mesh_event(MeshEvent::FileTransferProgress {
+            transfer_id,
+            peer: bob_id,
+            filename: "diagram.png".into(),
+            bytes_done: 86_016,
+            total_bytes: 204_800,
+        });
+        let prog_screen = screen_with_size(&app, 180, 20);
+        assert!(
+            prog_screen.contains("↓ diagram.png 42% [████░░░░░░]"),
+            "progress bar must render in status bar:\n{prog_screen}"
+        );
+
+        // Completion clears progress bar and shows saved path system message.
+        app.handle_mesh_event(MeshEvent::FileTransferCompleted {
+            transfer_id,
+            peer: bob_id,
+            filename: "diagram.png".into(),
+            path: std::path::PathBuf::from("/tmp/downloads/diagram.png"),
+            bytes: 204_800,
+        });
+        assert!(app.active_transfer.is_none());
+        let done_screen = screen_with_size(&app, 180, 20);
+        assert!(!done_screen.contains("↓ diagram.png"), "{done_screen}");
+        assert!(done_screen.contains("Saved diagram.png"), "{done_screen}");
     }
 }

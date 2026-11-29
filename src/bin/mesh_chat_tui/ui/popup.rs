@@ -631,7 +631,7 @@ fn render_diag(frame: &mut Frame, app: &App) {
 
 fn render_help(frame: &mut Frame) {
     let w = 74u16.min(frame.area().width.saturating_sub(2));
-    let h = 34u16.min(frame.area().height.saturating_sub(2));
+    let h = 36u16.min(frame.area().height.saturating_sub(2));
     let area = super::centered_rect(w, h, frame.area());
     frame.render_widget(Clear, area);
 
@@ -650,6 +650,14 @@ fn render_help(frame: &mut Frame) {
             Span::styled("Open DM pane or send direct message", theme::dim()),
         ]),
         Line::from(vec![
+            Span::styled(" /send [n|hex] <path>  ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Offer E2EE file transfer (active pane or DM)", theme::dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(" /accept <id> [dir]    ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Download offer (/decline <id>, /transfers)", theme::dim()),
+        ]),
+        Line::from(vec![
             Span::styled(" /reply <id> <text>    ", Style::new().fg(theme::FG).bold()),
             Span::styled("Reply to message (#4-hex prefix)", theme::dim()),
         ]),
@@ -658,12 +666,8 @@ fn render_help(frame: &mut Frame) {
             Span::styled("Add or toggle emoji reaction", theme::dim()),
         ]),
         Line::from(vec![
-            Span::styled(" /edit <id> <text>     ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Edit your own message", theme::dim()),
-        ]),
-        Line::from(vec![
-            Span::styled(" /delete <id>          ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Delete your own message", theme::dim()),
+            Span::styled(" /edit /delete <id>    ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Edit or delete your own message", theme::dim()),
         ]),
         Line::from(vec![
             Span::styled(" /search [query]       ", Style::new().fg(theme::FG).bold()),
@@ -700,6 +704,10 @@ fn render_help(frame: &mut Frame) {
         Line::from(vec![
             Span::styled(" /nick <name>  /diag   ", Style::new().fg(theme::FG).bold()),
             Span::styled("Change nick / network diagnostics", theme::dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(" /export-key <path>    ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Export MKS1 encrypted identity backup", theme::dim()),
         ]),
         Line::from(vec![
             Span::styled(" /members /me /ticket  ", Style::new().fg(theme::FG).bold()),

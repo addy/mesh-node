@@ -12,13 +12,14 @@ use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey, Watcher};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio_util::codec::{FramedRead, FramedWrite};
 use tracing::{debug, warn};
 
 use crate::config::{AddressLookupMode, MeshConfig};
 use crate::diag::{is_auth_denied_error, LinkPathKind, PeerLinkDiag, RelayDiag};
 use crate::error::{MeshError, Result};
+use crate::file_transfer::{FileTransferManager, FILE_ALPN, MAX_CONCURRENT_FILE_STREAMS};
 use crate::identity::NodeId;
 use crate::protocol::codec::MessageCodec;
 use crate::protocol::messages::Message;
@@ -168,16 +169,32 @@ impl IrohTransport {
         incoming_tx: mpsc::Sender<TransportFrame>,
         disconnect_tx: mpsc::Sender<NodeId>,
     ) -> Result<Self> {
+        Self::new_with_file_manager(secret_key, config, incoming_tx, disconnect_tx, None).await
+    }
+
+    /// Build the endpoint with optional `mesh-node/file/1` secondary stream handler.
+    pub async fn new_with_file_manager(
+        secret_key: SecretKey,
+        config: &MeshConfig,
+        incoming_tx: mpsc::Sender<TransportFrame>,
+        disconnect_tx: mpsc::Sender<NodeId>,
+        file_manager: Option<Arc<FileTransferManager>>,
+    ) -> Result<Self> {
         let bind_addr = config.bind_addr;
         let relay_disabled = matches!(config.relay_mode, RelayMode::Disabled);
         let enable_mdns = config.enable_mdns;
         let connect_timeout = config.connect_timeout;
+        let alpns = if file_manager.is_some() {
+            vec![MESH_ALPN.to_vec(), FILE_ALPN.to_vec()]
+        } else {
+            vec![MESH_ALPN.to_vec()]
+        };
         // Start from `presets::Minimal` (crypto provider only) and add relays and
         // address lookups explicitly, so the relay choice and the discovery choice
         // are independent. Relay `Default` + lookup `N0` is exactly `presets::N0`.
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(secret_key)
-            .alpns(vec![MESH_ALPN.to_vec()])
+            .alpns(alpns)
             .relay_mode(config.relay_mode.clone());
         builder = match &config.address_lookup {
             AddressLookupMode::N0 => builder
@@ -277,9 +294,17 @@ impl IrohTransport {
             max_connections,
             pending_accepts: Arc::new(AtomicUsize::new(0)),
         };
-        let router = Router::builder(endpoint.clone())
-            .accept(MESH_ALPN, proto)
-            .spawn();
+        let mut router_builder = Router::builder(endpoint.clone()).accept(MESH_ALPN, proto);
+        if let Some(manager) = file_manager {
+            let file_proto = FileProto {
+                connections: connections.clone(),
+                closing: closing.clone(),
+                semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_STREAMS)),
+                manager,
+            };
+            router_builder = router_builder.accept(FILE_ALPN, file_proto);
+        }
+        let router = router_builder.spawn();
 
         debug!("iroh endpoint bound: id={}", endpoint.id().fmt_short());
 
@@ -534,6 +559,63 @@ impl IrohTransport {
         .await)
     }
 
+    /// Open a secondary `mesh-node/file/1` bidirectional QUIC stream to `peer`.
+    /// Prefers live addresses from any existing mesh connection to `peer`, falling
+    /// back to `EndpointAddr::new(peer.0)` for multi-hop / lookup resolution.
+    pub async fn open_file_stream(
+        &self,
+        peer: NodeId,
+    ) -> Result<(Connection, SendStream, RecvStream)> {
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(MeshError::Transport("shutting down".into()));
+        }
+        let existing_conn = {
+            let conns = self.connections.lock().await;
+            conns.get(&peer).map(|entry| entry.conn.clone())
+        };
+        let addr = match existing_conn {
+            Some(conn) => {
+                let addrs: Vec<iroh::TransportAddr> = conn
+                    .paths()
+                    .iter()
+                    .map(|p| p.remote_addr().clone())
+                    .collect();
+                if addrs.is_empty() {
+                    EndpointAddr::new(peer.0)
+                } else {
+                    EndpointAddr::from_parts(peer.0, addrs)
+                }
+            }
+            None => EndpointAddr::new(peer.0),
+        };
+        let conn = match tokio::time::timeout(
+            self.connect_timeout,
+            self.endpoint.connect(addr, FILE_ALPN),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(e)) => {
+                return Err(MeshError::Transport(format!("file connect failed: {e}")));
+            }
+            Err(_) => {
+                return Err(MeshError::Transport("file connect timed out".into()));
+            }
+        };
+        let (send, recv) = match tokio::time::timeout(self.connect_timeout, conn.open_bi()).await {
+            Ok(Ok(streams)) => streams,
+            Ok(Err(e)) => {
+                conn.close(VarInt::from_u32(0), b"open_bi failed");
+                return Err(MeshError::Transport(format!("file open_bi failed: {e}")));
+            }
+            Err(_) => {
+                conn.close(VarInt::from_u32(0), b"open_bi timeout");
+                return Err(MeshError::Transport("file open_bi timed out".into()));
+            }
+        };
+        Ok((conn, send, recv))
+    }
+
     /// Mark a connected peer as admitted after topology handshake succeeds.
     pub async fn admit_peer(&self, peer: &NodeId) {
         if let Some(entry) = self.connections.lock().await.get(peer) {
@@ -739,6 +821,66 @@ impl ProtocolHandler for MeshProto {
             self.disconnect_tx.clone(),
         )
         .await;
+        Ok(())
+    }
+}
+
+/// Handler for inbound secondary E2EE file transfer connections on `FILE_ALPN`.
+#[derive(Clone)]
+struct FileProto {
+    connections: Connections,
+    closing: Arc<AtomicBool>,
+    semaphore: Arc<Semaphore>,
+    manager: Arc<FileTransferManager>,
+}
+
+impl std::fmt::Debug for FileProto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FileProto")
+    }
+}
+
+impl ProtocolHandler for FileProto {
+    async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+        let peer = NodeId(conn.remote_id());
+        if self.closing.load(Ordering::SeqCst) {
+            debug!("refusing file connection from {peer}: shutting down");
+            conn.close(VarInt::from_u32(0), b"shutting down");
+            return Ok(());
+        }
+
+        let admitted = {
+            let map = self.connections.lock().await;
+            map.get(&peer)
+                .is_some_and(|entry| entry.admitted.load(Ordering::Acquire))
+        };
+        if !admitted {
+            warn!("refusing file stream from unadmitted peer {peer}");
+            conn.close(VarInt::from_u32(0), b"unadmitted");
+            return Ok(());
+        }
+
+        let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
+            warn!("refusing file stream from {peer}: concurrent file stream limit reached");
+            conn.close(VarInt::from_u32(0), b"too many file streams");
+            return Ok(());
+        };
+
+        let manager = self.manager.clone();
+        let connections = self.connections.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let still_admitted = {
+                let map = connections.lock().await;
+                map.get(&peer)
+                    .is_some_and(|entry| entry.admitted.load(Ordering::Acquire))
+            };
+            if !still_admitted {
+                conn.close(VarInt::from_u32(0), b"unadmitted");
+                return;
+            }
+            manager.handle_inbound_connection(peer, conn).await;
+        });
         Ok(())
     }
 }

@@ -11,6 +11,7 @@ use iroh_tickets::endpoint::EndpointTicket;
 use mesh_node::chat::message::{validate_room_name, Channel};
 use mesh_node::crypto;
 use mesh_node::event::MeshEvent;
+use mesh_node::file_transfer::{format_human_size, sanitize_filename};
 use mesh_node::identity::NodeId;
 use mesh_node::membership::actor::MemberInfo;
 use mesh_node::netcfg::{
@@ -31,8 +32,10 @@ use crate::ui::input::TextInput;
 const INPUT_HISTORY_CAP: usize = 50;
 
 const KNOWN_COMMANDS: &[&str] = &[
+    "/accept",
     "/approve",
     "/clear",
+    "/decline",
     "/delete",
     "/deny",
     "/diag",
@@ -55,8 +58,10 @@ const KNOWN_COMMANDS: &[&str] = &[
     "/revoke",
     "/search",
     "/seed",
+    "/send",
     "/status",
     "/ticket",
+    "/transfers",
     "/verify",
 ];
 
@@ -170,6 +175,22 @@ pub struct ChatMsg {
     pub delivered: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct TuiFileOffer {
+    pub transfer_id: [u8; 16],
+    pub sender_nick: String,
+    pub filename: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveFileTransfer {
+    pub transfer_id: [u8; 16],
+    pub filename: String,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     SendBroadcast(String),
@@ -180,6 +201,18 @@ pub enum Action {
         content: ChatContent,
         dm_target_nick: Option<String>,
     },
+    OfferFile {
+        channel: Channel,
+        path: PathBuf,
+        dm_target_nick: Option<String>,
+    },
+    AcceptFile {
+        transfer_id: [u8; 16],
+        filename: String,
+        total_bytes: u64,
+        dest_dir: PathBuf,
+    },
+    DeclineFile([u8; 16]),
     SendTyping(Channel),
     SetStatus(String),
     Invite([u8; 32]),
@@ -261,6 +294,9 @@ pub struct App {
     pub typing_peers: HashMap<(ActivePane, NodeId), Instant>,
     last_typing_sent: Option<(ActivePane, Instant)>,
 
+    pub pending_file_offers: Vec<TuiFileOffer>,
+    pub active_transfer: Option<ActiveFileTransfer>,
+
     pub popup: Option<Popup>,
     pub popup_input: TextInput,
     pub search_input: TextInput,
@@ -338,6 +374,8 @@ impl App {
             diag_scroll: 0,
             typing_peers: HashMap::new(),
             last_typing_sent: None,
+            pending_file_offers: Vec::new(),
+            active_transfer: None,
             popup: None,
             popup_input: TextInput::new(),
             search_input: TextInput::new(),
@@ -942,6 +980,79 @@ impl App {
                     None => self.set_status("Not connected to mesh".into()),
                 }
             }
+            Action::OfferFile {
+                channel,
+                path,
+                dm_target_nick,
+            } => {
+                let res = match &self.node {
+                    Some(node) => Some(node.offer_file(channel.clone(), &path).await),
+                    None => None,
+                };
+                match res {
+                    Some(Ok(info)) => {
+                        let short = &crypto::to_hex(&info.transfer_id)[..8];
+                        let safe_name = sanitize_text(&info.filename);
+                        let summary = format!(
+                            "📎 {} offered {safe_name} ({}) [id: {short}]",
+                            self.our_nick,
+                            format_human_size(info.size)
+                        );
+                        let (is_dm, room, dm_peer_id) = match channel {
+                            Channel::Broadcast => (false, None, None),
+                            Channel::Room(r) => (false, Some(r), None),
+                            Channel::Direct(target) => (true, None, Some(*target.as_bytes())),
+                        };
+                        self.push_own_msg(
+                            info.msg_id,
+                            &summary,
+                            is_dm,
+                            room,
+                            dm_peer_id,
+                            dm_target_nick,
+                            info.timestamp_ms,
+                            None,
+                            None,
+                        );
+                        self.set_status(format!(
+                            "Offered {safe_name} ({}) [{short}]",
+                            format_human_size(info.size)
+                        ));
+                    }
+                    Some(Err(e)) => self.set_status(format!("File offer failed: {e}")),
+                    None => self.set_status("Not connected to mesh".into()),
+                }
+            }
+            Action::AcceptFile {
+                transfer_id,
+                filename,
+                total_bytes,
+                dest_dir,
+            } => {
+                if let Some(node) = &self.node {
+                    self.active_transfer = Some(ActiveFileTransfer {
+                        transfer_id,
+                        filename: sanitize_text(&filename),
+                        bytes_done: 0,
+                        total_bytes,
+                    });
+                    let _ = node.spawn_accept_file(transfer_id, dest_dir);
+                    self.set_status(format!("Downloading {}...", sanitize_text(&filename)));
+                } else {
+                    self.set_status("Not connected to mesh".into());
+                }
+            }
+            Action::DeclineFile(transfer_id) => {
+                self.pending_file_offers
+                    .retain(|o| o.transfer_id != transfer_id);
+                if let Some(node) = &self.node {
+                    let _ = node.decline_file(transfer_id).await;
+                }
+                self.set_status(format!(
+                    "Declined file offer [{}]",
+                    &crypto::to_hex(&transfer_id)[..8]
+                ));
+            }
             Action::SendTyping(channel) => {
                 if let Some(node) = &self.node {
                     let _ = node.send_typing(channel).await;
@@ -1455,7 +1566,7 @@ impl App {
                     }
                 }
             }
-            ChatContent::Text { .. } => {}
+            ChatContent::Text { .. } | ChatContent::FileOffer { .. } => {}
         }
     }
 
@@ -1511,6 +1622,44 @@ impl App {
                             timestamp_ms,
                             author_sig: Some(author_sig),
                             reply_to,
+                            reactions: Vec::new(),
+                            edited: false,
+                            deleted: false,
+                            delivered: false,
+                        });
+                        if self.auto_scroll {
+                            self.scroll_offset = 0;
+                        }
+                    }
+                    ChatContent::FileOffer {
+                        transfer_id,
+                        filename,
+                        size,
+                        ..
+                    } => {
+                        let safe_name = sanitize_text(&sanitize_filename(&filename));
+                        let short = &crypto::to_hex(&transfer_id)[..8];
+                        let offer_text = format!(
+                            "📎 {nick} offered {safe_name} ({}) — /accept {short}",
+                            format_human_size(size)
+                        );
+                        if self.config.notifications && !is_self && is_dm {
+                            emit_terminal_bell();
+                        }
+                        self.push_msg(ChatMsg {
+                            msg_id,
+                            sender_nick: nick,
+                            sender_pub_key,
+                            is_self,
+                            is_dm,
+                            room,
+                            dm_peer_id,
+                            dm_target_nick: None,
+                            is_system: false,
+                            text: offer_text,
+                            timestamp_ms,
+                            author_sig: Some(author_sig),
+                            reply_to: None,
                             reactions: Vec::new(),
                             edited: false,
                             deleted: false,
@@ -1635,6 +1784,93 @@ impl App {
                     "Seed {peer} dial failed: {}",
                     sanitize_text(&reason)
                 ));
+            }
+            MeshEvent::FileOfferReceived {
+                transfer_id,
+                sender_pub_key,
+                sender_node_id,
+                filename,
+                size,
+                ..
+            } => {
+                let nick = sanitize_text(&self.resolve_nick(&sender_pub_key, sender_node_id));
+                let safe_name = sanitize_text(&sanitize_filename(&filename));
+                let short = &crypto::to_hex(&transfer_id)[..8];
+                if !self
+                    .pending_file_offers
+                    .iter()
+                    .any(|o| o.transfer_id == transfer_id)
+                {
+                    if self.pending_file_offers.len() >= 64 {
+                        self.pending_file_offers.remove(0);
+                    }
+                    self.pending_file_offers.push(TuiFileOffer {
+                        transfer_id,
+                        sender_nick: nick.clone(),
+                        filename: safe_name.clone(),
+                        size,
+                    });
+                }
+                self.set_status(format!(
+                    "📎 {nick} offered {safe_name} ({}) — /accept {short}",
+                    format_human_size(size)
+                ));
+            }
+            MeshEvent::FileTransferProgress {
+                transfer_id,
+                filename,
+                bytes_done,
+                total_bytes,
+                ..
+            } => {
+                self.active_transfer = Some(ActiveFileTransfer {
+                    transfer_id,
+                    filename: sanitize_text(&filename),
+                    bytes_done,
+                    total_bytes,
+                });
+            }
+            MeshEvent::FileTransferCompleted {
+                transfer_id,
+                filename,
+                path,
+                bytes,
+                ..
+            } => {
+                if self
+                    .active_transfer
+                    .as_ref()
+                    .is_some_and(|a| a.transfer_id == transfer_id)
+                {
+                    self.active_transfer = None;
+                }
+                self.pending_file_offers
+                    .retain(|o| o.transfer_id != transfer_id);
+                let safe_name = sanitize_text(&filename);
+                let path_str = sanitize_text(&path.display().to_string());
+                self.push_system_msg(format!(
+                    "Saved {safe_name} ({}) -> {path_str}",
+                    format_human_size(bytes)
+                ));
+                self.set_status(format!("Saved {safe_name} -> {path_str}"));
+            }
+            MeshEvent::FileTransferFailed {
+                transfer_id,
+                filename,
+                reason,
+                ..
+            } => {
+                if self
+                    .active_transfer
+                    .as_ref()
+                    .is_some_and(|a| a.transfer_id == transfer_id)
+                {
+                    self.active_transfer = None;
+                }
+                let safe_name = sanitize_text(&filename);
+                let safe_reason = sanitize_text(&reason);
+                self.push_system_msg(format!("File transfer failed ({safe_name}): {safe_reason}"));
+                self.set_status(format!("Transfer failed: {safe_reason}"));
             }
             MeshEvent::Disconnected => {
                 self.set_status("Disconnected!".into());
@@ -2193,13 +2429,13 @@ impl App {
             return;
         }
 
-        // Case 4: member nick completion after /dm, /verify, /revoke, /approve, /deny
+        // Case 4: member nick completion after /dm, /send, /verify, /revoke, /approve, /deny
         let first_cmd = current.split_whitespace().next().unwrap_or("");
         let arg_count = before.split_whitespace().count();
         if arg_count == 1
             && matches!(
                 first_cmd,
-                "/dm" | "/verify" | "/revoke" | "/approve" | "/deny"
+                "/dm" | "/send" | "/verify" | "/revoke" | "/approve" | "/deny"
             )
         {
             let lower = token.to_ascii_lowercase();
@@ -2924,6 +3160,18 @@ impl App {
                 "/diag" => {
                     self.open_diag_popup();
                 }
+                "/send" => {
+                    self.do_send_file_cmd(rest);
+                }
+                "/accept" => {
+                    self.do_accept_file_cmd(rest);
+                }
+                "/decline" => {
+                    self.do_decline_file_cmd(rest);
+                }
+                "/transfers" => {
+                    self.do_list_transfers_cmd();
+                }
                 "/export-key" => {
                     if rest.is_empty() {
                         self.set_status("Usage: /export-key <path>".into());
@@ -2944,6 +3192,151 @@ impl App {
         } else {
             self.send_plain_to_active_pane(text);
         }
+    }
+
+    fn default_download_dir(&self) -> PathBuf {
+        dirs::download_dir().unwrap_or_else(|| self.data_dir.join("downloads"))
+    }
+
+    fn resolve_file_offer_prefix(&self, raw: &str) -> Result<&TuiFileOffer, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            if self.pending_file_offers.len() == 1 {
+                return Ok(&self.pending_file_offers[0]);
+            }
+            return Err("Specify a transfer ID prefix (see /transfers)".into());
+        }
+        if trimmed.len() < 4 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("Transfer ID prefix must be at least 4 hex characters".into());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let matches: Vec<&TuiFileOffer> = self
+            .pending_file_offers
+            .iter()
+            .filter(|o| crypto::to_hex(&o.transfer_id).starts_with(&lower))
+            .collect();
+        match matches.as_slice() {
+            [single] => Ok(single),
+            [] => Err(format!("No pending file offer matching '{trimmed}'")),
+            _ => Err(format!(
+                "Ambiguous transfer ID prefix '{trimmed}' — specify more hex chars"
+            )),
+        }
+    }
+
+    fn do_send_file_cmd(&mut self, rest: &str) {
+        let trimmed = rest.trim();
+        if trimmed.is_empty() {
+            self.set_status("Usage: /send [nick|hex] <path>".into());
+            return;
+        }
+        let unquoted_full = trimmed.trim_matches('"');
+        if let Some((first, second)) = trimmed.split_once(char::is_whitespace) {
+            let second = second.trim().trim_matches('"');
+            if !second.is_empty() && !std::path::Path::new(unquoted_full).exists() {
+                if let Ok(member) = self.resolve_member_target(first) {
+                    let peer_id = member.node_id;
+                    let target_nick = member
+                        .nick
+                        .as_deref()
+                        .map(sanitize_text)
+                        .unwrap_or_else(|| crypto::to_hex(&member.pub_key[..4]));
+                    self.pending_actions.push(Action::OfferFile {
+                        channel: Channel::Direct(peer_id),
+                        path: PathBuf::from(second),
+                        dm_target_nick: Some(target_nick),
+                    });
+                    return;
+                }
+            }
+        }
+        let channel = self.active_channel();
+        let dm_target_nick = self.active_dm_target_nick();
+        self.pending_actions.push(Action::OfferFile {
+            channel,
+            path: PathBuf::from(unquoted_full),
+            dm_target_nick,
+        });
+    }
+
+    fn do_accept_file_cmd(&mut self, rest: &str) {
+        let trimmed = rest.trim();
+        let (id_arg, dest_arg) = match trimmed.split_once(char::is_whitespace) {
+            Some((id, dest)) => (id.trim(), Some(dest.trim().trim_matches('"'))),
+            None => (trimmed, None),
+        };
+        match self.resolve_file_offer_prefix(id_arg) {
+            Ok(offer) => {
+                let transfer_id = offer.transfer_id;
+                let filename = offer.filename.clone();
+                let total_bytes = offer.size;
+                let dest_dir = dest_arg
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.default_download_dir());
+                self.pending_actions.push(Action::AcceptFile {
+                    transfer_id,
+                    filename,
+                    total_bytes,
+                    dest_dir,
+                });
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    fn do_decline_file_cmd(&mut self, rest: &str) {
+        let trimmed = rest.trim();
+        if trimmed.is_empty() && self.pending_file_offers.len() != 1 {
+            self.set_status("Usage: /decline <id_prefix>".into());
+            return;
+        }
+        match self.resolve_file_offer_prefix(trimmed) {
+            Ok(offer) => {
+                let transfer_id = offer.transfer_id;
+                self.pending_actions.push(Action::DeclineFile(transfer_id));
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    fn do_list_transfers_cmd(&mut self) {
+        let mut lines = Vec::new();
+        if let Some(ref xfer) = self.active_transfer {
+            let pct = if xfer.total_bytes == 0 {
+                100
+            } else {
+                (xfer.bytes_done.min(xfer.total_bytes) * 100) / xfer.total_bytes
+            };
+            lines.push(format!(
+                "Active download: {} ({pct}%, {}/{})",
+                xfer.filename,
+                format_human_size(xfer.bytes_done),
+                format_human_size(xfer.total_bytes)
+            ));
+        }
+        if self.pending_file_offers.is_empty() {
+            if lines.is_empty() {
+                lines.push("No pending file offers or active transfers.".into());
+            } else {
+                lines.push("No other pending offers.".into());
+            }
+        } else {
+            lines.push(format!(
+                "Pending file offers ({}):",
+                self.pending_file_offers.len()
+            ));
+            for o in &self.pending_file_offers {
+                let short = &crypto::to_hex(&o.transfer_id)[..8];
+                lines.push(format!(
+                    "  [{short}] {} ({}) from {} — /accept {short}",
+                    o.filename,
+                    format_human_size(o.size),
+                    o.sender_nick
+                ));
+            }
+        }
+        self.popup = Some(Popup::Confirm(lines.join("\n")));
     }
 
     fn export_identity_to(&mut self, out_path: &std::path::Path, passphrase: &str) {
@@ -4414,5 +4807,91 @@ mod tests {
         assert_eq!(saved.verified_peers, vec![crypto::to_hex(bob_id.as_bytes())]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_transfer_slash_commands_parse_send_accept_decline_and_transfers() {
+        let mut app = App::new();
+        app.our_nick = "alice".into();
+        app.our_pub_key = [0x11; 32];
+        let bob_id = NodeId::random();
+        app.members = vec![MemberInfo {
+            node_id: bob_id,
+            pub_key: *bob_id.as_bytes(),
+            nick: Some("bob".into()),
+            status: None,
+        }];
+
+        // 1. /send <path> in #general offers to Broadcast
+        app.input.set("/send /tmp/notes.txt");
+        app.submit_input();
+        assert_eq!(
+            app.pending_actions.pop(),
+            Some(Action::OfferFile {
+                channel: Channel::Broadcast,
+                path: PathBuf::from("/tmp/notes.txt"),
+                dm_target_nick: None,
+            })
+        );
+
+        // 2. /send <nick> <path> sends DM offer to that member
+        app.input.set("/send bob /tmp/secret.pdf");
+        app.submit_input();
+        assert_eq!(
+            app.pending_actions.pop(),
+            Some(Action::OfferFile {
+                channel: Channel::Direct(bob_id),
+                path: PathBuf::from("/tmp/secret.pdf"),
+                dm_target_nick: Some("bob".into()),
+            })
+        );
+
+        // 3. /send <path> in #ops room offers to Room("ops")
+        app.switch_to_pane(ActivePane::Room("ops".into()));
+        app.input.set("/send /tmp/deploy.log");
+        app.submit_input();
+        assert_eq!(
+            app.pending_actions.pop(),
+            Some(Action::OfferFile {
+                channel: Channel::Room("ops".into()),
+                path: PathBuf::from("/tmp/deploy.log"),
+                dm_target_nick: None,
+            })
+        );
+
+        // 4. Incoming FileOfferReceived + /accept <prefix> <dest_dir>
+        let transfer_id = [0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        app.handle_mesh_event(MeshEvent::FileOfferReceived {
+            transfer_id,
+            sender_pub_key: *bob_id.as_bytes(),
+            sender_node_id: Some(bob_id),
+            channel: Channel::Direct(NodeId::random()),
+            filename: "photo.png".into(),
+            size: 1024,
+            sha256: [0x55; 32],
+        });
+        assert_eq!(app.pending_file_offers.len(), 1);
+
+        app.input.set("/transfers");
+        app.submit_input();
+        assert!(matches!(app.popup, Some(Popup::Confirm(ref s)) if s.contains("photo.png") && s.contains("deadbeef")));
+        app.popup = None;
+
+        app.input.set("/accept deadbeef /tmp/dl");
+        app.submit_input();
+        assert_eq!(
+            app.pending_actions.pop(),
+            Some(Action::AcceptFile {
+                transfer_id,
+                filename: "photo.png".into(),
+                total_bytes: 1024,
+                dest_dir: PathBuf::from("/tmp/dl"),
+            })
+        );
+
+        // 5. /decline <prefix> queues Action::DeclineFile
+        app.input.set("/decline deadbeef");
+        app.submit_input();
+        assert_eq!(app.pending_actions.pop(), Some(Action::DeclineFile(transfer_id)));
     }
 }

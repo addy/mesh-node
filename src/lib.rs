@@ -5,6 +5,7 @@ pub mod diag;
 pub mod discovery;
 pub mod error;
 pub mod event;
+pub mod file_transfer;
 pub mod identity;
 pub mod invitation;
 pub mod keystore;
@@ -27,6 +28,9 @@ pub use diag::{
 pub use discovery::actor::{SeedDiag, SeedState};
 pub use error::{MeshError, Result};
 pub use event::MeshEvent;
+pub use file_transfer::{
+    FileOfferInfo, PendingFileOffer, DEFAULT_MAX_FILE_SIZE, FILE_ALPN,
+};
 pub use identity::{NodeId, NodeInfo};
 pub use node::MeshNode;
 pub use topology::actor::KnockInfo;

@@ -239,6 +239,55 @@ async fn main() -> anyhow::Result<()> {
                         MeshEvent::PeerTyping { peer, channel } => {
                             info!("[{node_id}] Peer {peer} typing in {channel:?}");
                         }
+                        MeshEvent::FileOfferReceived {
+                            transfer_id,
+                            sender_node_id,
+                            filename,
+                            size,
+                            ..
+                        } => {
+                            let sender = sender_node_id
+                                .map_or_else(|| "unknown".to_string(), |id| format!("{id}"));
+                            info!(
+                                "[{node_id}] File offer {} from {sender}: {filename} ({size} bytes)",
+                                &crypto::to_hex(&transfer_id)[..8]
+                            );
+                        }
+                        MeshEvent::FileTransferProgress {
+                            transfer_id,
+                            peer,
+                            bytes_done,
+                            total_bytes,
+                            ..
+                        } => {
+                            info!(
+                                "[{node_id}] File transfer {} from {peer}: {bytes_done}/{total_bytes} bytes",
+                                &crypto::to_hex(&transfer_id)[..8]
+                            );
+                        }
+                        MeshEvent::FileTransferCompleted {
+                            transfer_id,
+                            peer,
+                            filename,
+                            bytes,
+                            ..
+                        } => {
+                            info!(
+                                "[{node_id}] File transfer {} from {peer} completed: {filename} ({bytes} bytes)",
+                                &crypto::to_hex(&transfer_id)[..8]
+                            );
+                        }
+                        MeshEvent::FileTransferFailed {
+                            transfer_id,
+                            peer,
+                            filename,
+                            reason,
+                        } => {
+                            warn!(
+                                "[{node_id}] File transfer {} from {peer} failed ({filename}): {reason}",
+                                &crypto::to_hex(&transfer_id)[..8]
+                            );
+                        }
                         MeshEvent::MembershipChanged => info!("[{node_id}] Membership changed"),
                         MeshEvent::GraphRebalancing => info!("[{node_id}] Rebalancing..."),
                         MeshEvent::GraphBalanced => info!("[{node_id}] Graph balanced"),
