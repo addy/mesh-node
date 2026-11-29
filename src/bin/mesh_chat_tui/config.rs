@@ -9,6 +9,9 @@ pub struct ChatConfig {
     /// Seed peers to bootstrap from: node tickets (`endpoint…`) or bare NodeIds.
     #[serde(default)]
     pub seed_peers: Vec<String>,
+    /// Optional pinned mesh founder public key (64-char hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub founder_pub_key: Option<String>,
     #[serde(default)]
     pub wan_mode: bool,
     /// `[relay]` table: which relays to use (+ optional access token).
@@ -151,6 +154,63 @@ fn write_private_replace_with_tmp(path: &Path, tmp: &Path, data: &[u8]) -> io::R
         let _ = std::fs::remove_file(tmp);
     }
     result
+}
+
+// ── Fallback bootstrap cache (`known_peers.toml`, max 8 peers, 0600) ──
+
+pub const MAX_KNOWN_PEERS: usize = 8;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownPeersFile {
+    #[serde(default)]
+    pub peers: Vec<String>,
+}
+
+fn known_peers_path() -> PathBuf {
+    config_dir().join("known_peers.toml")
+}
+
+/// Load recently seen alive peer NodeIds/tickets from `known_peers.toml`.
+/// Missing or unreadable files return an empty list without blocking startup.
+pub fn load_known_peers() -> Vec<String> {
+    load_known_peers_from(&known_peers_path())
+}
+
+fn load_known_peers_from(path: &Path) -> Vec<String> {
+    let Ok(data) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    toml::from_str::<KnownPeersFile>(&data)
+        .map(|f| f.peers.into_iter().take(MAX_KNOWN_PEERS).collect())
+        .unwrap_or_default()
+}
+
+/// Atomically persist up to [`MAX_KNOWN_PEERS`] recently seen peer IDs/tickets
+/// to `known_peers.toml` (`0o600` on Unix).
+pub fn save_known_peers(peers: &[String]) -> io::Result<()> {
+    save_known_peers_to(&known_peers_path(), peers)
+}
+
+fn save_known_peers_to(path: &Path, peers: &[String]) -> io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        ensure_private_dir(dir)?;
+    }
+    let mut deduped = Vec::with_capacity(peers.len().min(MAX_KNOWN_PEERS));
+    for p in peers {
+        let trimmed = p.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !deduped.iter().any(|existing| existing == trimmed) {
+            deduped.push(trimmed.to_string());
+            if deduped.len() >= MAX_KNOWN_PEERS {
+                break;
+            }
+        }
+    }
+    let file = KnownPeersFile { peers: deduped };
+    let data = toml::to_string_pretty(&file).map_err(io::Error::other)?;
+    write_private_replace(path, data.as_bytes())
 }
 
 // ── Chat history persistence (MCH2 encrypted at rest) ──────────────
@@ -940,6 +1000,39 @@ mdns = false
         assert!(loaded.len() <= 5, "compaction should keep history bounded: {}", loaded.len());
         assert_eq!(loaded.last().unwrap().msg_id, [9u8; 16]);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn founder_pub_key_and_known_peers_round_trip_and_bound() {
+        let dir = temp_dir("founder-known");
+        let cfg_path = dir.join("config.toml");
+        let founder_hex = "ab".repeat(32);
+        let cfg = ChatConfig {
+            nick: "alice".into(),
+            founder_pub_key: Some(founder_hex.clone()),
+            ..Default::default()
+        };
+        save_config_to(&cfg_path, &cfg).unwrap();
+        let reloaded = parse_config(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(reloaded.founder_pub_key.as_deref(), Some(founder_hex.as_str()));
+
+        let peers_path = dir.join("known_peers.toml");
+        let input: Vec<String> = (0..12)
+            .map(|i| format!("peer-{i}"))
+            .chain(std::iter::once("peer-0".to_string()))
+            .collect();
+        save_known_peers_to(&peers_path, &input).unwrap();
+        let loaded = load_known_peers_from(&peers_path);
+        assert_eq!(loaded.len(), MAX_KNOWN_PEERS);
+        assert_eq!(loaded[0], "peer-0");
+        assert_eq!(loaded[7], "peer-7");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&peers_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{mode:o}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

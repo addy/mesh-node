@@ -5,13 +5,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
 use futures::StreamExt;
 use iroh::RelayMode;
+use iroh_tickets::endpoint::EndpointTicket;
 use mesh_node::chat::message::Channel;
 use mesh_node::crypto;
 use mesh_node::event::MeshEvent;
 use mesh_node::identity::NodeId;
 use mesh_node::membership::actor::MemberInfo;
-use mesh_node::netcfg::{self, describe_home_relay, parse_seed, RelayChoice, RelaySettings};
-use mesh_node::{MeshConfig, MeshNode};
+use mesh_node::netcfg::{
+    self, check_ticket_relay_mismatch, describe_home_relay, parse_invite_bundle, parse_seed,
+    DiscoverySettings, RelayBundle, RelayChoice, RelaySettings,
+};
+use mesh_node::protocol::messages::RejectReason;
+use mesh_node::{KnockInfo, MeshConfig, MeshNode, SeedState};
 use ratatui::DefaultTerminal;
 use tokio::sync::broadcast;
 
@@ -29,6 +34,7 @@ pub enum Screen {
 pub enum Popup {
     Invite,
     Members,
+    Knocks,
     Help,
     Identity,
     Confirm(String),
@@ -62,6 +68,18 @@ pub enum Action {
     RefreshMembers,
     FinalizeJoin(NodeId),
     SyncHistory(NodeId),
+    CreateInviteLink {
+        uses: u32,
+        ttl_mins: u64,
+        include_relay_token: bool,
+    },
+    RefreshKnocks,
+    ApproveJoin(NodeId),
+    DenyJoin(NodeId),
+    AddSeed(EndpointTicket),
+    RemoveSeed(NodeId),
+    Reconnect,
+    ListSeeds,
 }
 
 pub struct App {
@@ -69,8 +87,12 @@ pub struct App {
     pub screen: Screen,
     pub setup_step: u8,
     pub setup_input: TextInput,
+    /// Contextual hint shown under the current setup step (e.g. custom relay mismatch).
+    pub setup_hint: Option<String>,
     /// Validation error shown under the current setup step.
     pub setup_error: Option<String>,
+    /// Single-use join token parsed from a `mesh-invite://v1/...` link (RAM only; never persisted).
+    pub pending_join_token: Option<[u8; 32]>,
 
     pub keypair_seed: [u8; 32],
     pub our_pub_key: [u8; 32],
@@ -88,11 +110,15 @@ pub struct App {
     pub last_msg_inner_width: Cell<u16>,
 
     pub members: Vec<MemberInfo>,
+    pub pending_knocks: Vec<KnockInfo>,
+    pub knocks_selected: usize,
 
     pub popup: Option<Popup>,
     pub popup_input: TextInput,
 
     pub status: Option<(String, Instant)>,
+    /// Persistent rejection banner (cleared on ConnectionEstablished or Esc).
+    pub rejection_banner: Option<String>,
     pub connection_count: usize,
     /// Active home relay, or "n0 default" / "disabled" / "custom: … (not connected)".
     pub relay_label: String,
@@ -104,6 +130,7 @@ pub struct App {
     pending_join_logs: Vec<(NodeId, Instant)>,
     seen_nodes: std::collections::HashSet<NodeId>,
     seen_msg_ids: std::collections::HashSet<([u8; 32], [u8; 16])>,
+    last_saved_known_peers: Vec<String>,
     persist_history: bool,
     has_synced_history: bool,
 }
@@ -115,7 +142,9 @@ impl App {
             screen: Screen::Setup,
             setup_step: 0,
             setup_input: TextInput::new(),
+            setup_hint: None,
             setup_error: None,
+            pending_join_token: None,
             keypair_seed: [0u8; 32],
             our_pub_key: [0u8; 32],
             our_nick: String::new(),
@@ -129,9 +158,12 @@ impl App {
             last_max_scroll: Cell::new(None),
             last_msg_inner_width: Cell::new(0),
             members: Vec::new(),
+            pending_knocks: Vec::new(),
+            knocks_selected: 0,
             popup: None,
             popup_input: TextInput::new(),
             status: None,
+            rejection_banner: None,
             connection_count: 0,
             relay_label: "starting…".into(),
             relay_mode: None,
@@ -140,6 +172,7 @@ impl App {
             pending_join_logs: Vec::new(),
             seen_nodes: std::collections::HashSet::new(),
             seen_msg_ids: std::collections::HashSet::new(),
+            last_saved_known_peers: Vec::new(),
             persist_history: false,
             has_synced_history: false,
         }
@@ -294,12 +327,39 @@ impl App {
 
     async fn start_node(&mut self) -> color_eyre::Result<broadcast::Receiver<MeshEvent>> {
         let mut seed_peers = Vec::new();
+        let mut seen_seed_ids = std::collections::HashSet::new();
         for seed in &self.config.seed_peers {
             if let Some(ticket) = parse_seed(seed) {
-                seed_peers.push(ticket);
+                let id = NodeId(ticket.endpoint_addr().id);
+                if *id.as_bytes() != self.our_pub_key && seen_seed_ids.insert(id) {
+                    seed_peers.push(ticket);
+                }
+            }
+        }
+        // Load fallback bootstrap seeds from known_peers.toml (ONB-05).
+        let cached_peers = config::load_known_peers();
+        self.last_saved_known_peers = cached_peers.clone();
+        for peer_str in &cached_peers {
+            if let Some(ticket) = parse_seed(peer_str) {
+                let id = NodeId(ticket.endpoint_addr().id);
+                if *id.as_bytes() != self.our_pub_key && seen_seed_ids.insert(id) {
+                    seed_peers.push(ticket);
+                }
             }
         }
         let seed_count = seed_peers.len();
+
+        // Pin founder_pub_key across restarts; for a fresh host starting a new
+        // network with empty seeds, automatically pin our own public key.
+        let founder_pub_key = match self.config.founder_pub_key.as_deref() {
+            Some(hex) => crypto::from_hex(hex).and_then(|b| <[u8; 32]>::try_from(b).ok()),
+            None if self.config.seed_peers.is_empty() && self.our_pub_key != [0u8; 32] => {
+                self.config.founder_pub_key = Some(crypto::to_hex(&self.our_pub_key));
+                let _ = config::save_config(&self.config);
+                Some(self.our_pub_key)
+            }
+            None => None,
+        };
 
         let base = if self.config.wan_mode {
             MeshConfig::wan_default()
@@ -314,11 +374,16 @@ impl App {
             (base.max_discovery_retries, base.recovery_base_delay)
         };
 
+        let join_token = self.pending_join_token.take();
         let mut config = MeshConfig {
             bind_addr: None,
             seed_peers,
             keypair_seed: Some(self.keypair_seed),
             require_invitation: true,
+            founder_pub_key,
+            trust_store_path: Some(config::config_dir().join("trust.bin")),
+            initial_nick: Some(self.our_nick.clone()),
+            join_token,
             max_discovery_retries: retries,
             recovery_base_delay: base_delay,
             ..base
@@ -501,17 +566,48 @@ impl App {
                         let conn_count = node.connections().await.len();
                         let ticket = node.ticket().to_string();
                         let home_relay = node.home_relay();
-                        Some((members, conn_count, ticket, home_relay))
+                        let knocks = node.pending_knocks().await;
+                        Some((members, conn_count, ticket, home_relay, knocks))
                     }
                     None => None,
                 };
-                if let Some((members, conn_count, ticket, home_relay)) = snapshot {
+                if let Some((members, conn_count, ticket, home_relay, knocks)) = snapshot {
                     self.members = members;
                     self.sort_members();
                     self.connection_count = conn_count;
                     self.our_ticket = Some(ticket);
+                    self.pending_knocks = knocks;
+                    if !self.pending_knocks.is_empty() {
+                        self.knocks_selected = self
+                            .knocks_selected
+                            .min(self.pending_knocks.len().saturating_sub(1));
+                    } else {
+                        self.knocks_selected = 0;
+                    }
                     if let Some(mode) = &self.relay_mode {
                         self.relay_label = describe_home_relay(home_relay.as_ref(), mode);
+                    }
+                    // Auto-save up to 8 recently seen alive peers to known_peers.toml (ONB-05).
+                    if self.persist_history && !self.members.is_empty() {
+                        let mut updated: Vec<String> = self
+                            .members
+                            .iter()
+                            .map(|m| m.node_id.to_string())
+                            .collect();
+                        for prev in &self.last_saved_known_peers {
+                            if updated.len() >= config::MAX_KNOWN_PEERS {
+                                break;
+                            }
+                            if !updated.contains(prev) {
+                                updated.push(prev.clone());
+                            }
+                        }
+                        updated.truncate(config::MAX_KNOWN_PEERS);
+                        if updated != self.last_saved_known_peers {
+                            if config::save_known_peers(&updated).is_ok() {
+                                self.last_saved_known_peers = updated;
+                            }
+                        }
                     }
                 }
             }
@@ -540,6 +636,163 @@ impl App {
                 match result {
                     Ok(()) => self.set_status("Syncing history...".into()),
                     Err(e) => self.set_status(format!("History sync failed: {e}")),
+                }
+            }
+            Action::CreateInviteLink {
+                uses,
+                ttl_mins,
+                include_relay_token,
+            } => {
+                let relay_bundle =
+                    RelayBundle::from_settings(&self.config.relay, include_relay_token);
+                let has_relay_token = relay_bundle
+                    .as_ref()
+                    .is_some_and(|r| r.auth_token.is_some());
+                let discovery_bundle = if self.config.discovery == DiscoverySettings::default() {
+                    None
+                } else {
+                    Some(self.config.discovery.clone())
+                };
+                let res = match &self.node {
+                    Some(node) => Some(
+                        node.create_invite_bundle(
+                            uses,
+                            Duration::from_secs(ttl_mins.saturating_mul(60)),
+                            relay_bundle,
+                            discovery_bundle,
+                            Some(self.our_nick.clone()),
+                        )
+                        .await,
+                    ),
+                    None => None,
+                };
+                match res {
+                    Some(Ok(link)) => {
+                        copy_to_clipboard_osc52(&link);
+                        let warn_line = if has_relay_token {
+                            "\nWarning: Includes relay token — share privately!"
+                        } else {
+                            ""
+                        };
+                        self.set_status(format!(
+                            "Invite link copied ({uses} use, {ttl_mins}m){}",
+                            if has_relay_token {
+                                " [Includes relay token — share privately]"
+                            } else {
+                                ""
+                            }
+                        ));
+                        self.popup = Some(Popup::Confirm(format!(
+                            "Invite link copied to clipboard ({uses} use(s), {ttl_mins} min):{warn_line}\n\n{link}"
+                        )));
+                    }
+                    Some(Err(e)) => {
+                        self.popup = Some(Popup::Error(format!("Invite link failed: {e}")));
+                    }
+                    None => {
+                        self.popup = Some(Popup::Error("Not connected to mesh".into()));
+                    }
+                }
+            }
+            Action::RefreshKnocks => {
+                if let Some(node) = &self.node {
+                    self.pending_knocks = node.pending_knocks().await;
+                    if !self.pending_knocks.is_empty() {
+                        self.knocks_selected = self
+                            .knocks_selected
+                            .min(self.pending_knocks.len().saturating_sub(1));
+                    } else {
+                        self.knocks_selected = 0;
+                    }
+                }
+            }
+            Action::ApproveJoin(peer) => {
+                let res = match &self.node {
+                    Some(node) => Some(node.approve_join(peer).await),
+                    None => None,
+                };
+                self.pending_knocks.retain(|k| k.peer != peer);
+                let short = crypto::to_hex(&peer.as_bytes()[..4]);
+                match res {
+                    Some(Ok(())) => self.set_status(format!("Approved [{short}] — dialing back")),
+                    Some(Err(e)) => self.set_status(format!("Approve failed: {e}")),
+                    None => self.set_status("Not connected to mesh".into()),
+                }
+            }
+            Action::DenyJoin(peer) => {
+                let res = match &self.node {
+                    Some(node) => Some(node.deny_join(peer).await),
+                    None => None,
+                };
+                self.pending_knocks.retain(|k| k.peer != peer);
+                let short = crypto::to_hex(&peer.as_bytes()[..4]);
+                match res {
+                    Some(Ok(())) => self.set_status(format!("Denied [{short}] (muted 10m)")),
+                    Some(Err(e)) => self.set_status(format!("Deny failed: {e}")),
+                    None => self.set_status("Not connected to mesh".into()),
+                }
+            }
+            Action::AddSeed(ticket) => {
+                let short = crypto::to_hex(&ticket.endpoint_addr().id.as_bytes()[..4]);
+                let res = match &self.node {
+                    Some(node) => Some(node.add_seed(ticket).await),
+                    None => None,
+                };
+                match res {
+                    Some(Ok(())) => self.set_status(format!("Added seed [{short}] — dialing...")),
+                    Some(Err(e)) => self.set_status(format!("Add seed failed: {e}")),
+                    None => self.set_status("Saved seed (node not started)".into()),
+                }
+            }
+            Action::RemoveSeed(peer) => {
+                let short = crypto::to_hex(&peer.as_bytes()[..4]);
+                let res = match &self.node {
+                    Some(node) => Some(node.remove_seed(peer).await),
+                    None => None,
+                };
+                match res {
+                    Some(Ok(())) => self.set_status(format!("Removed seed [{short}]")),
+                    Some(Err(e)) => self.set_status(format!("Remove seed failed: {e}")),
+                    None => self.set_status("Removed seed from config".into()),
+                }
+            }
+            Action::Reconnect => {
+                let res = match &self.node {
+                    Some(node) => Some(node.reconnect().await),
+                    None => None,
+                };
+                match res {
+                    Some(Ok(())) => {
+                        self.rejection_banner = None;
+                        self.set_status("Reconnecting to seeds...".into());
+                    }
+                    Some(Err(e)) => self.set_status(format!("Reconnect failed: {e}")),
+                    None => self.set_status("Not connected to mesh".into()),
+                }
+            }
+            Action::ListSeeds => {
+                let diags = match &self.node {
+                    Some(node) => node.seed_status().await,
+                    None => Vec::new(),
+                };
+                if self.config.seed_peers.is_empty() && diags.is_empty() {
+                    self.popup = Some(Popup::Confirm(
+                        "No seeds configured.\nUse /seed add <ticket|nodeid> to add one.".into(),
+                    ));
+                } else {
+                    let mut lines = vec!["Configured seeds:".to_string()];
+                    for (idx, raw) in self.config.seed_peers.iter().enumerate() {
+                        let parsed_id = parse_seed(raw).map(|t| NodeId(t.endpoint_addr().id));
+                        let state_str = parsed_id
+                            .and_then(|id| diags.iter().find(|d| d.peer == id))
+                            .map(|d| format_seed_state(&d.state))
+                            .unwrap_or_else(|| "configured".into());
+                        let label = parsed_id
+                            .map(|id| format!("{id}"))
+                            .unwrap_or_else(|| raw.chars().take(24).collect());
+                        lines.push(format!("  {}. {}  [{}]", idx + 1, label, state_str));
+                    }
+                    self.popup = Some(Popup::Confirm(lines.join("\n")));
                 }
             }
         }
@@ -618,8 +871,64 @@ impl App {
                 self.pending_actions.push(Action::RefreshMembers);
                 self.push_system_msg(format!("{nick} was revoked"));
             }
+            MeshEvent::ConnectionEstablished(_) => {
+                self.rejection_banner = None;
+                self.pending_actions.push(Action::RefreshMembers);
+            }
             MeshEvent::ConnectionRejected { peer, reason } => {
-                self.set_status(format!("Rejected by {peer}: {reason}"));
+                let banner = match reason {
+                    RejectReason::AwaitingApproval | RejectReason::NoInvitation => {
+                        format!(
+                            "Waiting for invite/approval from {peer} — share key (F3) or wait"
+                        )
+                    }
+                    RejectReason::KeyRevoked => {
+                        format!("Access denied: your key was revoked by {peer}")
+                    }
+                    RejectReason::InvalidJoinToken => {
+                        "Invite link expired or already used — ask host for a new link".into()
+                    }
+                    RejectReason::AtMaxDegree => {
+                        format!("Peer {peer} is at capacity — retrying...")
+                    }
+                    RejectReason::Other(msg) => {
+                        format!("Rejected by {peer}: {}", sanitize_text(&msg))
+                    }
+                };
+                self.rejection_banner = Some(banner);
+            }
+            MeshEvent::JoinRequested { peer, nick } => {
+                let safe_nick = nick.as_deref().map(sanitize_text).filter(|s| !s.is_empty());
+                if let Some(existing) = self.pending_knocks.iter_mut().find(|k| k.peer == peer) {
+                    existing.age_secs = 0;
+                    if safe_nick.is_some() {
+                        existing.nick = safe_nick.clone();
+                    }
+                } else {
+                    if self.pending_knocks.len() >= 16 {
+                        self.pending_knocks.remove(0);
+                    }
+                    self.pending_knocks.push(KnockInfo {
+                        peer,
+                        nick: safe_nick.clone(),
+                        age_secs: 0,
+                    });
+                }
+                let short = crypto::to_hex(&peer.as_bytes()[..4]);
+                let label = match safe_nick {
+                    Some(n) => format!("{n} [{short}]"),
+                    None => format!("[{short}]"),
+                };
+                self.set_status(format!(
+                    "{label} wants to join — press F5 to review (/approve)"
+                ));
+                self.pending_actions.push(Action::RefreshKnocks);
+            }
+            MeshEvent::SeedDialFailed { peer, reason } => {
+                self.set_status(format!(
+                    "Seed {peer} dial failed: {}",
+                    sanitize_text(&reason)
+                ));
             }
             MeshEvent::Disconnected => {
                 self.set_status("Disconnected!".into());
@@ -639,6 +948,7 @@ impl App {
                     &self.our_pub_key,
                     self.setup_step,
                     &self.setup_input,
+                    self.setup_hint.as_deref(),
                     self.setup_error.as_deref(),
                 );
             }
@@ -694,7 +1004,7 @@ impl App {
     }
 
     /// Apply one submitted setup line. Returns `true` when setup is complete.
-    /// Steps: 0 nick, 1 seed peer, 2 relay URL (empty = n0 relays), 3 relay token.
+    /// Steps: 0 nick, 1 invite link or seed peer, 2 relay URL (empty = n0 relays), 3 relay token.
     fn setup_submit(&mut self, val: String) -> bool {
         self.setup_error = None;
         match self.setup_step {
@@ -704,23 +1014,91 @@ impl App {
                 }
                 self.our_nick = val;
                 self.setup_step = 1;
+                self.setup_hint = None;
+                self.setup_input.clear();
                 false
             }
             1 => {
-                if !val.is_empty() {
-                    if parse_seed(&val).is_none() {
-                        self.setup_error = Some(
-                            "Invalid seed: paste a node ticket (endpoint…) or NodeId".into(),
-                        );
-                        return false;
+                if val.is_empty() {
+                    // Fresh host starting a new network: pin our own key as Founder.
+                    if self.our_pub_key != [0u8; 32] {
+                        self.config.founder_pub_key = Some(crypto::to_hex(&self.our_pub_key));
                     }
-                    self.config.seed_peers.push(val);
+                    self.setup_hint = None;
+                    self.setup_input.clear();
+                    self.setup_step = 2;
+                    return false;
+                }
+                if val.starts_with("mesh-invite://") {
+                    match parse_invite_bundle(&val) {
+                        Ok(mut bundle) => {
+                            let relay_cfg = bundle
+                                .relay
+                                .as_ref()
+                                .map(RelayBundle::to_settings)
+                                .unwrap_or_default();
+                            let discovery_cfg = bundle.discovery.clone().unwrap_or_default();
+                            if let Err(e) = relay_cfg.to_relay_mode_with_env_token(None) {
+                                bundle.zeroize_secrets();
+                                self.setup_error = Some(format!("Invalid invite relay: {e}"));
+                                return false;
+                            }
+                            if let Err(e) = discovery_cfg.to_address_lookup() {
+                                bundle.zeroize_secrets();
+                                self.setup_error = Some(format!("Invalid invite discovery: {e}"));
+                                return false;
+                            }
+                            self.config.seed_peers =
+                                vec![EndpointTicket::new(bundle.seed.clone()).to_string()];
+                            self.config.founder_pub_key =
+                                bundle.founder_pub_key.map(|k| crypto::to_hex(&k));
+                            self.config.relay = relay_cfg;
+                            self.config.discovery = discovery_cfg;
+                            // Keep join_token in RAM only — NEVER written to config.toml!
+                            self.pending_join_token = bundle.join_token.take();
+                            let status = match bundle.sponsor_nick.as_deref() {
+                                Some(s) if !s.trim().is_empty() => {
+                                    format!("Joining via {}'s invite...", sanitize_text(s))
+                                }
+                                _ => "Joining via invite link...".into(),
+                            };
+                            bundle.zeroize_secrets();
+                            self.set_status(status);
+                            self.setup_hint = None;
+                            self.setup_input.clear();
+                            return true;
+                        }
+                        Err(e) => {
+                            self.setup_error = Some(format!("Invalid invite link: {e}"));
+                            return false;
+                        }
+                    }
+                }
+                let Some(ticket) = parse_seed(&val) else {
+                    self.setup_error = Some(
+                        "Invalid seed: paste an invite link (mesh-invite://...), ticket, or NodeId"
+                            .into(),
+                    );
+                    return false;
+                };
+                self.config.seed_peers.push(val);
+                if let Some(relay_url) = check_ticket_relay_mismatch(&ticket, &self.config.relay) {
+                    let url_str = relay_url.to_string();
+                    self.setup_hint = Some(format!(
+                        "Seed uses custom relay {url_str} — press Enter to use it (token prompt next)"
+                    ));
+                    self.setup_input.set(&url_str);
+                } else {
+                    self.setup_hint = None;
+                    self.setup_input.clear();
                 }
                 self.setup_step = 2;
                 false
             }
             2 => {
                 if val.is_empty() {
+                    self.setup_hint = None;
+                    self.setup_input.clear();
                     return true; // n0 public relays
                 }
                 let relay = RelaySettings {
@@ -733,6 +1111,8 @@ impl App {
                     return false;
                 }
                 self.config.relay = relay;
+                self.setup_hint = None;
+                self.setup_input.clear();
                 self.setup_step = 3;
                 false
             }
@@ -740,6 +1120,8 @@ impl App {
                 if !val.is_empty() {
                     self.config.relay.auth_token = Some(val);
                 }
+                self.setup_hint = None;
+                self.setup_input.clear();
                 true
             }
         }
@@ -749,11 +1131,7 @@ impl App {
         match key.code {
             KeyCode::Enter => {
                 let val = self.setup_input.as_str().trim().to_string();
-                let step = self.setup_step;
                 let done = self.setup_submit(val);
-                if self.setup_step != step || done {
-                    self.setup_input.clear();
-                }
                 if done {
                     self.config.nick = self.our_nick.clone();
                     match config::save_config(&self.config) {
@@ -767,10 +1145,13 @@ impl App {
             KeyCode::Esc => {
                 if self.setup_step > 0 && self.setup_step < 255 {
                     self.setup_step -= 1;
+                    self.setup_hint = None;
                     self.setup_error = None;
                     self.setup_input.clear();
                     if self.setup_step == 1 {
                         self.config.seed_peers.clear();
+                        self.config.founder_pub_key = None;
+                        self.pending_join_token = None;
                     } else if self.setup_step == 2 {
                         self.config.relay = RelaySettings::default();
                     }
@@ -830,7 +1211,11 @@ impl App {
                 self.jump_to_bottom();
             }
             KeyCode::Esc => {
-                self.input.clear();
+                if !self.input.is_empty() {
+                    self.input.clear();
+                } else {
+                    self.rejection_banner = None;
+                }
             }
             KeyCode::F(1) => {
                 self.popup = Some(Popup::Help);
@@ -858,10 +1243,28 @@ impl App {
                 self.popup_input.clear();
                 self.popup = Some(Popup::Invite);
             }
+            KeyCode::F(5) => {
+                self.open_knocks_popup();
+            }
+            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.open_knocks_popup();
+            }
             _ => {
                 self.input.handle_key(key);
             }
         }
+    }
+
+    fn open_knocks_popup(&mut self) {
+        if !self.pending_knocks.is_empty() {
+            self.knocks_selected = self
+                .knocks_selected
+                .min(self.pending_knocks.len().saturating_sub(1));
+        } else {
+            self.knocks_selected = 0;
+        }
+        self.popup = Some(Popup::Knocks);
+        self.pending_actions.push(Action::RefreshKnocks);
     }
 
     fn handle_popup_key(&mut self, key: KeyEvent) {
@@ -877,9 +1280,65 @@ impl App {
                     self.popup_input.clear();
                     self.do_invite(&hex);
                 }
+                KeyCode::Char('i') | KeyCode::Char('I') if self.popup_input.is_empty() => {
+                    self.popup = None;
+                    self.popup_input.clear();
+                    self.pending_actions.push(Action::CreateInviteLink {
+                        uses: 1,
+                        ttl_mins: 15,
+                        include_relay_token: true,
+                    });
+                }
                 _ => {
                     self.popup_input.handle_key(key);
                 }
+            },
+            Some(Popup::Knocks) => match key.code {
+                KeyCode::Esc => {
+                    self.popup = None;
+                }
+                KeyCode::Up => {
+                    self.knocks_selected = self.knocks_selected.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    if !self.pending_knocks.is_empty() {
+                        let max_idx = self.pending_knocks.len() - 1;
+                        self.knocks_selected = (self.knocks_selected + 1).min(max_idx);
+                    }
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    if !self.pending_knocks.is_empty() {
+                        let idx = self
+                            .knocks_selected
+                            .min(self.pending_knocks.len() - 1);
+                        let knock = self.pending_knocks.remove(idx);
+                        self.knocks_selected = self
+                            .knocks_selected
+                            .min(self.pending_knocks.len().saturating_sub(1));
+                        self.pending_actions.push(Action::ApproveJoin(knock.peer));
+                        if self.pending_knocks.is_empty() {
+                            self.popup = None;
+                        }
+                    } else {
+                        self.popup = None;
+                    }
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('d') | KeyCode::Char('D') => {
+                    if !self.pending_knocks.is_empty() {
+                        let idx = self
+                            .knocks_selected
+                            .min(self.pending_knocks.len() - 1);
+                        let knock = self.pending_knocks.remove(idx);
+                        self.knocks_selected = self
+                            .knocks_selected
+                            .min(self.pending_knocks.len().saturating_sub(1));
+                        self.pending_actions.push(Action::DenyJoin(knock.peer));
+                        if self.pending_knocks.is_empty() {
+                            self.popup = None;
+                        }
+                    }
+                }
+                _ => {}
             },
             Some(Popup::ConfirmRevoke { pub_key, .. }) => {
                 let pub_key = *pub_key;
@@ -896,6 +1355,14 @@ impl App {
                 }
             }
             Some(Popup::Identity) => match key.code {
+                KeyCode::Char('i') | KeyCode::Char('I') => {
+                    self.popup = None;
+                    self.pending_actions.push(Action::CreateInviteLink {
+                        uses: 1,
+                        ttl_mins: 15,
+                        include_relay_token: true,
+                    });
+                }
                 KeyCode::Char('t') | KeyCode::Char('T') => {
                     if let Some(ticket) = self.our_ticket.clone() {
                         copy_to_clipboard_osc52(&ticket);
@@ -1021,6 +1488,24 @@ impl App {
                         self.do_invite(rest);
                     }
                 }
+                "/invite-link" => {
+                    self.do_invite_link(rest);
+                }
+                "/approve" => {
+                    self.do_approve_or_deny(rest, true);
+                }
+                "/deny" => {
+                    self.do_approve_or_deny(rest, false);
+                }
+                "/knocks" => {
+                    self.open_knocks_popup();
+                }
+                "/seed" => {
+                    self.do_seed_cmd(rest);
+                }
+                "/reconnect" => {
+                    self.pending_actions.push(Action::Reconnect);
+                }
                 "/revoke" => {
                     if rest.is_empty() {
                         self.set_status("Usage: /revoke <nick|hex>".into());
@@ -1087,6 +1572,247 @@ impl App {
         let mut pub_key = [0u8; 32];
         pub_key.copy_from_slice(&bytes);
         self.pending_actions.push(Action::Invite(pub_key));
+    }
+
+    fn do_invite_link(&mut self, args: &str) {
+        let mut uses: u32 = 1;
+        let mut ttl_mins: u64 = 15;
+        let mut include_relay_token = true;
+        let mut positional = Vec::new();
+        for tok in args.split_whitespace() {
+            if tok == "--no-relay-token" {
+                include_relay_token = false;
+            } else {
+                positional.push(tok);
+            }
+        }
+        if let Some(u) = positional.first() {
+            match u.parse::<u32>() {
+                Ok(v) if (1..=1000).contains(&v) => uses = v,
+                _ => {
+                    self.set_status(
+                        "Usage: /invite-link [uses 1..1000] [ttl_min 1..10080] [--no-relay-token]"
+                            .into(),
+                    );
+                    return;
+                }
+            }
+        }
+        if let Some(t) = positional.get(1) {
+            match t.parse::<u64>() {
+                Ok(v) if (1..=10080).contains(&v) => ttl_mins = v,
+                _ => {
+                    self.set_status(
+                        "Usage: /invite-link [uses 1..1000] [ttl_min 1..10080] [--no-relay-token]"
+                            .into(),
+                    );
+                    return;
+                }
+            }
+        }
+        if positional.len() > 2 {
+            self.set_status(
+                "Usage: /invite-link [uses] [ttl_min] [--no-relay-token]".into(),
+            );
+            return;
+        }
+        self.pending_actions.push(Action::CreateInviteLink {
+            uses,
+            ttl_mins,
+            include_relay_token,
+        });
+    }
+
+    fn resolve_knock_target(&self, target: &str) -> Result<NodeId, String> {
+        let trimmed = target.trim();
+        // Full 64-char hex pubkey works even if knock aged out of local cache.
+        if trimmed.len() == 64 {
+            if let Some(bytes) = crypto::from_hex(trimmed) {
+                if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                    if let Ok(ep) = iroh::EndpointId::from_bytes(&arr) {
+                        return Ok(NodeId(ep));
+                    }
+                }
+            }
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        let is_hex_prefix =
+            trimmed.len() >= 4 && trimmed.chars().all(|c| c.is_ascii_hexdigit());
+        let matches: Vec<&KnockInfo> = self
+            .pending_knocks
+            .iter()
+            .filter(|k| {
+                let nick_match = k
+                    .nick
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(trimmed));
+                let hex_match = is_hex_prefix
+                    && crypto::to_hex(k.peer.as_bytes()).starts_with(&lower);
+                nick_match || hex_match
+            })
+            .collect();
+
+        match matches.as_slice() {
+            [] => Err(format!(
+                "No pending join request matching '{trimmed}'. Press F5 to view queue."
+            )),
+            [single] => Ok(single.peer),
+            many => {
+                let choices: Vec<String> = many
+                    .iter()
+                    .map(|k| {
+                        let nick = k.nick.as_deref().unwrap_or("?");
+                        let short = crypto::to_hex(&k.peer.as_bytes()[..4]);
+                        format!("{nick} [{short}]")
+                    })
+                    .collect();
+                Err(format!("Ambiguous request '{trimmed}': {}", choices.join(", ")))
+            }
+        }
+    }
+
+    fn do_approve_or_deny(&mut self, rest: &str, approve: bool) {
+        let verb = if approve { "/approve" } else { "/deny" };
+        if rest.is_empty() {
+            if self.pending_knocks.len() == 1 {
+                let peer = self.pending_knocks.remove(0).peer;
+                self.pending_actions.push(if approve {
+                    Action::ApproveJoin(peer)
+                } else {
+                    Action::DenyJoin(peer)
+                });
+            } else if self.pending_knocks.is_empty() {
+                self.set_status(format!("No pending join requests. Usage: {verb} <nick|hex>"));
+            } else {
+                self.open_knocks_popup();
+            }
+            return;
+        }
+        match self.resolve_knock_target(rest) {
+            Ok(peer) => {
+                self.pending_knocks.retain(|k| k.peer != peer);
+                self.pending_actions.push(if approve {
+                    Action::ApproveJoin(peer)
+                } else {
+                    Action::DenyJoin(peer)
+                });
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    fn do_seed_cmd(&mut self, rest: &str) {
+        let (sub, arg) = match rest.split_once(char::is_whitespace) {
+            Some((s, a)) => (s, a.trim()),
+            None => (rest, ""),
+        };
+        match sub {
+            "add" => {
+                if arg.is_empty() {
+                    self.set_status("Usage: /seed add <ticket_or_nodeid>".into());
+                    return;
+                }
+                let Some(ticket) = parse_seed(arg) else {
+                    self.set_status("Invalid seed: pass a node ticket or NodeId".into());
+                    return;
+                };
+                let new_id = NodeId(ticket.endpoint_addr().id);
+                if *new_id.as_bytes() == self.our_pub_key {
+                    self.set_status("Cannot add self as a seed peer".into());
+                    return;
+                }
+                if let Some(relay_url) = check_ticket_relay_mismatch(&ticket, &self.config.relay) {
+                    self.push_system_msg(format!(
+                        "Warning: seed uses custom relay {relay_url} which is not in your [relay] config"
+                    ));
+                }
+                // Replace existing entry for the same NodeId or append.
+                let mut replaced = false;
+                for existing in &mut self.config.seed_peers {
+                    if parse_seed(existing)
+                        .is_some_and(|t| NodeId(t.endpoint_addr().id) == new_id)
+                    {
+                        *existing = arg.to_string();
+                        replaced = true;
+                        break;
+                    }
+                }
+                if !replaced {
+                    self.config.seed_peers.push(arg.to_string());
+                }
+                if self.persist_history {
+                    if let Err(e) = config::save_config(&self.config) {
+                        self.set_status(format!("Seed added (config save failed: {e})"));
+                    }
+                }
+                self.pending_actions.push(Action::AddSeed(ticket));
+            }
+            "list" | "" => {
+                self.pending_actions.push(Action::ListSeeds);
+            }
+            "remove" | "rm" => {
+                if arg.is_empty() {
+                    self.set_status("Usage: /seed remove <idx_or_prefix>".into());
+                    return;
+                }
+                let idx_match = arg
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|one_based| one_based.checked_sub(1))
+                    .filter(|&i| i < self.config.seed_peers.len());
+
+                let target_idx = if let Some(i) = idx_match {
+                    Some(i)
+                } else {
+                    let lower = arg.to_ascii_lowercase();
+                    let matches: Vec<usize> = self
+                        .config
+                        .seed_peers
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, raw)| {
+                            let id_match = parse_seed(raw).is_some_and(|t| {
+                                let id = NodeId(t.endpoint_addr().id);
+                                id.to_string().to_ascii_lowercase().starts_with(&lower)
+                                    || crypto::to_hex(id.as_bytes()).starts_with(&lower)
+                            });
+                            id_match || raw.to_ascii_lowercase().starts_with(&lower)
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    match matches.as_slice() {
+                        [single] => Some(*single),
+                        [] => {
+                            self.set_status(format!("No seed matching '{arg}'. Use /seed list."));
+                            return;
+                        }
+                        _ => {
+                            self.set_status(format!(
+                                "Ambiguous seed '{arg}'. Use 1-based index from /seed list."
+                            ));
+                            return;
+                        }
+                    }
+                };
+
+                if let Some(i) = target_idx {
+                    let removed_raw = self.config.seed_peers.remove(i);
+                    if self.persist_history {
+                        let _ = config::save_config(&self.config);
+                    }
+                    if let Some(ticket) = parse_seed(&removed_raw) {
+                        let peer = NodeId(ticket.endpoint_addr().id);
+                        self.pending_actions.push(Action::RemoveSeed(peer));
+                    } else {
+                        self.set_status("Removed invalid seed entry".into());
+                    }
+                }
+            }
+            _ => {
+                self.set_status("Usage: /seed add <ticket> | /seed list | /seed remove <idx|prefix>".into());
+            }
+        }
     }
 
     fn do_revoke(&mut self, target: &str) {
@@ -1279,6 +2005,21 @@ impl App {
             .find(|m| m.node_id == id)
             .and_then(|m| m.nick.as_deref().map(sanitize_text))
             .unwrap_or_else(|| format!("{id}"))
+    }
+}
+
+fn format_seed_state(state: &SeedState) -> String {
+    match state {
+        SeedState::Connected => "connected".into(),
+        SeedState::Dialing => "dialing".into(),
+        SeedState::Backoff {
+            retry_in_secs,
+            last_error,
+        } => match last_error {
+            Some(err) => format!("retry in {retry_in_secs}s: {}", sanitize_text(err)),
+            None => format!("retry in {retry_in_secs}s"),
+        },
+        SeedState::Rejected(reason) => format!("rejected: {reason}"),
     }
 }
 
@@ -1622,5 +2363,192 @@ mod tests {
         assert_eq!(encode_base64(b"fo"), "Zm8=");
         assert_eq!(encode_base64(b"foo"), "Zm9v");
         assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn setup_step1_parses_invite_bundle_skips_relay_steps_and_keeps_join_token_ram_only() {
+        use mesh_node::netcfg::{encode_invite_bundle, DiscoveryChoice, InviteBundleV1};
+
+        let host_id = NodeId(iroh::SecretKey::from_bytes(&[7u8; 32]).public());
+        let relay_url: iroh::RelayUrl = "https://relay.example.com/".parse().unwrap();
+        let addr = iroh::EndpointAddr::new(host_id.0).with_relay_url(relay_url);
+        let founder_key = [0xAA; 32];
+        let join_tok = [0x77; 32];
+        let bundle = InviteBundleV1 {
+            seed: addr.clone(),
+            founder_pub_key: Some(founder_key),
+            relay: Some(RelayBundle {
+                mode: RelayChoice::Custom,
+                urls: vec!["https://relay.example.com".into()],
+                auth_token: Some("relay-secret".into()),
+                quic_port: Some(8443),
+            }),
+            discovery: Some(DiscoverySettings {
+                mode: DiscoveryChoice::None,
+                pkarr_relay: None,
+                dns_origin: None,
+                mdns: false,
+            }),
+            join_token: Some(join_tok),
+            sponsor_nick: Some("alice".into()),
+        };
+        let link = encode_invite_bundle(&bundle).unwrap();
+
+        let mut app = App::new();
+        assert!(!app.setup_submit("bob".into()));
+        assert_eq!(app.setup_step, 1);
+
+        // Submitting mesh-invite://v1/... skips Steps 2 & 3 and returns done=true immediately.
+        assert!(app.setup_submit(link));
+        assert_eq!(app.our_nick, "bob");
+        assert_eq!(app.pending_join_token, Some(join_tok));
+        assert_eq!(
+            app.config.founder_pub_key.as_deref(),
+            Some(crypto::to_hex(&founder_key).as_str())
+        );
+        assert_eq!(app.config.relay.mode, RelayChoice::Custom);
+        assert_eq!(app.config.relay.urls, vec!["https://relay.example.com".to_string()]);
+        assert_eq!(app.config.relay.auth_token.as_deref(), Some("relay-secret"));
+        assert_eq!(app.config.discovery.mode, DiscoveryChoice::None);
+        assert!(!app.config.discovery.mdns);
+        assert_eq!(app.config.seed_peers.len(), 1);
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|(s, _)| s.contains("alice")),
+            "expected sponsor summary status"
+        );
+
+        // Verify serialized config.toml NEVER contains join_token!
+        let toml_text = toml::to_string_pretty(&app.config).unwrap();
+        assert!(!toml_text.contains("join_token"), "{toml_text}");
+        assert!(!toml_text.contains(&crypto::to_hex(&join_tok)), "{toml_text}");
+    }
+
+    #[test]
+    fn setup_step1_ticket_relay_mismatch_prefills_step2_and_sets_hint() {
+        let host_id = NodeId(iroh::SecretKey::from_bytes(&[8u8; 32]).public());
+        let custom_url: iroh::RelayUrl = "https://custom-relay.example.com/".parse().unwrap();
+        let ticket = EndpointTicket::new(iroh::EndpointAddr::new(host_id.0).with_relay_url(custom_url.clone()));
+
+        let mut app = App::new();
+        assert!(!app.setup_submit("bob".into()));
+        assert_eq!(app.setup_step, 1);
+        assert!(!app.setup_submit(ticket.to_string()));
+        assert_eq!(app.setup_step, 2);
+        assert_eq!(app.setup_input.as_str(), custom_url.to_string());
+        assert!(
+            app.setup_hint
+                .as_deref()
+                .is_some_and(|h| h.contains("custom-relay.example.com")),
+            "expected custom relay mismatch hint, got {:?}",
+            app.setup_hint
+        );
+    }
+
+    #[test]
+    fn knocks_popup_approve_and_deny_actions_and_commands() {
+        let mut app = App::new();
+        let peer1 = NodeId::random();
+        let peer2 = NodeId::random();
+
+        app.handle_mesh_event(MeshEvent::JoinRequested {
+            peer: peer1,
+            nick: Some("bob".into()),
+        });
+        app.handle_mesh_event(MeshEvent::JoinRequested {
+            peer: peer2,
+            nick: Some("carol".into()),
+        });
+        assert_eq!(app.pending_knocks.len(), 2);
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|(s, _)| s.contains("F5") && s.contains("carol")));
+
+        // Open Knocks popup via F5 and approve first entry with 'y'
+        app.pending_actions.clear();
+        app.handle_chat_key(key(KeyCode::F(5)));
+        assert_eq!(app.popup, Some(Popup::Knocks));
+        app.pending_actions.clear();
+        app.handle_popup_key(key(KeyCode::Char('y')));
+        assert_eq!(app.pending_actions, vec![Action::ApproveJoin(peer1)]);
+        assert_eq!(app.pending_knocks.len(), 1);
+        assert_eq!(app.popup, Some(Popup::Knocks));
+
+        // Deny remaining entry with 'd' -> closes popup when empty
+        app.pending_actions.clear();
+        app.handle_popup_key(key(KeyCode::Char('d')));
+        assert_eq!(app.pending_actions, vec![Action::DenyJoin(peer2)]);
+        assert!(app.pending_knocks.is_empty());
+        assert_eq!(app.popup, None);
+    }
+
+    #[test]
+    fn connection_rejected_sets_persistent_banner_until_connected_or_esc() {
+        let mut app = App::new();
+        let peer = NodeId::random();
+        app.handle_mesh_event(MeshEvent::ConnectionRejected {
+            peer,
+            reason: RejectReason::AwaitingApproval,
+        });
+        assert!(app
+            .rejection_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("Waiting for invite/approval")));
+
+        // Normal status ticks must NOT clear the persistent rejection banner.
+        app.on_tick();
+        assert!(app.rejection_banner.is_some());
+
+        // ConnectionEstablished clears it automatically.
+        app.handle_mesh_event(MeshEvent::ConnectionEstablished(peer));
+        assert!(app.rejection_banner.is_none());
+
+        // KeyRevoked banner is dismissible with Esc when input is empty.
+        app.handle_mesh_event(MeshEvent::ConnectionRejected {
+            peer,
+            reason: RejectReason::KeyRevoked,
+        });
+        assert!(app
+            .rejection_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("revoked")));
+        app.handle_chat_key(key(KeyCode::Esc));
+        assert!(app.rejection_banner.is_none());
+    }
+
+    #[test]
+    fn invite_link_seed_and_reconnect_slash_commands_emit_actions() {
+        let mut app = App::new();
+        app.input.set("/invite-link 3 30 --no-relay-token");
+        app.submit_input();
+        assert_eq!(
+            app.pending_actions,
+            vec![Action::CreateInviteLink {
+                uses: 3,
+                ttl_mins: 30,
+                include_relay_token: false,
+            }]
+        );
+
+        app.pending_actions.clear();
+        let seed_id = NodeId(iroh::SecretKey::from_bytes(&[12u8; 32]).public());
+        let seed_ticket = EndpointTicket::new(iroh::EndpointAddr::new(seed_id.0));
+        app.input.set(&format!("/seed add {seed_ticket}"));
+        app.submit_input();
+        assert_eq!(app.config.seed_peers.len(), 1);
+        assert!(matches!(app.pending_actions.as_slice(), [Action::AddSeed(_)]));
+
+        app.pending_actions.clear();
+        app.input.set("/seed remove 1");
+        app.submit_input();
+        assert!(app.config.seed_peers.is_empty());
+        assert_eq!(app.pending_actions, vec![Action::RemoveSeed(seed_id)]);
+
+        app.pending_actions.clear();
+        app.input.set("/reconnect");
+        app.submit_input();
+        assert_eq!(app.pending_actions, vec![Action::Reconnect]);
     }
 }

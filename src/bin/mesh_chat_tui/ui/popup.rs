@@ -10,6 +10,7 @@ pub fn render(frame: &mut Frame, popup: &Popup, app: &App) {
     match popup {
         Popup::Invite => render_invite(frame, app),
         Popup::Members => render_members(frame, app),
+        Popup::Knocks => render_knocks(frame, app),
         Popup::Help => render_help(frame),
         Popup::Identity => render_identity(frame, app),
         Popup::Confirm(msg) => render_message(frame, msg, theme::ACCENT),
@@ -58,7 +59,7 @@ fn render_invite(frame: &mut Frame, app: &App) {
         ]),
         Line::from(""),
         Line::from(Span::styled(
-            " [Enter] invite  [Esc] cancel",
+            " [Enter] invite key  [i] copy invite link  [Esc] cancel",
             theme::dim(),
         )),
     ];
@@ -118,9 +119,65 @@ fn render_members(frame: &mut Frame, app: &App) {
     frame.render_widget(list, area);
 }
 
+fn render_knocks(frame: &mut Frame, app: &App) {
+    let w = 68u16.min(frame.area().width.saturating_sub(2));
+    let rows = app.pending_knocks.len().max(1) as u16;
+    let h = (rows + 6).min(frame.area().height.saturating_sub(4));
+    let area = super::centered_rect(w, h, frame.area());
+    frame.render_widget(Clear, area);
+
+    let title = format!(" Join Requests ({}) ", app.pending_knocks.len());
+    let block = Block::bordered()
+        .title(title)
+        .title_alignment(Alignment::Center)
+        .border_style(Style::new().fg(theme::SYSTEM_MSG));
+
+    let mut items = Vec::new();
+    if app.pending_knocks.is_empty() {
+        items.push(ListItem::new(Line::from(Span::styled(
+            " No pending join requests.",
+            theme::dim(),
+        ))));
+    } else {
+        let selected = app
+            .knocks_selected
+            .min(app.pending_knocks.len().saturating_sub(1));
+        for (idx, k) in app.pending_knocks.iter().enumerate() {
+            let is_sel = idx == selected;
+            let prefix = if is_sel { " > " } else { "   " };
+            let nick = k
+                .nick
+                .as_deref()
+                .map(sanitize_text)
+                .unwrap_or_else(|| "unknown".into());
+            let short = crypto::to_hex(&k.peer.as_bytes()[..4]);
+            let style = if is_sel {
+                Style::new().fg(theme::ACCENT).bold()
+            } else {
+                Style::new().fg(theme::FG)
+            };
+            items.push(ListItem::new(Line::from(vec![
+                Span::styled(prefix, style),
+                Span::styled(nick, style),
+                Span::styled(format!(" [{short}]"), theme::dim()),
+                Span::styled(format!("  {}s ago", k.age_secs), theme::dim()),
+            ])));
+        }
+    }
+
+    items.push(ListItem::new(""));
+    items.push(ListItem::new(Span::styled(
+        " [y/Enter] approve  [n/d] deny  [Up/Down] select  [Esc] close",
+        theme::dim(),
+    )));
+
+    let list = List::new(items).block(block);
+    frame.render_widget(list, area);
+}
+
 fn render_help(frame: &mut Frame) {
-    let w = 60u16.min(frame.area().width.saturating_sub(2));
-    let h = 23u16.min(frame.area().height.saturating_sub(2));
+    let w = 66u16.min(frame.area().width.saturating_sub(2));
+    let h = 29u16.min(frame.area().height.saturating_sub(2));
     let area = super::centered_rect(w, h, frame.area());
     frame.render_widget(Clear, area);
 
@@ -135,32 +192,44 @@ fn render_help(frame: &mut Frame) {
             Span::styled("Direct message (nick or hex prefix)", theme::dim()),
         ]),
         Line::from(vec![
+            Span::styled(" /invite-link    ", Style::new().fg(theme::FG).bold()),
+            Span::styled("[uses] [ttl_min] [--no-relay-token]", theme::dim()),
+        ]),
+        Line::from(vec![
             Span::styled(" /invite [key]   ", Style::new().fg(theme::FG).bold()),
             Span::styled("Invite by 64-char hex pub key", theme::dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(" /approve <n|hex>", Style::new().fg(theme::FG).bold()),
+            Span::styled(" Approve a pending join request", theme::dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(" /deny <n|hex>   ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Deny & mute a join request (10m)", theme::dim()),
         ]),
         Line::from(vec![
             Span::styled(" /revoke <n|hex> ", Style::new().fg(theme::FG).bold()),
             Span::styled("Revoke a member (with confirmation)", theme::dim()),
         ]),
         Line::from(vec![
+            Span::styled(" /seed add|list|remove ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Manage bootstrap seeds live", theme::dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(" /reconnect      ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Reset backoffs & redial seeds now", theme::dim()),
+        ]),
+        Line::from(vec![
             Span::styled(" /nick <name>    ", Style::new().fg(theme::FG).bold()),
             Span::styled("Change your nickname", theme::dim()),
         ]),
         Line::from(vec![
-            Span::styled(" /members        ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Show member list", theme::dim()),
+            Span::styled(" /members  /me   ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Show members / identity & ticket", theme::dim()),
         ]),
         Line::from(vec![
-            Span::styled(" /me             ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Show your identity & ticket", theme::dim()),
-        ]),
-        Line::from(vec![
-            Span::styled(" /ticket         ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Copy your node ticket to clipboard", theme::dim()),
-        ]),
-        Line::from(vec![
-            Span::styled(" /clear          ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Clear chat window", theme::dim()),
+            Span::styled(" /ticket  /clear ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Copy ticket / clear chat window", theme::dim()),
         ]),
         Line::from(vec![
             Span::styled(" /help  /quit    ", Style::new().fg(theme::FG).bold()),
@@ -177,11 +246,15 @@ fn render_help(frame: &mut Frame) {
         ]),
         Line::from(vec![
             Span::styled(" F3 / Alt+E      ", Style::new().fg(theme::FG).bold()),
-            Span::styled("Your identity & ticket", theme::dim()),
+            Span::styled("Your identity, ticket & invite link", theme::dim()),
         ]),
         Line::from(vec![
             Span::styled(" F4 / Alt+I      ", Style::new().fg(theme::FG).bold()),
             Span::styled("Invite popup", theme::dim()),
+        ]),
+        Line::from(vec![
+            Span::styled(" F5 / Alt+K      ", Style::new().fg(theme::FG).bold()),
+            Span::styled("Pending join requests (knocks)", theme::dim()),
         ]),
         Line::from(vec![
             Span::styled(" PgUp/PgDn       ", Style::new().fg(theme::FG).bold()),
@@ -242,7 +315,7 @@ fn render_identity(frame: &mut Frame, app: &App) {
         )),
         Line::from(""),
         Line::from(Span::styled(
-            " [t] Copy ticket  [k] Copy pub key  [Enter / Esc] close",
+            " [i] Copy invite link  [t] Copy ticket  [k] Copy pub key  [Enter / Esc] close",
             theme::dim(),
         )),
     ];

@@ -3,11 +3,16 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Parser;
+use iroh_tickets::endpoint::EndpointTicket;
 use mesh_node::chat::message::Channel;
 use mesh_node::crypto;
 use mesh_node::membership::actor::MemberInfo;
-use mesh_node::netcfg::{describe_home_relay, load_or_create_identity, parse_seed, NetArgs};
-use mesh_node::{MeshConfig, MeshEvent, MeshNode};
+use mesh_node::netcfg::{
+    apply_settings, check_ticket_relay_mismatch, describe_home_relay, load_or_create_identity,
+    parse_invite_bundle, parse_seed, DiscoveryChoice, DiscoverySettings, NetArgs, RelayBundle,
+};
+use mesh_node::protocol::messages::RejectReason;
+use mesh_node::{MeshConfig, MeshEvent, MeshNode, NodeId, SeedState};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[derive(Parser, Debug)]
@@ -25,6 +30,11 @@ struct Args {
     /// Repeatable.
     #[arg(short, long)]
     seed: Vec<String>,
+
+    /// One-step invite bundle (`mesh-invite://v1/...`) that configures seed,
+    /// founder key, relay, discovery, and single-use join token automatically.
+    #[arg(long, value_name = "INVITE_BUNDLE")]
+    join: Option<String>,
 
     /// File holding the 32-byte identity seed; created (random) if missing.
     /// Gives a stable NodeId / ticket across restarts without leaking secrets in argv.
@@ -113,6 +123,40 @@ fn find_matching_members<'a>(members: &'a [MemberInfo], query: &str) -> Vec<&'a 
     Vec::new()
 }
 
+/// Resolve a pending knock by full 64-char hex pubkey, exact nick, or >=4-char hex prefix.
+fn resolve_knock_cli(knocks: &[mesh_node::KnockInfo], query: &str) -> Result<NodeId, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err("Specify a nick or hex key prefix (see /knocks)".into());
+    }
+    if trimmed.len() == 64 {
+        if let Some(bytes) = crypto::from_hex(trimmed) {
+            if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                if let Ok(ep) = iroh::EndpointId::from_bytes(&arr) {
+                    return Ok(NodeId(ep));
+                }
+            }
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_hex = trimmed.len() >= 4 && trimmed.chars().all(|c| c.is_ascii_hexdigit());
+    let matches: Vec<NodeId> = knocks
+        .iter()
+        .filter(|k| {
+            k.nick
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(trimmed))
+                || (is_hex && crypto::to_hex(k.peer.as_bytes()).starts_with(&lower))
+        })
+        .map(|k| k.peer)
+        .collect();
+    match matches.as_slice() {
+        [single] => Ok(*single),
+        [] => Err(format!("No pending join request matching '{trimmed}'. Check /knocks.")),
+        _ => Err(format!("Ambiguous request '{trimmed}'. Specify a longer hex prefix.")),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Only show warnings from mesh internals, keep chat output clean
@@ -138,13 +182,62 @@ async fn main() -> anyhow::Result<()> {
 
     let bind_addr: Option<SocketAddr> = args.port.map(|p| SocketAddr::from(([0, 0, 0, 0], p)));
 
-    // Parse seeds as node tickets or bare NodeIds (no DNS resolution — iroh
-    // addresses peers by NodeId).
+    let mut effective_relay = args.net.relay_settings();
+    let mut effective_discovery = args.net.discovery_settings();
+    let mut founder_pub_key: Option<[u8; 32]> = None;
+    let mut join_token: Option<[u8; 32]> = None;
+    let mut require_invitation = args.invite_only;
     let mut seed_peers = Vec::new();
-    for seed in &args.seed {
-        match parse_seed(seed) {
-            Some(ticket) => seed_peers.push(ticket),
-            None => eprintln!("Warning: could not parse seed '{seed}', skipping"),
+
+    if let Some(ref bundle_str) = args.join {
+        let has_conflict = !args.seed.is_empty()
+            || !args.net.relay.is_empty()
+            || args.net.no_relay
+            || args.net.discovery != DiscoveryChoice::N0
+            || args.net.pkarr_relay.is_some()
+            || args.net.dns_origin.is_some()
+            || args.net.no_mdns;
+        if has_conflict {
+            eprintln!(
+                "Warning: --join overrides --seed / --relay / --discovery flags from the invite bundle"
+            );
+        }
+        let mut bundle = parse_invite_bundle(bundle_str)
+            .map_err(|e| anyhow::anyhow!("invalid --join invite bundle: {e}"))?;
+        if let Some(ref sponsor) = bundle.sponsor_nick {
+            eprintln!("Joining via {}'s invite...", sanitize_terminal_text(sponsor));
+        }
+        seed_peers.push(EndpointTicket::new(bundle.seed.clone()));
+        founder_pub_key = bundle.founder_pub_key;
+        join_token = bundle.join_token.take();
+        if founder_pub_key.is_some() {
+            require_invitation = true;
+        }
+        effective_relay = bundle
+            .relay
+            .as_ref()
+            .map(RelayBundle::to_settings)
+            .unwrap_or_default();
+        effective_discovery = bundle.discovery.clone().unwrap_or_default();
+        bundle.zeroize_secrets();
+    } else {
+        // Parse seeds as node tickets or bare NodeIds (no DNS resolution — iroh
+        // addresses peers by NodeId).
+        for seed in &args.seed {
+            match parse_seed(seed) {
+                Some(ticket) => {
+                    if let Some(relay_url) =
+                        check_ticket_relay_mismatch(&ticket, &effective_relay)
+                    {
+                        eprintln!(
+                            "Warning: seed ticket uses custom relay {relay_url} which is not in your --relay list; \
+                             if that relay requires a token, pass --relay {relay_url} with MESH_RELAY_TOKEN"
+                        );
+                    }
+                    seed_peers.push(ticket);
+                }
+                None => eprintln!("Warning: could not parse seed '{seed}', skipping"),
+            }
         }
     }
 
@@ -157,10 +250,13 @@ async fn main() -> anyhow::Result<()> {
         bind_addr,
         seed_peers,
         keypair_seed,
-        require_invitation: args.invite_only,
+        require_invitation,
+        founder_pub_key,
+        initial_nick: Some(args.nick.clone()),
+        join_token,
         ..base
     };
-    args.net.apply(&mut config)?;
+    apply_settings(&mut config, &effective_relay, &effective_discovery)?;
     let relay_mode = config.relay_mode.clone();
 
     let resolved_seeds = config.seed_peers.clone();
@@ -185,23 +281,29 @@ async fn main() -> anyhow::Result<()> {
     );
     eprintln!("Your node ticket (share to let peers connect):");
     eprintln!("  {}", node.ticket());
-    if !args.seed.is_empty() {
+    if !resolved_seeds.is_empty() {
         eprintln!("Seeding to {} peer(s)", resolved_seeds.len());
     }
     eprintln!();
-    if args.invite_only {
+    if require_invitation {
         eprintln!("Mode: invite-only (new peers need an invitation)");
     }
     eprintln!();
     eprintln!("Commands:");
-    eprintln!("  /dm <nick|hex> <msg>   - Direct message");
-    eprintln!("  /invite <pub_key_hex>  - Invite a peer by public key");
-    eprintln!("  /revoke <hex|nick>     - Revoke a peer's key");
-    eprintln!("  /members               - List online members");
-    eprintln!("  /me                    - Show your identity");
-    eprintln!("  /quit                  - Exit");
-    eprintln!("  //<text>               - Broadcast a literal message starting with /");
-    eprintln!("  <anything else>        - Broadcast to all");
+    eprintln!("  /dm <nick|hex> <msg>                  - Direct message");
+    eprintln!("  /invite-link [uses] [ttl] [--no-relay-token] - Mint one-step invite link");
+    eprintln!("  /invite <pub_key_hex>                 - Invite a peer by public key");
+    eprintln!("  /approve <hex|nick>                   - Approve pending join request");
+    eprintln!("  /deny <hex|nick>                      - Deny & mute join request");
+    eprintln!("  /knocks                               - List pending join requests");
+    eprintln!("  /revoke <hex|nick>                    - Revoke a peer's key");
+    eprintln!("  /seed add <ticket> | list | remove <n> - Manage seeds at runtime");
+    eprintln!("  /reconnect                            - Reset backoffs & redial seeds");
+    eprintln!("  /members                              - List online members");
+    eprintln!("  /me                                   - Show your identity");
+    eprintln!("  /quit                                 - Exit");
+    eprintln!("  //<text>                              - Broadcast a literal message starting with /");
+    eprintln!("  <anything else>                       - Broadcast to all");
     eprintln!();
 
     let stdin = BufReader::new(tokio::io::stdin());
@@ -272,6 +374,199 @@ async fn main() -> anyhow::Result<()> {
                     eprintln!("Pub key: {}", crypto::to_hex(&our_pub_key));
                     eprintln!("Node ID: {}", node.id());
                     eprintln!("Ticket:  {}", node.ticket());
+                } else if line == "/invite-link" || line.starts_with("/invite-link ") {
+                    let rest = line.strip_prefix("/invite-link").unwrap_or("").trim();
+                    let mut uses: u32 = 1;
+                    let mut ttl_mins: u64 = 15;
+                    let mut include_relay_token = true;
+                    let mut pos = Vec::new();
+                    for tok in rest.split_whitespace() {
+                        if tok == "--no-relay-token" {
+                            include_relay_token = false;
+                        } else {
+                            pos.push(tok);
+                        }
+                    }
+                    let mut ok = true;
+                    if let Some(u) = pos.first() {
+                        match u.parse::<u32>() {
+                            Ok(v) if (1..=1000).contains(&v) => uses = v,
+                            _ => {
+                                eprintln!("Usage: /invite-link [uses 1..1000] [ttl_min 1..10080] [--no-relay-token]");
+                                ok = false;
+                            }
+                        }
+                    }
+                    if ok {
+                        if let Some(t) = pos.get(1) {
+                            match t.parse::<u64>() {
+                                Ok(v) if (1..=10080).contains(&v) => ttl_mins = v,
+                                _ => {
+                                    eprintln!("Usage: /invite-link [uses 1..1000] [ttl_min 1..10080] [--no-relay-token]");
+                                    ok = false;
+                                }
+                            }
+                        }
+                    }
+                    if ok {
+                        let relay_bundle =
+                            RelayBundle::from_settings(&effective_relay, include_relay_token);
+                        let has_relay_token = relay_bundle
+                            .as_ref()
+                            .is_some_and(|r| r.auth_token.is_some());
+                        let disc_bundle = if effective_discovery == DiscoverySettings::default() {
+                            None
+                        } else {
+                            Some(effective_discovery.clone())
+                        };
+                        match node
+                            .create_invite_bundle(
+                                uses,
+                                Duration::from_secs(ttl_mins * 60),
+                                relay_bundle,
+                                disc_bundle,
+                                Some(args.nick.clone()),
+                            )
+                            .await
+                        {
+                            Ok(link) => {
+                                eprintln!(
+                                    "Invite link ({uses} use(s), {ttl_mins} min){}:",
+                                    if has_relay_token {
+                                        " [Includes relay token — share privately]"
+                                    } else {
+                                        ""
+                                    }
+                                );
+                                eprintln!("  {link}");
+                            }
+                            Err(e) => eprintln!("Failed to create invite link: {e}"),
+                        }
+                    }
+                } else if line == "/knocks" {
+                    let knocks = node.pending_knocks().await;
+                    if knocks.is_empty() {
+                        eprintln!("No pending join requests.");
+                    } else {
+                        eprintln!("--- Pending join requests ({}) ---", knocks.len());
+                        for k in &knocks {
+                            let nick = k
+                                .nick
+                                .as_deref()
+                                .map(sanitize_terminal_text)
+                                .unwrap_or_else(|| "unknown".into());
+                            eprintln!(
+                                "  {} [{}] ({}s ago)",
+                                nick,
+                                short_id(k.peer.as_bytes()),
+                                k.age_secs
+                            );
+                        }
+                        eprintln!("---");
+                    }
+                } else if let Some(target_arg) = line.strip_prefix("/approve ") {
+                    let target_arg = target_arg.trim();
+                    let knocks = node.pending_knocks().await;
+                    match resolve_knock_cli(&knocks, target_arg) {
+                        Ok(peer) => match node.approve_join(peer).await {
+                            Ok(()) => eprintln!("Approved [{}] — dialing back", short_id(peer.as_bytes())),
+                            Err(e) => eprintln!("Failed to approve: {e}"),
+                        },
+                        Err(e) => eprintln!("{e}"),
+                    }
+                } else if let Some(target_arg) = line.strip_prefix("/deny ") {
+                    let target_arg = target_arg.trim();
+                    let knocks = node.pending_knocks().await;
+                    match resolve_knock_cli(&knocks, target_arg) {
+                        Ok(peer) => match node.deny_join(peer).await {
+                            Ok(()) => eprintln!("Denied [{}] (muted 10m)", short_id(peer.as_bytes())),
+                            Err(e) => eprintln!("Failed to deny: {e}"),
+                        },
+                        Err(e) => eprintln!("{e}"),
+                    }
+                } else if line == "/seed" || line.starts_with("/seed ") {
+                    let rest = line.strip_prefix("/seed").unwrap_or("").trim();
+                    let (sub, arg) = match rest.split_once(char::is_whitespace) {
+                        Some((s, a)) => (s, a.trim()),
+                        None => (rest, ""),
+                    };
+                    match sub {
+                        "add" if !arg.is_empty() => match parse_seed(arg) {
+                            Some(ticket) => {
+                                if let Some(relay_url) =
+                                    check_ticket_relay_mismatch(&ticket, &effective_relay)
+                                {
+                                    eprintln!(
+                                        "Warning: seed ticket uses custom relay {relay_url} which is not in your relay config"
+                                    );
+                                }
+                                let peer = NodeId(ticket.endpoint_addr().id);
+                                match node.add_seed(ticket).await {
+                                    Ok(()) => eprintln!("Added seed {peer} — dialing..."),
+                                    Err(e) => eprintln!("Failed to add seed: {e}"),
+                                }
+                            }
+                            None => eprintln!("Invalid seed: pass a node ticket or NodeId"),
+                        },
+                        "list" | "" => {
+                            let diags = node.seed_status().await;
+                            if diags.is_empty() {
+                                eprintln!("No seeds configured.");
+                            } else {
+                                eprintln!("--- Seeds ({}) ---", diags.len());
+                                for (i, d) in diags.iter().enumerate() {
+                                    let state = match &d.state {
+                                        SeedState::Connected => "connected".into(),
+                                        SeedState::Dialing => "dialing".into(),
+                                        SeedState::Backoff { retry_in_secs, last_error } => match last_error {
+                                            Some(err) => format!("retry in {retry_in_secs}s: {}", sanitize_terminal_text(err)),
+                                            None => format!("retry in {retry_in_secs}s"),
+                                        },
+                                        SeedState::Rejected(r) => format!("rejected: {r}"),
+                                    };
+                                    eprintln!("  {}. {}  [{state}]", i + 1, d.peer);
+                                }
+                                eprintln!("---");
+                            }
+                        }
+                        "remove" | "rm" if !arg.is_empty() => {
+                            let diags = node.seed_status().await;
+                            let target = arg
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|n| n.checked_sub(1))
+                                .and_then(|i| diags.get(i).map(|d| d.peer))
+                                .or_else(|| {
+                                    let lower = arg.to_ascii_lowercase();
+                                    let matches: Vec<NodeId> = diags
+                                        .iter()
+                                        .filter(|d| {
+                                            d.peer.to_string().to_ascii_lowercase().starts_with(&lower)
+                                                || crypto::to_hex(d.peer.as_bytes()).starts_with(&lower)
+                                        })
+                                        .map(|d| d.peer)
+                                        .collect();
+                                    if matches.len() == 1 {
+                                        Some(matches[0])
+                                    } else {
+                                        None
+                                    }
+                                });
+                            match target {
+                                Some(peer) => match node.remove_seed(peer).await {
+                                    Ok(()) => eprintln!("Removed seed {peer}"),
+                                    Err(e) => eprintln!("Failed to remove seed: {e}"),
+                                },
+                                None => eprintln!("No unique seed matching '{arg}'. Check /seed list."),
+                            }
+                        }
+                        _ => eprintln!("Usage: /seed add <ticket> | /seed list | /seed remove <idx|prefix>"),
+                    }
+                } else if line == "/reconnect" {
+                    match node.reconnect().await {
+                        Ok(()) => eprintln!("Reconnecting to seeds..."),
+                        Err(e) => eprintln!("Reconnect failed: {e}"),
+                    }
                 } else if let Some(hex) = line.strip_prefix("/invite ") {
                     let hex = hex.trim();
                     let Some(bytes) = crypto::from_hex(hex) else {
@@ -390,7 +685,7 @@ async fn main() -> anyhow::Result<()> {
                 } else if line.starts_with('/') {
                     let cmd = line.split_whitespace().next().unwrap_or(&line);
                     eprintln!(
-                        "Unknown command: {cmd}. Use /members, /me, /dm, /invite, /revoke, /quit (or prefix with // to send literally)."
+                        "Unknown command: {cmd}. Use /members, /me, /dm, /invite-link, /invite, /approve, /deny, /knocks, /revoke, /seed, /reconnect, /quit (or prefix with // to send literally)."
                     );
                 } else {
                     // Broadcast
@@ -469,7 +764,34 @@ async fn main() -> anyhow::Result<()> {
                         eprintln!("* {nick} was revoked");
                     }
                     Ok(MeshEvent::ConnectionRejected { peer, reason }) => {
-                        eprintln!("* Connection rejected by {peer}: {reason}");
+                        match reason {
+                            RejectReason::AwaitingApproval | RejectReason::NoInvitation => {
+                                eprintln!("* Waiting for invite/approval from {peer} ({reason})");
+                            }
+                            RejectReason::KeyRevoked => {
+                                eprintln!("* Access denied: your key was revoked by {peer}");
+                            }
+                            RejectReason::InvalidJoinToken => {
+                                eprintln!("* Invite link expired or already used — ask host for a new link");
+                            }
+                            RejectReason::AtMaxDegree => {
+                                eprintln!("* Peer {peer} is at capacity — retrying...");
+                            }
+                            RejectReason::Other(msg) => {
+                                eprintln!("* Connection rejected by {peer}: {}", sanitize_terminal_text(&msg));
+                            }
+                        }
+                    }
+                    Ok(MeshEvent::JoinRequested { peer, nick }) => {
+                        let short = short_id(peer.as_bytes());
+                        let label = match nick.as_deref().map(sanitize_terminal_text) {
+                            Some(n) if !n.is_empty() => format!("{n} [{short}]"),
+                            _ => format!("[{short}]"),
+                        };
+                        eprintln!("* Join request from {label} — run /approve {short} or /deny {short}");
+                    }
+                    Ok(MeshEvent::SeedDialFailed { peer, reason }) => {
+                        eprintln!("* Seed {peer} dial failed: {}", sanitize_terminal_text(&reason));
                     }
                     Ok(MeshEvent::ConnectionEstablished(_)) => {}
                     Ok(MeshEvent::ConnectionLost(_)) => {}
@@ -524,5 +846,29 @@ mod tests {
         let by_hex = find_matching_members(&members, "bbbb");
         assert_eq!(by_hex.len(), 1);
         assert_eq!(by_hex[0].pub_key, [0xBB; 32]);
+    }
+
+    #[test]
+    fn cli_join_flag_parses_and_resolve_knock_matches_nick_or_hex() {
+        let parsed = Args::try_parse_from([
+            "mesh-chat",
+            "--nick",
+            "bob",
+            "--join",
+            "mesh-invite://v1/abc",
+        ])
+        .unwrap();
+        assert_eq!(parsed.join.as_deref(), Some("mesh-invite://v1/abc"));
+
+        let peer = NodeId::random();
+        let short = short_id(peer.as_bytes());
+        let knocks = vec![mesh_node::KnockInfo {
+            peer,
+            nick: Some("bob".into()),
+            age_secs: 3,
+        }];
+        assert_eq!(resolve_knock_cli(&knocks, "bob").unwrap(), peer);
+        assert_eq!(resolve_knock_cli(&knocks, &short).unwrap(), peer);
+        assert!(resolve_knock_cli(&knocks, "nobody").is_err());
     }
 }

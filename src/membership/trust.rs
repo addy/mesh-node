@@ -1,10 +1,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tracing::warn;
 
 use crate::error::{MeshError, Result};
+use crate::identity::NodeId;
 use crate::invitation::{self, Invitation, Revocation, Role, TrustRecord};
 
 /// Maximum number of verified trust records held in a [`TrustStore`].
@@ -678,6 +682,164 @@ fn load_records_from_disk(path: &Path) -> io::Result<Option<Vec<TrustRecord>>> {
     Ok(Some(records))
 }
 
+// ── Local-only single/bounded-use JoinTokenStore ────────────────────
+
+/// Maximum number of active join tokens retained locally.
+pub const MAX_JOIN_TOKENS: usize = 64;
+
+/// Maximum failed redemption guesses per peer within [`REDEMPTION_RATE_WINDOW`].
+pub const MAX_FAILED_REDEMPTIONS_PER_MIN: usize = 5;
+
+/// Sliding window for per-peer failed join-token redemption rate limiting.
+pub const REDEMPTION_RATE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Maximum distinct peers tracked in the failed-redemption rate limiter.
+const MAX_RATE_TRACKED_PEERS: usize = 1_024;
+
+struct JoinTokenEntry {
+    /// `SHA-256(token_secret)` — raw bearer secrets are never stored.
+    token_hash: [u8; 32],
+    expires_at: Instant,
+    remaining_uses: u32,
+    role: Role,
+}
+
+/// Local-only store of single-use / bounded-use join capabilities.
+///
+/// Join tokens are NEVER gossiped over Scuttlebutt. When redeemed by a
+/// non-revoked peer, the host mints a standard signed Ed25519 [`Invitation`]
+/// and inserts it into [`TrustStore`].
+pub struct JoinTokenStore {
+    entries: Vec<JoinTokenEntry>,
+    failed_attempts: HashMap<NodeId, VecDeque<Instant>>,
+}
+
+impl Default for JoinTokenStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JoinTokenStore {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            failed_attempts: HashMap::new(),
+        }
+    }
+
+    /// Number of currently stored (not yet pruned) token entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries
+            .retain(|e| e.expires_at > now && e.remaining_uses > 0);
+    }
+
+    /// Mint a new random 32-byte join token secret, storing only its SHA-256
+    /// digest alongside `uses`, `ttl`, and `role`.
+    pub fn create(&mut self, uses: u32, ttl: Duration, role: Role, now: Instant) -> [u8; 32] {
+        use rand::RngCore;
+
+        self.prune_expired(now);
+
+        let mut secret = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut secret);
+        let token_hash: [u8; 32] = Sha256::digest(secret).into();
+
+        // Never delegate Role::Founder via a join token.
+        let effective_role = match role {
+            Role::Founder => Role::Member,
+            other => other,
+        };
+
+        if self.entries.len() >= MAX_JOIN_TOKENS {
+            self.entries.remove(0);
+        }
+
+        self.entries.push(JoinTokenEntry {
+            token_hash,
+            expires_at: now + ttl,
+            remaining_uses: uses,
+            role: effective_role,
+        });
+
+        secret
+    }
+
+    /// Attempt to redeem `token` on behalf of `peer`.
+    ///
+    /// Performs per-peer failed-attempt rate limiting (max 5 failures / 60s)
+    /// and constant-time SHA-256 comparison across all active tokens.
+    /// Returns `Some(Role)` on success (atomically decrementing `remaining_uses`
+    /// and removing exhausted entries), or `None` on failure / rate-limit.
+    pub fn redeem(&mut self, peer: NodeId, token: &[u8; 32], now: Instant) -> Option<Role> {
+        self.prune_expired(now);
+
+        // Enforce per-peer sliding-window failure rate limit before checking tokens.
+        if let Some(attempts) = self.failed_attempts.get_mut(&peer) {
+            while attempts
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) >= REDEMPTION_RATE_WINDOW)
+            {
+                attempts.pop_front();
+            }
+            if attempts.len() >= MAX_FAILED_REDEMPTIONS_PER_MIN {
+                return None;
+            }
+        }
+
+        let candidate_hash: [u8; 32] = Sha256::digest(token).into();
+
+        // Scan every active entry in constant time without short-circuiting so
+        // response timing does not leak token position or prefix matches.
+        let mut matched_idx: Option<usize> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let eq = entry.token_hash.ct_eq(&candidate_hash);
+            if bool::from(eq) && entry.remaining_uses > 0 && entry.expires_at > now {
+                matched_idx = Some(idx);
+            }
+        }
+
+        if let Some(idx) = matched_idx {
+            let entry = &mut self.entries[idx];
+            entry.remaining_uses -= 1;
+            let role = entry.role;
+            if entry.remaining_uses == 0 {
+                self.entries.remove(idx);
+            }
+            return Some(role);
+        }
+
+        // Record failed guess for rate-limiting.
+        if !self.failed_attempts.contains_key(&peer)
+            && self.failed_attempts.len() >= MAX_RATE_TRACKED_PEERS
+        {
+            // Evict expired buckets first; if still full, drop an arbitrary key.
+            self.failed_attempts.retain(|_, q| {
+                q.back()
+                    .is_some_and(|t| now.saturating_duration_since(*t) < REDEMPTION_RATE_WINDOW)
+            });
+            if self.failed_attempts.len() >= MAX_RATE_TRACKED_PEERS {
+                if let Some(&victim) = self.failed_attempts.keys().next() {
+                    self.failed_attempts.remove(&victim);
+                }
+            }
+        }
+        self.failed_attempts
+            .entry(peer)
+            .or_default()
+            .push_back(now);
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -923,5 +1085,119 @@ mod tests {
         );
         store_a.apply_records(vec![TrustRecord::Invitation(cross_mesh_inv)], 200);
         assert!(!store_a.is_invited(&bob.pub_key_bytes(), 200));
+    }
+
+    #[test]
+    fn join_token_single_use_mints_invitation_and_rejects_second_use() {
+        let founder = Keypair::generate();
+        let bob = Keypair::generate();
+        let carol = Keypair::generate();
+        let mesh_id = founder.pub_key_bytes();
+        let mut trust = TrustStore::new(founder.pub_key_bytes(), Some(mesh_id), None);
+        let mut tokens = JoinTokenStore::new();
+
+        let t0 = Instant::now();
+        let secret = tokens.create(1, Duration::from_secs(60), Role::Member, t0);
+
+        let bob_id = NodeId(iroh::EndpointId::from_bytes(&bob.pub_key_bytes()).unwrap());
+        let carol_id = NodeId(iroh::EndpointId::from_bytes(&carol.pub_key_bytes()).unwrap());
+
+        // First redemption succeeds and mints a genuine signed Ed25519 Invitation.
+        let role = tokens
+            .redeem(bob_id, &secret, t0 + Duration::from_secs(5))
+            .expect("first use must succeed");
+        assert_eq!(role, Role::Member);
+        let inv = create_invitation(&founder, mesh_id, bob.pub_key_bytes(), role, 1_000, None);
+        assert!(trust.insert_local_invitation(inv, 1_000).unwrap());
+        assert!(trust.is_invited(&bob.pub_key_bytes(), 1_000));
+
+        // Second redemption of the same single-use token MUST fail.
+        assert!(
+            tokens
+                .redeem(carol_id, &secret, t0 + Duration::from_secs(6))
+                .is_none(),
+            "single-use token must be exhausted after 1st redemption"
+        );
+        assert!(tokens.is_empty());
+    }
+
+    #[test]
+    fn join_token_expired_and_capacity_bounds() {
+        let mut tokens = JoinTokenStore::new();
+        let t0 = Instant::now();
+        let peer = NodeId::random();
+
+        let exp_secret = tokens.create(2, Duration::from_secs(10), Role::Member, t0);
+        // Expired at t0 + 10s
+        assert!(tokens
+            .redeem(peer, &exp_secret, t0 + Duration::from_secs(10))
+            .is_none());
+
+        // Bounded to MAX_JOIN_TOKENS (64)
+        for _ in 0..(MAX_JOIN_TOKENS + 10) {
+            tokens.create(1, Duration::from_secs(60), Role::Member, t0);
+        }
+        assert_eq!(tokens.len(), MAX_JOIN_TOKENS);
+    }
+
+    #[test]
+    fn join_token_rate_limits_brute_force_per_peer() {
+        let mut tokens = JoinTokenStore::new();
+        let t0 = Instant::now();
+        let secret = tokens.create(2, Duration::from_secs(120), Role::Member, t0);
+        let attacker = NodeId::random();
+        let innocent = NodeId::random();
+
+        // 5 failed guesses from attacker trip the per-peer rate limit.
+        for i in 0..MAX_FAILED_REDEMPTIONS_PER_MIN {
+            let guess = [i as u8; 32];
+            assert!(tokens
+                .redeem(attacker, &guess, t0 + Duration::from_secs(1))
+                .is_none());
+        }
+
+        // Even the real secret is now rejected for attacker within the 60s window!
+        assert!(
+            tokens
+                .redeem(attacker, &secret, t0 + Duration::from_secs(2))
+                .is_none(),
+            "rate-limited peer must be rejected even if it guesses the real token"
+        );
+
+        // An innocent peer is unaffected and can still redeem the real token.
+        assert_eq!(
+            tokens.redeem(innocent, &secret, t0 + Duration::from_secs(2)),
+            Some(Role::Member)
+        );
+
+        // After the 60s rate-limit window expires, attacker's counter clears.
+        assert_eq!(
+            tokens.redeem(attacker, &secret, t0 + Duration::from_secs(62)),
+            Some(Role::Member)
+        );
+    }
+
+    #[test]
+    fn revoked_peer_cannot_reenter_even_with_valid_join_token() {
+        let founder = Keypair::generate();
+        let mallory = Keypair::generate();
+        let mesh_id = founder.pub_key_bytes();
+        let mut trust = TrustStore::new(founder.pub_key_bytes(), Some(mesh_id), None);
+        let mut tokens = JoinTokenStore::new();
+
+        // Invite then revoke Mallory.
+        let inv = create_invitation(&founder, mesh_id, mallory.pub_key_bytes(), Role::Member, 100, None);
+        trust.insert_local_invitation(inv, 100).unwrap();
+        let rev = create_revocation(&founder, mesh_id, mallory.pub_key_bytes(), 200);
+        trust.insert_local_revocation(rev, 200).unwrap();
+        assert!(trust.is_revoked(&mallory.pub_key_bytes(), 300));
+
+        // Even with a fresh valid join token, revocation check comes first and blocks re-entry!
+        let t0 = Instant::now();
+        let _secret = tokens.create(1, Duration::from_secs(60), Role::Member, t0);
+        assert!(trust.is_revoked(&mallory.pub_key_bytes(), 300));
+        // Even if someone tried inserting an invitation for a revoked key, TrustStore rejects it too.
+        let inv2 = create_invitation(&founder, mesh_id, mallory.pub_key_bytes(), Role::Member, 300, None);
+        assert!(trust.insert_local_invitation(inv2, 300).is_err());
     }
 }

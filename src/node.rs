@@ -10,19 +10,21 @@ use crate::chat::actor::{ChatActor, ChatCommand};
 use crate::chat::message::DecryptedChatMessage;
 use crate::config::MeshConfig;
 use crate::crypto::Keypair;
-use crate::discovery::actor::{DiscoveryActor, DiscoveryCommand};
-use crate::error::Result;
+use crate::discovery::actor::{DiscoveryActor, DiscoveryCommand, SeedDiag};
+use crate::error::{MeshError, Result};
 use crate::event::MeshEvent;
 use crate::identity::{NodeId, NodeInfo};
 use crate::invitation::{self, Role};
 use crate::membership::actor::{MembershipActor, MembershipQuery};
+use crate::netcfg::{encode_invite_bundle, DiscoverySettings, InviteBundleV1, RelayBundle};
 use crate::plumtree::actor::{PlumtreeActor, PlumtreeCommand, PlumtreeControl};
 use crate::protocol::messages::Message;
 use crate::router::MessageRouter;
-use crate::topology::actor::{TopologyActor, TopologyCommand, TopologyControl};
+use crate::topology::actor::{KnockInfo, TopologyActor, TopologyCommand, TopologyControl};
 use crate::topology::departed::DepartedPeers;
 use crate::transport::iroh::IrohTransport;
 use iroh::SecretKey;
+use iroh_tickets::endpoint::EndpointTicket;
 
 /// The main mesh node — a thin launcher that wires actors together.
 pub struct MeshNode {
@@ -30,6 +32,8 @@ pub struct MeshNode {
     info: NodeInfo,
     keypair: Keypair,
     mesh_id: [u8; 32],
+    founder_pub_key: Option<[u8; 32]>,
+    require_invitation: bool,
     tcp: Arc<IrohTransport>,
     event_tx: broadcast::Sender<MeshEvent>,
     topology_cmd_tx: mpsc::Sender<TopologyCommand>,
@@ -54,6 +58,9 @@ impl MeshNode {
         // 32-byte seed, so the node's iroh NodeId equals its chat / invitation
         // public key (`id.as_bytes()`).
         let seed_buf = config.keypair_seed.take().map(Zeroizing::new);
+        let join_token = config.join_token.take().map(Zeroizing::new);
+        let founder_pub_key = config.founder_pub_key;
+        let require_invitation = config.require_invitation;
         let secret_key = match seed_buf {
             Some(seed) => SecretKey::from_bytes(&seed),
             None => SecretKey::generate(),
@@ -178,6 +185,7 @@ impl MeshNode {
         let (discovery_ready_tx, discovery_ready_rx) = oneshot::channel();
         let discovery_actor = DiscoveryActor::new(
             info.clone(),
+            join_token,
             config.clone(),
             tcp.clone(),
             event_tx.clone(),
@@ -224,6 +232,8 @@ impl MeshNode {
             info,
             keypair,
             mesh_id,
+            founder_pub_key,
+            require_invitation,
             tcp,
             event_tx,
             topology_cmd_tx,
@@ -493,11 +503,137 @@ impl MeshNode {
                 reply: reply_tx,
             })
             .await
-            .map_err(|_| crate::error::MeshError::ActorStopped)?;
+            .map_err(|_| MeshError::ActorStopped)?;
         reply_rx
             .await
-            .map_err(|_| crate::error::MeshError::ActorStopped)??;
+            .map_err(|_| MeshError::ActorStopped)??;
+        let _ = self
+            .discovery_cmd_tx
+            .try_send(DiscoveryCommand::UpdateNick(nick.to_string()));
         Ok(())
+    }
+
+    /// Mint a single-use or bounded-use one-step invite bundle (`mesh-invite://v1/...`)
+    /// carrying this node's endpoint address, pinned founder key (when invite-only),
+    /// optional custom relay/discovery settings, and a short-lived join token.
+    pub async fn create_invite_bundle(
+        &self,
+        uses: u32,
+        ttl: Duration,
+        relay: Option<RelayBundle>,
+        discovery: Option<DiscoverySettings>,
+        sponsor_nick: Option<String>,
+    ) -> Result<String> {
+        if uses == 0 {
+            return Err(MeshError::InvalidInput(
+                "invite bundle uses must be at least 1".into(),
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.membership_query_tx
+            .send(MembershipQuery::CreateJoinToken {
+                uses,
+                ttl,
+                role: Role::Member,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| MeshError::ActorStopped)?;
+        let join_token = reply_rx.await.map_err(|_| MeshError::ActorStopped)?;
+
+        let founder_pub_key = if self.require_invitation {
+            self.founder_pub_key.or(Some(self.pub_key()))
+        } else {
+            self.founder_pub_key
+        };
+
+        let mut bundle = InviteBundleV1 {
+            seed: self.endpoint_addr(),
+            founder_pub_key,
+            relay,
+            discovery,
+            join_token: Some(join_token),
+            sponsor_nick,
+        };
+        let encoded = encode_invite_bundle(&bundle);
+        bundle.zeroize_secrets();
+        encoded
+    }
+
+    /// Snapshot pending knock-to-join requests from uninvited peers.
+    pub async fn pending_knocks(&self) -> Vec<KnockInfo> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .topology_cmd_tx
+            .send(TopologyCommand::GetPendingKnocks(reply_tx))
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        reply_rx.await.unwrap_or_default()
+    }
+
+    /// Approve a pending knock-to-join request: removes the knock, mints and
+    /// gossips a signed [`crate::invitation::Invitation`], and actively dials
+    /// the peer back for instant admission.
+    pub async fn approve_join(&self, peer: NodeId) -> Result<()> {
+        self.topology_cmd_tx
+            .send(TopologyCommand::RemoveKnock(peer))
+            .await
+            .map_err(|_| MeshError::ActorStopped)?;
+        self.invite(*peer.as_bytes()).await
+    }
+
+    /// Deny a pending knock-to-join request, removing it from the queue and
+    /// silently muting further knocks from `peer` for 10 minutes.
+    pub async fn deny_join(&self, peer: NodeId) -> Result<()> {
+        self.topology_cmd_tx
+            .send(TopologyCommand::DenyKnock(peer))
+            .await
+            .map_err(|_| MeshError::ActorStopped)?;
+        Ok(())
+    }
+
+    /// Dynamically add (or update) a seed ticket at runtime and dial immediately.
+    pub async fn add_seed(&self, ticket: EndpointTicket) -> Result<()> {
+        self.discovery_cmd_tx
+            .send(DiscoveryCommand::AddSeed(ticket))
+            .await
+            .map_err(|_| MeshError::ActorStopped)?;
+        Ok(())
+    }
+
+    /// Remove a configured seed peer at runtime.
+    pub async fn remove_seed(&self, peer: NodeId) -> Result<()> {
+        self.discovery_cmd_tx
+            .send(DiscoveryCommand::RemoveSeed(peer))
+            .await
+            .map_err(|_| MeshError::ActorStopped)?;
+        Ok(())
+    }
+
+    /// Clear all seed/LAN backoff and rejection-pause timers and dial immediately.
+    pub async fn reconnect(&self) -> Result<()> {
+        self.discovery_cmd_tx
+            .send(DiscoveryCommand::ResetBackoff)
+            .await
+            .map_err(|_| MeshError::ActorStopped)?;
+        Ok(())
+    }
+
+    /// Query live diagnostic status for all configured seed peers.
+    pub async fn seed_status(&self) -> Vec<SeedDiag> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .discovery_cmd_tx
+            .send(DiscoveryCommand::GetSeedStatus(reply_tx))
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        reply_rx.await.unwrap_or_default()
     }
 
     /// Get all known mesh members with their pub_key and nick.

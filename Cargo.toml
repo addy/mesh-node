@@ -8,6 +8,7 @@ rust-version = "1.91"  # MSRV floor required by the iroh 1.0 dependency tree
 tokio = { version = "1.49", features = ["full"] }  # 1.49 floor required by iroh-tickets
 serde = { version = "1", features = ["derive"] }
 bincode = "1"
+base64 = "0.22"
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

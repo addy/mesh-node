@@ -141,6 +141,9 @@ async fn main() -> anyhow::Result<()> {
                             let label = nick.as_deref().unwrap_or("unknown");
                             info!("[{node_id}] Join requested by {peer} ({label})");
                         }
+                        MeshEvent::SeedDialFailed { peer, reason } => {
+                            warn!("[{node_id}] Seed dial failed for {peer}: {reason}");
+                        }
                         MeshEvent::ChatMessageReceived { msg_id: _, sender_node_id, plaintext, .. } => {
                             let sender = sender_node_id
                                 .map_or_else(|| "unknown".to_string(), |id| format!("{id}"));

@@ -108,6 +108,11 @@ pub struct MeshConfig {
     /// Optional file path for durable `0o600` persistence of verified
     /// invitations and revocations (`TrustStore`).
     pub trust_store_path: Option<PathBuf>,
+    /// Optional initial display nickname sent in `ConnectRequest` hints.
+    pub initial_nick: Option<String>,
+    /// Optional single-use / bounded-use 32-byte join capability consumed on
+    /// initial connect and zeroized once admitted (never persisted).
+    pub join_token: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for MeshConfig {
@@ -142,6 +147,8 @@ impl std::fmt::Debug for MeshConfig {
                 &self.founder_pub_key.map(|k| crate::crypto::to_hex(&k[..4])),
             )
             .field("trust_store_path", &self.trust_store_path)
+            .field("initial_nick", &self.initial_nick)
+            .field("join_token", &self.join_token.map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -181,6 +188,8 @@ impl Default for MeshConfig {
             require_invitation: false,
             founder_pub_key: None,
             trust_store_path: None,
+            initial_nick: None,
+            join_token: None,
         }
     }
 }
@@ -207,11 +216,15 @@ impl MeshConfig {
     /// immediately extracts `keypair_seed` into `Zeroizing<[u8; 32]>` before cloning
     /// `MeshConfig` into actors.
     pub fn zeroize_secrets(&mut self) {
+        use zeroize::Zeroize;
         if let Some(ref mut seed) = self.keypair_seed {
-            use zeroize::Zeroize;
             seed.zeroize();
         }
         self.keypair_seed = None;
+        if let Some(ref mut token) = self.join_token {
+            token.zeroize();
+        }
+        self.join_token = None;
     }
 
     /// Returns a config with defaults tuned for WAN (high-latency, less reliable) networks.

@@ -41,6 +41,8 @@ fn test_config() -> MeshConfig {
         require_invitation: false,
         founder_pub_key: None,
         trust_store_path: None,
+        initial_nick: None,
+        join_token: None,
     }
 }
 
@@ -1186,7 +1188,7 @@ async fn unadmitted_peer_cannot_inject_gossip_or_scuttlebutt_and_unsolicited_acc
     );
     ep1.close().await;
 
-    // 3. Uninvited peer sends ConnectRequest -> must receive ConnectReject(NoInvitation) AND have QUIC link closed.
+    // 3. Uninvited peer sends ConnectRequest -> must receive ConnectReject(AwaitingApproval) AND have QUIC link closed.
     let (ep2, conn2, mut write2, mut read2) = raw_dial(&node_a).await;
     let attacker2 = NodeId(ep2.id());
     write2
@@ -1206,11 +1208,11 @@ async fn unadmitted_peer_cannot_inject_gossip_or_scuttlebutt_and_unsolicited_acc
         matches!(
             reply,
             Some(Ok(Message::ConnectReject {
-                reason: RejectReason::NoInvitation,
+                reason: RejectReason::AwaitingApproval,
                 ..
             }))
         ),
-        "expected ConnectReject(NoInvitation), got {reply:?}"
+        "expected ConnectReject(AwaitingApproval), got {reply:?}"
     );
     // Even if attacker ignores ConnectReject and keeps its socket open, A must close the QUIC link.
     let closed2 = tokio::time::timeout(Duration::from_secs(3), conn2.closed()).await;
@@ -1891,4 +1893,342 @@ async fn chat_v2_rejects_wire_impersonation_and_forged_sync_response() {
     ep_m.close().await;
     node_b.shutdown().await.unwrap();
     node_a.shutdown().await.unwrap();
+}
+
+// ── Wave 3A: One-Step Invite Bundles, Knock-to-Join & Seed Management ──
+
+/// End-to-end 1-step invite bundle (`mesh-invite://v1/...`):
+/// Alice (`require_invitation: true`) mints a 1-use bundle -> Bob parses and joins
+/// directly with `founder_pub_key` + `seed_peers` + `join_token`, exchanges encrypted
+/// chat in <2s -> Carol reusing the SAME single-use token is rejected with
+/// `RejectReason::InvalidJoinToken` -> revoked Dave with a fresh valid token is still
+/// rejected with `RejectReason::KeyRevoked`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_step_invite_bundle_admits_bob_and_rejects_second_use_and_revoked_peer() {
+    use mesh_node::netcfg::parse_invite_bundle;
+    use mesh_node::protocol::messages::RejectReason;
+
+    let alice_seed = [41u8; 32];
+    let alice_pub = Keypair::from_seed(alice_seed).pub_key_bytes();
+    let dave_seed = [44u8; 32];
+    let dave_pub = Keypair::from_seed(dave_seed).pub_key_bytes();
+
+    let alice = MeshNode::start(MeshConfig {
+        keypair_seed: Some(alice_seed),
+        founder_pub_key: Some(alice_pub),
+        require_invitation: true,
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    alice.set_nick("alice").await.unwrap();
+
+    // Mint a 1-use 15-minute invite bundle.
+    let link = alice
+        .create_invite_bundle(1, Duration::from_secs(15 * 60), None, None, Some("alice".into()))
+        .await
+        .unwrap();
+    assert!(link.starts_with("mesh-invite://v1/"));
+
+    // Bob parses the bundle and starts in one step.
+    let bundle_for_bob = parse_invite_bundle(&link).unwrap();
+    assert_eq!(bundle_for_bob.founder_pub_key, Some(alice_pub));
+    assert_eq!(bundle_for_bob.sponsor_nick.as_deref(), Some("alice"));
+    assert!(bundle_for_bob.join_token.is_some());
+
+    let mut events_a = alice.subscribe();
+    let join_start = Instant::now();
+    let bob = MeshNode::start(MeshConfig {
+        founder_pub_key: bundle_for_bob.founder_pub_key,
+        require_invitation: true,
+        seed_peers: vec![EndpointTicket::new(bundle_for_bob.seed.clone())],
+        join_token: bundle_for_bob.join_token,
+        initial_nick: Some("bob".into()),
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let mut events_b = bob.subscribe();
+
+    // Wait for admission and membership convergence, then exchange encrypted chat in <2s.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if alice.connections().await.contains(&bob.id())
+            && bob.connections().await.contains(&alice.id())
+            && !alice.members().await.is_empty()
+            && !bob.members().await.is_empty()
+        {
+            break;
+        }
+        sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        alice.connections().await.contains(&bob.id()),
+        "Bob must be admitted by Alice via single-use join token"
+    );
+
+    bob.send_chat(b"hello via one-step invite").await.unwrap();
+    assert!(
+        wait_for_chat(&mut events_a, b"hello via one-step invite", Duration::from_secs(2)).await,
+        "Alice must receive Bob's encrypted chat promptly"
+    );
+    alice.send_chat(b"welcome bob").await.unwrap();
+    assert!(
+        wait_for_chat(&mut events_b, b"welcome bob", Duration::from_secs(2)).await,
+        "Bob must receive Alice's encrypted chat promptly"
+    );
+    assert!(
+        join_start.elapsed() < Duration::from_secs(5),
+        "One-step invite join + chat roundtrip took {:?}",
+        join_start.elapsed()
+    );
+
+    // Carol tries reusing the SAME exhausted single-use link -> InvalidJoinToken!
+    let bundle_for_carol = parse_invite_bundle(&link).unwrap();
+    let carol = MeshNode::start(MeshConfig {
+        founder_pub_key: bundle_for_carol.founder_pub_key,
+        require_invitation: true,
+        seed_peers: Vec::new(),
+        join_token: bundle_for_carol.join_token,
+        initial_nick: Some("carol".into()),
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let mut events_c = carol.subscribe();
+    carol
+        .add_seed(EndpointTicket::new(bundle_for_carol.seed))
+        .await
+        .unwrap();
+
+    let mut carol_saw_invalid = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if let Ok(Ok(MeshEvent::ConnectionRejected {
+            reason: RejectReason::InvalidJoinToken,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(200), events_c.recv()).await
+        {
+            carol_saw_invalid = true;
+            break;
+        }
+    }
+    assert!(
+        carol_saw_invalid,
+        "Carol reusing a spent single-use join token must receive ConnectionRejected(InvalidJoinToken)"
+    );
+    assert!(!alice.connections().await.contains(&carol.id()));
+
+    // Revoked Dave tries a BRAND-NEW valid join token -> KeyRevoked wins!
+    alice.invite(dave_pub).await.unwrap();
+    alice.revoke(dave_pub).await.unwrap();
+    let fresh_link = alice
+        .create_invite_bundle(1, Duration::from_secs(60), None, None, None)
+        .await
+        .unwrap();
+    let bundle_for_dave = parse_invite_bundle(&fresh_link).unwrap();
+    let dave = MeshNode::start(MeshConfig {
+        keypair_seed: Some(dave_seed),
+        founder_pub_key: bundle_for_dave.founder_pub_key,
+        require_invitation: true,
+        seed_peers: Vec::new(),
+        join_token: bundle_for_dave.join_token,
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let mut events_d = dave.subscribe();
+    dave.add_seed(EndpointTicket::new(bundle_for_dave.seed))
+        .await
+        .unwrap();
+
+    let mut dave_saw_revoked = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if let Ok(Ok(MeshEvent::ConnectionRejected {
+            reason: RejectReason::KeyRevoked,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(200), events_d.recv()).await
+        {
+            dave_saw_revoked = true;
+            break;
+        }
+    }
+    assert!(
+        dave_saw_revoked,
+        "Revoked peer with a valid fresh join token must still be rejected with KeyRevoked"
+    );
+    assert!(!alice.connections().await.contains(&dave.id()));
+
+    dave.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    alice.shutdown().await.unwrap();
+}
+
+/// End-to-end Knock-to-Join + active host callback + `/deny` mute:
+/// Bob (uninvited, no token) knocks on Alice -> Alice sees `JoinRequested`, Bob sees
+/// `ConnectionRejected(AwaitingApproval)` -> Alice calls `approve_join(bob)` -> Alice
+/// actively dials Bob back -> Bob connects and chats!
+/// Carol knocks -> Alice calls `deny_join(carol)` -> Carol's subsequent knock is
+/// silently rejected with `RejectReason::NoInvitation` and does NOT re-enter `pending_knocks`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn knock_to_join_approve_callbacks_and_deny_mutes_subsequent_knocks() {
+    use mesh_node::protocol::messages::RejectReason;
+
+    let alice_seed = [51u8; 32];
+    let alice_pub = Keypair::from_seed(alice_seed).pub_key_bytes();
+
+    let alice = MeshNode::start(MeshConfig {
+        keypair_seed: Some(alice_seed),
+        founder_pub_key: Some(alice_pub),
+        require_invitation: true,
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let mut events_a = alice.subscribe();
+
+    // Start Bob without seeds first so we can subscribe before the knock fires.
+    let bob = MeshNode::start(MeshConfig {
+        founder_pub_key: Some(alice_pub),
+        require_invitation: false,
+        seed_peers: Vec::new(),
+        initial_nick: Some("bob".into()),
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let mut events_b = bob.subscribe();
+
+    // Bob adds Alice as a runtime seed and knocks!
+    bob.add_seed(seed_to(&alice)).await.unwrap();
+
+    let mut alice_saw_knock = false;
+    let mut bob_saw_awaiting = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && !(alice_saw_knock && bob_saw_awaiting) {
+        while let Ok(ev) = events_a.try_recv() {
+            if let MeshEvent::JoinRequested { peer, nick } = ev {
+                if peer == bob.id() && nick.as_deref() == Some("bob") {
+                    alice_saw_knock = true;
+                }
+            }
+        }
+        while let Ok(ev) = events_b.try_recv() {
+            if matches!(
+                ev,
+                MeshEvent::ConnectionRejected {
+                    peer,
+                    reason: RejectReason::AwaitingApproval
+                } if peer == alice.id()
+            ) {
+                bob_saw_awaiting = true;
+            }
+        }
+        sleep(Duration::from_millis(40)).await;
+    }
+    assert!(alice_saw_knock, "Alice must receive JoinRequested for Bob");
+    assert!(
+        bob_saw_awaiting,
+        "Bob must receive ConnectionRejected(AwaitingApproval)"
+    );
+    let knocks = alice.pending_knocks().await;
+    assert_eq!(knocks.len(), 1);
+    assert_eq!(knocks[0].peer, bob.id());
+    assert_eq!(knocks[0].nick.as_deref(), Some("bob"));
+
+    // Alice approves Bob -> knock is cleared, invitation minted, Alice dials Bob back!
+    alice.approve_join(bob.id()).await.unwrap();
+    assert!(alice.pending_knocks().await.is_empty());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if alice.connections().await.contains(&bob.id())
+            && !alice.members().await.is_empty()
+            && !bob.members().await.is_empty()
+        {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        alice.connections().await.contains(&bob.id()),
+        "Bob must connect promptly after Alice approves knock"
+    );
+
+    bob.send_chat(b"knock approved hello").await.unwrap();
+    assert!(
+        wait_for_chat(&mut events_a, b"knock approved hello", Duration::from_secs(3)).await,
+        "Alice must receive chat from approved Bob"
+    );
+
+    // Carol knocks -> Alice denies Carol -> subsequent knock from Carol is muted (NoInvitation).
+    let carol = MeshNode::start(MeshConfig {
+        founder_pub_key: Some(alice_pub),
+        seed_peers: Vec::new(),
+        initial_nick: Some("carol".into()),
+        ..test_config()
+    })
+    .await
+    .unwrap();
+    let mut events_c = carol.subscribe();
+    carol.add_seed(seed_to(&alice)).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if alice.pending_knocks().await.iter().any(|k| k.peer == carol.id()) {
+            break;
+        }
+        sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        alice.pending_knocks().await.iter().any(|k| k.peer == carol.id()),
+        "Alice should queue Carol's knock"
+    );
+
+    alice.deny_join(carol.id()).await.unwrap();
+    assert!(alice.pending_knocks().await.is_empty());
+    // Drain any previous events on Alice & Carol.
+    while events_a.try_recv().is_ok() {}
+    while events_c.try_recv().is_ok() {}
+
+    // Carol forces a reconnect -> must get silent NoInvitation and NOT re-trigger JoinRequested!
+    carol.reconnect().await.unwrap();
+    let mut carol_saw_no_invite = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        while let Ok(ev) = events_a.try_recv() {
+            if matches!(ev, MeshEvent::JoinRequested { peer, .. } if peer == carol.id()) {
+                panic!("Denied peer Carol must not emit JoinRequested while muted!");
+            }
+        }
+        while let Ok(ev) = events_c.try_recv() {
+            if matches!(
+                ev,
+                MeshEvent::ConnectionRejected {
+                    reason: RejectReason::NoInvitation,
+                    ..
+                }
+            ) {
+                carol_saw_no_invite = true;
+            }
+        }
+        if carol_saw_no_invite {
+            break;
+        }
+        sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        carol_saw_no_invite,
+        "Muted peer Carol must receive silent RejectReason::NoInvitation"
+    );
+    assert!(
+        alice.pending_knocks().await.is_empty(),
+        "Muted peer Carol must not be re-queued in pending_knocks"
+    );
+
+    carol.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    alice.shutdown().await.unwrap();
 }

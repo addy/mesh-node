@@ -48,6 +48,11 @@ pub enum MeshEvent {
         peer: NodeId,
         nick: Option<String>,
     },
+    /// Dialing a seed peer failed (emitted on first failure or when the error changes).
+    SeedDialFailed {
+        peer: NodeId,
+        reason: String,
+    },
     /// An encrypted chat message was received, authenticated, and decrypted.
     ChatMessageReceived {
         msg_id: [u8; 16],

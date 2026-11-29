@@ -1,5 +1,6 @@
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -19,6 +20,86 @@ use crate::transport::iroh::IrohTransport;
 /// Maximum concurrent outbound dials spawned by `TopologyActor::rebalance`.
 const REBALANCE_DIAL_PERMITS: usize = 2;
 
+/// Maximum number of pending knock-to-join requests retained by a host.
+const MAX_PENDING_KNOCKS: usize = 16;
+
+/// How long an unapproved knock stays in the host queue (5 minutes).
+const PENDING_KNOCK_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// How long a `/deny`'d peer's knocks are silently muted (10 minutes).
+const DENIED_KNOCK_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Upper bound on tracked muted peers to prevent memory exhaustion.
+const MAX_DENIED_KNOCKS: usize = 256;
+
+/// Maximum characters preserved in an untrusted `ConnectRequest.nick` hint.
+const MAX_KNOCK_NICK_CHARS: usize = 32;
+
+/// Internal pending join request ("knock") stored by [`TopologyActor`].
+struct PendingKnock {
+    pub peer: NodeId,
+    pub nick: Option<String>,
+    pub received_at: Instant,
+}
+
+/// Snapshot of a pending join request ("knock") exposed to UIs / callers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnockInfo {
+    pub peer: NodeId,
+    pub nick: Option<String>,
+    pub age_secs: u64,
+}
+
+/// Sanitize an untrusted `ConnectRequest.nick` hint: strip ANSI CSI/OSC/ESC
+/// escape sequences and C0/C1 control characters, trim whitespace, and cap at
+/// 32 Unicode scalar values.
+pub fn sanitize_knock_nick(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(input.len().min(MAX_KNOCK_NICK_CHARS));
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        out.push(c);
+    }
+    let trimmed: String = out.trim().chars().take(MAX_KNOCK_NICK_CHARS).collect();
+    let trimmed = trimmed.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 /// Dedicated non-lossy control events delivered to [`TopologyActor`] from
 /// [`MembershipActor`].
 #[derive(Debug, Clone, Copy)]
@@ -33,6 +114,12 @@ pub enum TopologyCommand {
     GetConnections(oneshot::Sender<Vec<NodeId>>),
     /// Get the list of all nodes in the graph.
     GetAllNodes(oneshot::Sender<Vec<NodeId>>),
+    /// Snapshot active (non-expired) knock-to-join requests.
+    GetPendingKnocks(oneshot::Sender<Vec<KnockInfo>>),
+    /// Remove a peer from the pending knock queue (and clear any mute) on approval.
+    RemoveKnock(NodeId),
+    /// Remove a peer from the pending knock queue and mute subsequent knocks for 10 min.
+    DenyKnock(NodeId),
 }
 
 /// Query sent to MembershipActor to get alive members for rebalancing.
@@ -70,6 +157,12 @@ pub struct TopologyActor {
     /// Peers that announced Leave: not redialled while their tombstone lasts.
     departed: DepartedPeers,
     leave_ttl: Duration,
+    /// Bounded queue of uninvited peers knocking for approval.
+    pending_knocks: VecDeque<PendingKnock>,
+    /// Peers explicitly denied via `/deny`, muted for [`DENIED_KNOCK_TTL`].
+    denied_knocks: HashMap<NodeId, Instant>,
+    /// Peers that sent an explicit `ConnectReject`; suppresses misleading `Recovering` events.
+    rejected_peers: HashSet<NodeId>,
     /// Caps concurrent background rebalance dials so `run()` never blocks on `connect()`.
     rebalance_dial_sem: Arc<Semaphore>,
     shutdown: CancellationToken,
@@ -117,6 +210,9 @@ impl TopologyActor {
             require_invitation,
             departed,
             leave_ttl,
+            pending_knocks: VecDeque::new(),
+            denied_knocks: HashMap::new(),
+            rejected_peers: HashSet::new(),
             rebalance_dial_sem: Arc::new(Semaphore::new(REBALANCE_DIAL_PERMITS)),
             shutdown,
         }
@@ -163,9 +259,19 @@ impl TopologyActor {
 
     async fn handle_message(&mut self, sender: NodeId, msg: Message) {
         match msg {
-            Message::ConnectRequest { nick, .. } => {
+            Message::ConnectRequest {
+                from,
+                nick,
+                join_token,
+            } => {
                 debug!("ConnectRequest from {sender}");
+                if from.id != sender {
+                    warn!("Rejecting ConnectRequest with mismatched from.id ({}) != sender ({sender})", from.id);
+                    self.tcp.disconnect(&sender).await;
+                    return;
+                }
 
+                // 1. Revocation ALWAYS wins (no knock queued, no join_token redeemed).
                 if self.check_revocation(*sender.as_bytes()).await {
                     let reject = Message::ConnectReject {
                         from: self.our_id,
@@ -176,19 +282,66 @@ impl TopologyActor {
                     return;
                 }
 
+                // 2. Invite-only admission check: join_token redemption or knock queue.
                 if self.require_invitation && !self.check_invitation(*sender.as_bytes()).await {
-                    let safe_nick = nick.map(|n| n.chars().take(64).collect());
-                    let _ = self.event_tx.send(MeshEvent::JoinRequested {
-                        peer: sender,
-                        nick: safe_nick,
-                    });
-                    let reject = Message::ConnectReject {
-                        from: self.our_id,
-                        reason: RejectReason::NoInvitation,
-                    };
-                    self.tcp.send_and_disconnect(sender, reject).await;
-                    debug!("Rejected connection from {sender} (no invitation)");
-                    return;
+                    if let Some(token) = join_token {
+                        if self.redeem_join_token(sender, token).await {
+                            // Peer is now legitimately invited in TrustStore!
+                            self.pending_knocks.retain(|k| k.peer != sender);
+                            self.denied_knocks.remove(&sender);
+                        } else {
+                            let reject = Message::ConnectReject {
+                                from: self.our_id,
+                                reason: RejectReason::InvalidJoinToken,
+                            };
+                            self.tcp.send_and_disconnect(sender, reject).await;
+                            debug!("Rejected connection from {sender} (invalid join token)");
+                            return;
+                        }
+                    } else {
+                        self.prune_knocks();
+                        if self.denied_knocks.contains_key(&sender) {
+                            let reject = Message::ConnectReject {
+                                from: self.our_id,
+                                reason: RejectReason::NoInvitation,
+                            };
+                            self.tcp.send_and_disconnect(sender, reject).await;
+                            debug!("Silently rejected muted knock from {sender}");
+                            return;
+                        }
+
+                        let safe_nick = nick.as_deref().and_then(sanitize_knock_nick);
+                        let now = Instant::now();
+                        if let Some(existing) =
+                            self.pending_knocks.iter_mut().find(|k| k.peer == sender)
+                        {
+                            existing.received_at = now;
+                            if safe_nick.is_some() {
+                                existing.nick = safe_nick.clone();
+                            }
+                        } else {
+                            while self.pending_knocks.len() >= MAX_PENDING_KNOCKS {
+                                self.pending_knocks.pop_front();
+                            }
+                            self.pending_knocks.push_back(PendingKnock {
+                                peer: sender,
+                                nick: safe_nick.clone(),
+                                received_at: now,
+                            });
+                        }
+
+                        let _ = self.event_tx.send(MeshEvent::JoinRequested {
+                            peer: sender,
+                            nick: safe_nick,
+                        });
+                        let reject = Message::ConnectReject {
+                            from: self.our_id,
+                            reason: RejectReason::AwaitingApproval,
+                        };
+                        self.tcp.send_and_disconnect(sender, reject).await;
+                        debug!("Queued knock from {sender} (awaiting approval)");
+                        return;
+                    }
                 }
 
                 let can_accept = self.graph.has_edge(&self.our_id, &sender)
@@ -203,6 +356,8 @@ impl TopologyActor {
                     };
                     let _ = self.tcp.send_to(sender, accept).await;
 
+                    self.pending_knocks.retain(|k| k.peer != sender);
+                    self.rejected_peers.remove(&sender);
                     self.graph.add_node(sender);
                     self.graph.add_edge(self.our_id, sender);
                     // It dialled us, so it's back (e.g. restarted).
@@ -241,6 +396,8 @@ impl TopologyActor {
                 }
                 self.tcp.clear_outbound_dial(&sender).await;
                 self.tcp.admit_peer(&sender).await;
+                self.rejected_peers.remove(&sender);
+                self.pending_knocks.retain(|k| k.peer != sender);
                 self.departed.clear(&sender);
                 self.graph.add_node(sender);
                 self.graph.add_edge(self.our_id, sender);
@@ -254,6 +411,10 @@ impl TopologyActor {
 
             Message::ConnectReject { reason, .. } => {
                 warn!("Connection rejected by {sender}: {reason}");
+                if self.rejected_peers.len() >= 256 {
+                    self.rejected_peers.clear();
+                }
+                self.rejected_peers.insert(sender);
                 let _ = self.event_tx.send(MeshEvent::ConnectionRejected {
                     peer: sender,
                     reason,
@@ -281,7 +442,15 @@ impl TopologyActor {
         }
     }
 
-    fn handle_command(&self, cmd: TopologyCommand) {
+    fn prune_knocks(&mut self) {
+        let now = Instant::now();
+        self.pending_knocks
+            .retain(|k| now.saturating_duration_since(k.received_at) < PENDING_KNOCK_TTL);
+        self.denied_knocks
+            .retain(|_, when| now.saturating_duration_since(*when) < DENIED_KNOCK_TTL);
+    }
+
+    fn handle_command(&mut self, cmd: TopologyCommand) {
         match cmd {
             TopologyCommand::GetConnections(reply) => {
                 let _ = reply.send(self.graph.neighbors(&self.our_id));
@@ -289,7 +458,59 @@ impl TopologyActor {
             TopologyCommand::GetAllNodes(reply) => {
                 let _ = reply.send(self.graph.all_nodes());
             }
+            TopologyCommand::GetPendingKnocks(reply) => {
+                self.prune_knocks();
+                let now = Instant::now();
+                let knocks = self
+                    .pending_knocks
+                    .iter()
+                    .map(|k| KnockInfo {
+                        peer: k.peer,
+                        nick: k.nick.clone(),
+                        age_secs: now.saturating_duration_since(k.received_at).as_secs(),
+                    })
+                    .collect();
+                let _ = reply.send(knocks);
+            }
+            TopologyCommand::RemoveKnock(peer) => {
+                self.pending_knocks.retain(|k| k.peer != peer);
+                self.denied_knocks.remove(&peer);
+            }
+            TopologyCommand::DenyKnock(peer) => {
+                self.prune_knocks();
+                self.pending_knocks.retain(|k| k.peer != peer);
+                if self.denied_knocks.len() >= MAX_DENIED_KNOCKS {
+                    if let Some(&oldest) = self
+                        .denied_knocks
+                        .iter()
+                        .min_by_key(|(_, t)| **t)
+                        .map(|(k, _)| k)
+                    {
+                        self.denied_knocks.remove(&oldest);
+                    }
+                }
+                self.denied_knocks.insert(peer, Instant::now());
+            }
         }
+    }
+
+    async fn redeem_join_token(&self, peer: NodeId, token: [u8; 32]) -> bool {
+        let Some(ref query_tx) = self.membership_query_tx else {
+            return false;
+        };
+        let (tx, rx) = oneshot::channel();
+        if query_tx
+            .send(MembershipQuery::RedeemJoinToken {
+                peer,
+                token,
+                reply: tx,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
     }
 
     async fn check_revocation(&self, pub_key: [u8; 32]) -> bool {
@@ -329,6 +550,7 @@ impl TopologyActor {
     }
 
     async fn handle_disconnect(&mut self, peer_id: NodeId) {
+        let was_rejected = self.rejected_peers.remove(&peer_id);
         if !self.graph.has_edge(&self.our_id, &peer_id) {
             debug!("Ignoring disconnect for non-established peer {peer_id}");
             return;
@@ -343,8 +565,10 @@ impl TopologyActor {
 
         if self.tcp.peer_count().await == 0 {
             let _ = self.event_tx.send(MeshEvent::Disconnected);
-            warn!("All connections lost — entering recovery mode");
-            let _ = self.event_tx.send(MeshEvent::Recovering);
+            if !was_rejected {
+                warn!("All connections lost — entering recovery mode");
+                let _ = self.event_tx.send(MeshEvent::Recovering);
+            }
         }
 
         self.try_rebalance_if_needed().await;
@@ -478,5 +702,21 @@ impl TopologyActor {
         if self.graph.is_balanced(&self.our_id) {
             let _ = self.event_tx.send(MeshEvent::GraphBalanced);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_knock_nick_strips_ansi_controls_and_caps_length() {
+        assert_eq!(
+            sanitize_knock_nick("  \x1b[31mbob\x1b[0m\x1b]0;evil\x07\x00\n  "),
+            Some("bob".into())
+        );
+        assert_eq!(sanitize_knock_nick("\x1b[32m   \x07\t"), None);
+        let long = "a".repeat(50);
+        assert_eq!(sanitize_knock_nick(&long), Some("a".repeat(32)));
     }
 }

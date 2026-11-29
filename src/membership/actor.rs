@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use rand::seq::SliceRandom;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -11,10 +12,10 @@ use crate::crypto::Keypair;
 use crate::error::{MeshError, Result};
 use crate::event::MeshEvent;
 use crate::identity::{EndpointId, NodeId, NodeInfo};
-use crate::invitation::{self, Invitation, Revocation, TrustRecord};
+use crate::invitation::{self, Invitation, Revocation, Role, TrustRecord};
 use crate::membership::phi::PhiAccrualDetector;
 use crate::membership::state::{generation_of, wall_clock_generation, Forget, ScuttlebuttState};
-use crate::membership::trust::{TrustStore, MAX_TRUST_RECORDS_PER_DELTA};
+use crate::membership::trust::{JoinTokenStore, TrustStore, MAX_TRUST_RECORDS_PER_DELTA};
 use crate::plumtree::actor::PlumtreeControl;
 use crate::protocol::messages::{Message, SignedScuttlebuttEntry};
 use crate::router::InboundMessage;
@@ -61,6 +62,17 @@ pub enum MembershipQuery {
         pub_key: [u8; 32],
         reply: oneshot::Sender<bool>,
     },
+    CreateJoinToken {
+        uses: u32,
+        ttl: Duration,
+        role: Role,
+        reply: oneshot::Sender<[u8; 32]>,
+    },
+    RedeemJoinToken {
+        peer: NodeId,
+        token: [u8; 32],
+        reply: oneshot::Sender<bool>,
+    },
 }
 
 /// How long membership rejects stale state about a node it forgot (left or
@@ -88,9 +100,11 @@ pub struct MembershipActor {
     our_id: NodeId,
     #[allow(dead_code)]
     our_info: NodeInfo,
+    keypair: Keypair,
     config: MeshConfig,
     state: ScuttlebuttState,
     trust_store: TrustStore,
+    join_tokens: JoinTokenStore,
     phi: PhiAccrualDetector,
     tcp: Arc<IrohTransport>,
     event_tx: broadcast::Sender<MeshEvent>,
@@ -124,7 +138,7 @@ impl MembershipActor {
         let mut state = ScuttlebuttState::with_generation_and_keypair(
             our_id,
             wall_clock_generation(),
-            keypair,
+            keypair.clone(),
             mesh_id,
         );
         // Seed an initial signed heartbeat so peers learn about us on the first gossip round.
@@ -145,9 +159,11 @@ impl MembershipActor {
         Self {
             our_id,
             our_info,
+            keypair,
             config,
             state,
             trust_store,
+            join_tokens: JoinTokenStore::new(),
             phi,
             tcp,
             event_tx,
@@ -517,6 +533,58 @@ impl MembershipActor {
             MembershipQuery::CheckRevocation { pub_key, reply } => {
                 let revoked = self.trust_store.is_revoked(&pub_key, wall_ms);
                 let _ = reply.send(revoked);
+            }
+            MembershipQuery::CreateJoinToken {
+                uses,
+                ttl,
+                role,
+                reply,
+            } => {
+                let secret = self
+                    .join_tokens
+                    .create(uses, ttl, role, std::time::Instant::now());
+                let _ = reply.send(secret);
+            }
+            MembershipQuery::RedeemJoinToken { peer, token, reply } => {
+                // Revocation ALWAYS wins — never redeem a join token for a revoked peer.
+                if self.trust_store.is_revoked(peer.as_bytes(), wall_ms) {
+                    let _ = reply.send(false);
+                    return;
+                }
+                let Some(role) =
+                    self.join_tokens
+                        .redeem(peer, &token, std::time::Instant::now())
+                else {
+                    let _ = reply.send(false);
+                    return;
+                };
+                let inv = invitation::create_invitation(
+                    &self.keypair,
+                    self.trust_store.mesh_id(),
+                    *peer.as_bytes(),
+                    role,
+                    wall_ms,
+                    None,
+                );
+                let rec = TrustRecord::Invitation(inv.clone());
+                match self.trust_store.insert_local_invitation(inv, wall_ms) {
+                    Ok(was_new) => {
+                        if was_new {
+                            let delta = Message::ScuttlebuttDelta {
+                                from: self.our_id,
+                                deltas: Vec::new(),
+                                trust_records: vec![rec],
+                            };
+                            self.tcp.broadcast_msg(delta).await;
+                        }
+                        info!("Redeemed join token for peer {peer} (role={role})");
+                        let _ = reply.send(true);
+                    }
+                    Err(e) => {
+                        warn!("Failed to mint invitation after join token redemption for {peer}: {e}");
+                        let _ = reply.send(false);
+                    }
+                }
             }
             MembershipQuery::GetMembers { reply } => {
                 let members: Vec<MemberInfo> = self

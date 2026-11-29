@@ -387,6 +387,257 @@ pub fn describe_relay_mode(mode: &RelayMode) -> String {
     }
 }
 
+// ── One-step invite bundles (`mesh-invite://v1/...`) & relay mismatch detection ──
+
+/// URI scheme prefix for version-1 one-step invite bundles.
+pub const INVITE_BUNDLE_PREFIX: &str = "mesh-invite://v1/";
+
+/// Maximum decoded binary payload size accepted by [`parse_invite_bundle`] (16 KiB).
+pub const MAX_INVITE_BUNDLE_BYTES: u64 = 16 * 1024;
+
+/// Non-default relay configuration embedded in an [`InviteBundleV1`].
+///
+/// `Debug` is hand-written so `auth_token` is never leaked into logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayBundle {
+    pub mode: RelayChoice,
+    pub urls: Vec<String>,
+    pub auth_token: Option<String>,
+    pub quic_port: Option<u16>,
+}
+
+impl RelayBundle {
+    /// Build an optional `RelayBundle` from [`RelaySettings`], returning `None`
+    /// when using default n0 relays so default bundles stay compact.
+    pub fn from_settings(settings: &RelaySettings, include_auth_token: bool) -> Option<Self> {
+        if settings.mode == RelayChoice::Default && settings.urls.is_empty() {
+            return None;
+        }
+        let auth_token = if include_auth_token {
+            std::env::var(RELAY_TOKEN_ENV)
+                .ok()
+                .and_then(|t| non_blank(&t).map(str::to_string))
+                .or_else(|| settings.auth_token.as_deref().and_then(non_blank).map(str::to_string))
+        } else {
+            None
+        };
+        Some(Self {
+            mode: settings.mode,
+            urls: settings.urls.clone(),
+            auth_token,
+            quic_port: settings.quic_port,
+        })
+    }
+
+    /// Convert back into [`RelaySettings`].
+    pub fn to_settings(&self) -> RelaySettings {
+        RelaySettings {
+            mode: self.mode,
+            urls: self.urls.clone(),
+            auth_token: self.auth_token.clone(),
+            quic_port: self.quic_port,
+        }
+    }
+
+    /// Zeroize any secret `auth_token` held in memory.
+    pub fn zeroize_secrets(&mut self) {
+        if let Some(ref mut token) = self.auth_token {
+            use zeroize::Zeroize;
+            token.zeroize();
+        }
+        self.auth_token = None;
+    }
+}
+
+impl std::fmt::Debug for RelayBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayBundle")
+            .field("mode", &self.mode)
+            .field("urls", &self.urls)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+            .field("quic_port", &self.quic_port)
+            .finish()
+    }
+}
+
+/// Bincode-safe serde adapter for `Option<DiscoverySettings>` (`DiscoverySettings`
+/// uses `#[serde(skip_serializing_if = "Option::is_none")]` for clean TOML, which
+/// positional formats like bincode cannot decode when fields are omitted).
+mod serde_opt_discovery {
+    use super::{DiscoveryChoice, DiscoverySettings};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct WireDiscovery {
+        mode: DiscoveryChoice,
+        pkarr_relay: Option<String>,
+        dns_origin: Option<String>,
+        mdns: bool,
+    }
+
+    pub fn serialize<S: Serializer>(
+        val: &Option<DiscoverySettings>,
+        s: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let wire = val.as_ref().map(|d| WireDiscovery {
+            mode: d.mode,
+            pkarr_relay: d.pkarr_relay.clone(),
+            dns_origin: d.dns_origin.clone(),
+            mdns: d.mdns,
+        });
+        wire.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<Option<DiscoverySettings>, D::Error> {
+        let wire = Option::<WireDiscovery>::deserialize(d)?;
+        Ok(wire.map(|w| DiscoverySettings {
+            mode: w.mode,
+            pkarr_relay: w.pkarr_relay,
+            dns_origin: w.dns_origin,
+            mdns: w.mdns,
+        }))
+    }
+}
+
+/// Self-contained one-step invite bundle encoded as `mesh-invite://v1/<base64url>`.
+///
+/// `Debug` is hand-written so `join_token` and `relay.auth_token` are never printed.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct InviteBundleV1 {
+    pub seed: iroh::EndpointAddr,
+    /// Mesh founder root public key (pinned into `MeshConfig::founder_pub_key`).
+    pub founder_pub_key: Option<[u8; 32]>,
+    /// Present only when using non-default relay settings.
+    pub relay: Option<RelayBundle>,
+    /// Present only when using non-default discovery settings.
+    #[serde(with = "serde_opt_discovery")]
+    pub discovery: Option<DiscoverySettings>,
+    /// Single-use / bounded-use 32-byte join capability (redeemed once, never persisted).
+    pub join_token: Option<[u8; 32]>,
+    /// Display-only sponsor nickname hint for setup confirmation.
+    pub sponsor_nick: Option<String>,
+}
+
+impl InviteBundleV1 {
+    /// Zeroize any secret material (`join_token` and `relay.auth_token`) held in memory.
+    pub fn zeroize_secrets(&mut self) {
+        if let Some(ref mut tok) = self.join_token {
+            use zeroize::Zeroize;
+            tok.zeroize();
+        }
+        self.join_token = None;
+        if let Some(ref mut relay) = self.relay {
+            relay.zeroize_secrets();
+        }
+    }
+}
+
+impl std::fmt::Debug for InviteBundleV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InviteBundleV1")
+            .field("seed", &self.seed)
+            .field(
+                "founder_pub_key",
+                &self
+                    .founder_pub_key
+                    .map(|k| crate::crypto::to_hex(&k[..4])),
+            )
+            .field("relay", &self.relay)
+            .field("discovery", &self.discovery)
+            .field("join_token", &self.join_token.map(|_| "<redacted>"))
+            .field("sponsor_nick", &self.sponsor_nick)
+            .finish()
+    }
+}
+
+/// Encode an [`InviteBundleV1`] as `"mesh-invite://v1/<unpadded-base64url>"`.
+pub fn encode_invite_bundle(bundle: &InviteBundleV1) -> Result<String> {
+    use base64::Engine;
+    let bytes = bincode::serialize(bundle)
+        .map_err(|e| MeshError::Config(format!("failed to encode invite bundle: {e}")))?;
+    if bytes.len() as u64 > MAX_INVITE_BUNDLE_BYTES {
+        return Err(MeshError::Config(format!(
+            "invite bundle exceeds maximum size of {MAX_INVITE_BUNDLE_BYTES} bytes"
+        )));
+    }
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes);
+    Ok(format!("{INVITE_BUNDLE_PREFIX}{encoded}"))
+}
+
+/// Parse a `"mesh-invite://v1/..."` string into an [`InviteBundleV1`], enforcing
+/// a 16 KiB bincode size cap and rejecting trailing bytes.
+pub fn parse_invite_bundle(s: &str) -> Result<InviteBundleV1> {
+    use base64::Engine;
+    use bincode::Options;
+
+    let trimmed = s.trim();
+    let payload = trimmed.strip_prefix(INVITE_BUNDLE_PREFIX).ok_or_else(|| {
+        MeshError::Config(format!(
+            "invite bundle must start with '{INVITE_BUNDLE_PREFIX}'"
+        ))
+    })?;
+    // Base64 expands by 4/3; reject grossly oversized inputs before allocating.
+    let max_b64_len = ((MAX_INVITE_BUNDLE_BYTES as usize) * 4).div_ceil(3) + 4;
+    if payload.is_empty() || payload.len() > max_b64_len {
+        return Err(MeshError::Config(
+            "invite bundle payload is empty or exceeds maximum length".into(),
+        ));
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .map_err(|e| MeshError::Config(format!("invalid base64url in invite bundle: {e}")))?;
+    if bytes.len() as u64 > MAX_INVITE_BUNDLE_BYTES {
+        return Err(MeshError::Config(format!(
+            "invite bundle exceeds maximum size of {MAX_INVITE_BUNDLE_BYTES} bytes"
+        )));
+    }
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes()
+        .with_limit(MAX_INVITE_BUNDLE_BYTES)
+        .deserialize(&bytes)
+        .map_err(|e| MeshError::Config(format!("invalid invite bundle payload: {e}")))
+}
+
+/// Returns `true` if `url` points to one of n0's public default relay domains
+/// (`*.iroh.link` / `*.n0.computer`).
+pub fn is_default_n0_relay(url: &RelayUrl) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "iroh.link"
+        || host.ends_with(".iroh.link")
+        || host == "n0.computer"
+        || host.ends_with(".n0.computer")
+}
+
+/// Check whether `ticket` advertises a non-n0 custom relay URL that is not
+/// configured in `local_relay`. Returns the mismatched [`RelayUrl`] so TUI setup
+/// and CLI can warn or pre-fill the custom relay.
+pub fn check_ticket_relay_mismatch(
+    ticket: &EndpointTicket,
+    local_relay: &RelaySettings,
+) -> Option<RelayUrl> {
+    for relay_url in ticket.endpoint_addr().relay_urls() {
+        if is_default_n0_relay(relay_url) {
+            continue;
+        }
+        let configured = local_relay.mode == RelayChoice::Custom
+            && local_relay.urls.iter().any(|raw| {
+                RelayUrl::from_str(raw.trim())
+                    .map(|u| u == *relay_url)
+                    .unwrap_or(false)
+            });
+        if !configured {
+            return Some(relay_url.clone());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -865,5 +1116,202 @@ mod tests {
     fn parse_seed_rejects_garbage() {
         assert!(parse_seed("not a ticket").is_none());
         assert!(parse_seed("").is_none());
+    }
+
+    #[test]
+    fn invite_bundle_roundtrip_default_compact_and_whitespace() {
+        let id = some_id();
+        let relay_url: RelayUrl = "https://use1-1.relay.n0.iroh-canary.iroh.link/".parse().unwrap();
+        let addr = EndpointAddr::new(id.0).with_relay_url(relay_url);
+        let bundle = InviteBundleV1 {
+            seed: addr.clone(),
+            founder_pub_key: Some([0xAB; 32]),
+            relay: RelayBundle::from_settings(&RelaySettings::default(), true),
+            discovery: None,
+            join_token: Some([0x42; 32]),
+            sponsor_nick: Some("alice".into()),
+        };
+        assert!(
+            bundle.relay.is_none(),
+            "default n0 relay must be omitted for compact bundles"
+        );
+        let encoded = encode_invite_bundle(&bundle).unwrap();
+        assert!(encoded.starts_with(INVITE_BUNDLE_PREFIX));
+        assert!(
+            encoded.len() < 400,
+            "default bundle should be compact, got {} chars",
+            encoded.len()
+        );
+
+        let parsed = parse_invite_bundle(&format!("  {encoded}\n")).unwrap();
+        assert_eq!(parsed.seed, addr);
+        assert_eq!(parsed.founder_pub_key, Some([0xAB; 32]));
+        assert!(parsed.relay.is_none());
+        assert!(parsed.discovery.is_none());
+        assert_eq!(parsed.join_token, Some([0x42; 32]));
+        assert_eq!(parsed.sponsor_nick.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn invite_bundle_roundtrip_custom_relay_and_discovery() {
+        let id = some_id();
+        let relay_url: RelayUrl = "https://relay.example.com/".parse().unwrap();
+        let addr = EndpointAddr::new(id.0).with_relay_url(relay_url);
+        let relay = RelayBundle {
+            mode: RelayChoice::Custom,
+            urls: vec!["https://relay.example.com".into()],
+            auth_token: Some("top-secret-relay-token".into()),
+            quic_port: Some(8443),
+        };
+        let discovery = DiscoverySettings {
+            mode: DiscoveryChoice::Custom,
+            pkarr_relay: Some("https://dns.example.com/pkarr".into()),
+            dns_origin: Some("dns.example.com".into()),
+            mdns: false,
+        };
+        let bundle = InviteBundleV1 {
+            seed: addr.clone(),
+            founder_pub_key: Some([0x11; 32]),
+            relay: Some(relay.clone()),
+            discovery: Some(discovery.clone()),
+            join_token: Some([0xDE; 32]),
+            sponsor_nick: Some("host".into()),
+        };
+        let encoded = encode_invite_bundle(&bundle).unwrap();
+        let parsed = parse_invite_bundle(&encoded).unwrap();
+        assert_eq!(parsed.seed, addr);
+        assert_eq!(parsed.founder_pub_key, Some([0x11; 32]));
+        assert_eq!(parsed.relay, Some(relay));
+        assert_eq!(parsed.discovery, Some(discovery));
+        assert_eq!(parsed.join_token, Some([0xDE; 32]));
+        assert_eq!(parsed.sponsor_nick.as_deref(), Some("host"));
+
+        // Also verify DiscoverySettings with None optional fields round-trips in bincode.
+        let none_disc = DiscoverySettings {
+            mode: DiscoveryChoice::None,
+            pkarr_relay: None,
+            dns_origin: None,
+            mdns: false,
+        };
+        let bundle2 = InviteBundleV1 {
+            discovery: Some(none_disc.clone()),
+            ..bundle
+        };
+        let parsed2 = parse_invite_bundle(&encode_invite_bundle(&bundle2).unwrap()).unwrap();
+        assert_eq!(parsed2.discovery, Some(none_disc));
+    }
+
+    #[test]
+    fn invite_bundle_and_relay_bundle_debug_redact_secrets() {
+        let id = some_id();
+        let join_tok = [0x9A; 32];
+        let join_hex = crate::crypto::to_hex(&join_tok);
+        let relay = RelayBundle {
+            mode: RelayChoice::Custom,
+            urls: vec!["https://relay.example.com".into()],
+            auth_token: Some("super-secret-relay-auth".into()),
+            quic_port: Some(7842),
+        };
+        let bundle = InviteBundleV1 {
+            seed: EndpointAddr::new(id.0),
+            founder_pub_key: Some([0x22; 32]),
+            relay: Some(relay.clone()),
+            discovery: None,
+            join_token: Some(join_tok),
+            sponsor_nick: Some("alice".into()),
+        };
+
+        let r_dbg = format!("{relay:?} {relay:#?}");
+        assert!(!r_dbg.contains("super-secret-relay-auth"), "{r_dbg}");
+        assert!(r_dbg.contains("<redacted>"), "{r_dbg}");
+
+        let b_dbg = format!("{bundle:?} {bundle:#?}");
+        assert!(!b_dbg.contains("super-secret-relay-auth"), "{b_dbg}");
+        assert!(!b_dbg.contains(&join_hex), "{b_dbg}");
+        assert!(!b_dbg.contains("154, 154, 154"), "{b_dbg}");
+        assert!(b_dbg.contains("<redacted>"), "{b_dbg}");
+    }
+
+    #[test]
+    fn parse_invite_bundle_rejects_bad_prefix_trailing_bytes_and_oversized() {
+        assert!(parse_invite_bundle("endpoint123").is_err());
+        assert!(parse_invite_bundle("mesh-invite://v1/").is_err());
+        assert!(parse_invite_bundle("mesh-invite://v1/!!!notbase64!!!").is_err());
+
+        // Trailing bytes after a valid bincode payload must be rejected.
+        let bundle = InviteBundleV1 {
+            seed: EndpointAddr::new(some_id().0),
+            founder_pub_key: None,
+            relay: None,
+            discovery: None,
+            join_token: None,
+            sponsor_nick: None,
+        };
+        let mut raw = bincode::serialize(&bundle).unwrap();
+        raw.push(0xFF);
+        use base64::Engine;
+        let bad = format!(
+            "{INVITE_BUNDLE_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw)
+        );
+        assert!(parse_invite_bundle(&bad).is_err());
+
+        // Oversized payload (>16 KiB) must be rejected.
+        let huge = vec![0u8; (MAX_INVITE_BUNDLE_BYTES as usize) + 64];
+        let huge_str = format!(
+            "{INVITE_BUNDLE_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&huge)
+        );
+        assert!(parse_invite_bundle(&huge_str).is_err());
+    }
+
+    #[test]
+    fn check_ticket_relay_mismatch_detects_custom_relays() {
+        let id = some_id();
+        let n0_url: RelayUrl = "https://use1-1.relay.n0.iroh-canary.iroh.link/"
+            .parse()
+            .unwrap();
+        let n0_url2: RelayUrl = "https://euw1-1.relay.iroh.network.n0.computer/"
+            .parse()
+            .unwrap();
+        let custom_url: RelayUrl = "https://relay.example.com/".parse().unwrap();
+
+        let n0_ticket = EndpointTicket::new(EndpointAddr::new(id.0).with_relay_url(n0_url));
+        let n0_ticket2 = EndpointTicket::new(EndpointAddr::new(id.0).with_relay_url(n0_url2));
+        let custom_ticket =
+            EndpointTicket::new(EndpointAddr::new(id.0).with_relay_url(custom_url.clone()));
+
+        // Default local relay: n0 tickets do NOT mismatch, custom ticket DOES mismatch.
+        let default_local = RelaySettings::default();
+        assert_eq!(check_ticket_relay_mismatch(&n0_ticket, &default_local), None);
+        assert_eq!(check_ticket_relay_mismatch(&n0_ticket2, &default_local), None);
+        assert_eq!(
+            check_ticket_relay_mismatch(&custom_ticket, &default_local),
+            Some(custom_url.clone())
+        );
+
+        // Matching custom local relay (even without trailing slash): NO mismatch.
+        let matching_local = custom(&["https://relay.example.com"]);
+        assert_eq!(
+            check_ticket_relay_mismatch(&custom_ticket, &matching_local),
+            None
+        );
+
+        // Different custom local relay: mismatch detected.
+        let other_local = custom(&["https://other.example.com"]);
+        assert_eq!(
+            check_ticket_relay_mismatch(&custom_ticket, &other_local),
+            Some(custom_url.clone())
+        );
+
+        // Disabled local relay with custom ticket: mismatch detected.
+        let disabled_local = RelaySettings {
+            mode: RelayChoice::Disabled,
+            ..Default::default()
+        };
+        assert_eq!(
+            check_ticket_relay_mismatch(&custom_ticket, &disabled_local),
+            Some(custom_url)
+        );
     }
 }

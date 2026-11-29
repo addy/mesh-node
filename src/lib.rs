@@ -16,10 +16,12 @@ pub mod topology;
 pub mod transport;
 
 pub use config::MeshConfig;
+pub use discovery::actor::{SeedDiag, SeedState};
 pub use error::{MeshError, Result};
 pub use event::MeshEvent;
 pub use identity::{NodeId, NodeInfo};
 pub use node::MeshNode;
+pub use topology::actor::KnockInfo;
 
 #[cfg(feature = "model-check")]
 pub mod model;

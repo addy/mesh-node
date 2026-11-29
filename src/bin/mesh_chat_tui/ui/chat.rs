@@ -6,8 +6,20 @@ use crate::app::{sanitize_text, App, ChatMsg};
 use super::theme;
 
 pub fn render(frame: &mut Frame, app: &App) {
-    let [main_area, status_bar] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
+    let has_banner = app.rejection_banner.is_some();
+    let (main_area, banner_area, status_bar) = if has_banner {
+        let [main, banner, status] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
+        (main, Some(banner), status)
+    } else {
+        let [main, status] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
+        (main, None, status)
+    };
 
     let [chat_area, sidebar] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(22)]).areas(main_area);
@@ -18,7 +30,26 @@ pub fn render(frame: &mut Frame, app: &App) {
     render_messages(frame, app, messages_area);
     render_input(frame, app, input_area);
     render_sidebar(frame, app, sidebar);
+    if let (Some(banner_rect), Some(ref msg)) = (banner_area, &app.rejection_banner) {
+        render_rejection_banner(frame, msg, banner_rect);
+    }
     render_status(frame, app, status_bar);
+}
+
+fn render_rejection_banner(frame: &mut Frame, msg: &str, area: Rect) {
+    let is_fatal = msg.starts_with("Access denied") || msg.starts_with("Invite link");
+    let fg = if is_fatal {
+        theme::ERROR
+    } else {
+        theme::SYSTEM_MSG
+    };
+    let line = Line::from(vec![
+        Span::styled(" ! ", Style::new().fg(fg).bold()),
+        Span::styled(msg, Style::new().fg(fg).bold()),
+        Span::styled("  [Esc dismiss]", theme::dim()),
+    ]);
+    let paragraph = Paragraph::new(line).style(Style::new().bg(Color::from_u32(0x002d1b1e)));
+    frame.render_widget(paragraph, area);
 }
 
 /// Compute the wrapped visual row count for a single message at `inner_width`.
@@ -160,6 +191,26 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled(" me ", theme::dim()),
         Span::styled("F4", Style::new().fg(theme::FG).bold()),
         Span::styled(" invite ", theme::dim()),
+        Span::styled(
+            "F5",
+            if app.pending_knocks.is_empty() {
+                Style::new().fg(theme::FG).bold()
+            } else {
+                Style::new().fg(theme::SYSTEM_MSG).bold()
+            },
+        ),
+        Span::styled(
+            if app.pending_knocks.is_empty() {
+                " knocks ".to_string()
+            } else {
+                format!(" knocks({}) ", app.pending_knocks.len())
+            },
+            if app.pending_knocks.is_empty() {
+                theme::dim()
+            } else {
+                Style::new().fg(theme::SYSTEM_MSG).bold()
+            },
+        ),
         Span::styled("| relay: ", theme::dim()),
         Span::styled(&app.relay_label, Style::new().fg(theme::FG)),
     ];
@@ -358,5 +409,27 @@ mod tests {
             text.contains("END"),
             "the end of a long error must be visible"
         );
+    }
+
+    #[test]
+    fn knocks_popup_and_rejection_banner_render_cleanly() {
+        let mut app = App::new();
+        let peer = mesh_node::NodeId::random();
+        app.pending_knocks.push(mesh_node::KnockInfo {
+            peer,
+            nick: Some("charlie".into()),
+            age_secs: 12,
+        });
+        app.rejection_banner =
+            Some("Waiting for invite/approval from host — share key (F3) or wait".into());
+        app.popup = Some(Popup::Knocks);
+
+        let text = screen(&app, 120);
+        assert!(text.contains("Join Requests (1)"), "{text}");
+        assert!(text.contains("charlie"), "{text}");
+        assert!(text.contains("12s ago"), "{text}");
+        assert!(text.contains("[y/Enter] approve"), "{text}");
+        assert!(text.contains("Waiting for invite/approval"), "{text}");
+        assert!(text.contains("knocks(1)"), "{text}");
     }
 }
