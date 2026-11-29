@@ -1,16 +1,19 @@
 # mesh-node
 
-A self-healing peer-to-peer mesh network with end-to-end encrypted chat, built in Rust.
+A self-healing peer-to-peer mesh network with forward-secret end-to-end encrypted chat and P2P file transfer, built in Rust.
 
-Nodes form a degree-constrained graph (2–3 connections each), propagate membership state via [Scuttlebutt](https://www.cs.cornell.edu/home/rvr/papers/flowgossip.pdf) anti-entropy gossip, disseminate messages via [Plumtree](https://haslab.uminho.pt/josepereira/files/srds07.pdf) epidemic broadcast trees, and auto-discover peers on LAN (mDNS) or connect via seed tickets over [iroh](https://www.iroh.computer/) — a QUIC peer-to-peer transport with built-in NAT traversal and relay fallback.
+Nodes form a degree-constrained graph (2–3 connections each), propagate authenticated membership state via signed [Scuttlebutt](https://www.cs.cornell.edu/home/rvr/papers/flowgossip.pdf) anti-entropy gossip, disseminate group messages via [Plumtree](https://haslab.uminho.pt/josepereira/files/srds07.pdf) epidemic broadcast trees, and auto-discover peers on LAN (mDNS) or connect across NATs over [iroh](https://www.iroh.computer/) 1.0 QUIC with automatic hole-punching and relay fallback.
 
-The **encrypted chat layer** provides:
-- Ed25519 identity keypairs (persistent across restarts)
-- Per-recipient encryption (ECIES: ephemeral X25519 + ChaCha20-Poly1305)
-- Invite-only membership — new users must be invited by an existing member
-- Key revocation — compromised or unwanted keys can be permanently blocked
-- Nickname propagation via Scuttlebutt gossip
-- In-memory message history with peer-to-peer sync
+The **encrypted chat & file layer** provides:
+- **Forward-secret E2EE**: pairwise **X3DH + Double Ratchet** for direct messages (with post-compromise security) and **Epoch-Ratcheted Sender Keys** for O(1) broadcast & `#room` messaging with automatic epoch rotation on key revocation
+- **E2EE P2P file transfer (`mesh-node/file/1`)**: chunked 64 KiB ChaCha20-Poly1305 encrypted transfers over secondary QUIC streams (zero head-of-line blocking), constant-time SHA-256 verification, strict filename sanitization, and DM/group sender authorization
+- **Zero-friction onboarding**: one-step `mesh-invite://v1/...` invite bundles (carrying seed, founder key, optional custom relay/discovery, and bounded-use join token) plus live host **Knock-to-Join** approval (`F5` / `/approve`)
+- **Delegated trust & key lifecycle**: Founder → Admin → Member signed delegation chains persisted in a durable `TrustStore`, active mesh-wide revocation eviction, and dual-signed planned `KeyRotation`
+- **Rich messaging & presence**: `#rooms`, dedicated `@peer` DM panes, threaded `/reply`, `/react`, sender-verified `/edit` & `/delete`, DM delivery ACKs (`✓` → `✓✓`), ephemeral typing indicators, `/status` presence, `/search` (`Ctrl+F`), and out-of-band SAS safety-number verification (`/verify`)
+- **Encrypted at rest**: `MKS1` passphrase-encrypted identity backups (PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305), `MCH2` encrypted local history (`0600`), multi-profile isolation (`--profile`), and strict zero-retention `ephemeral_mode`
+- **Live diagnostics**: 5-stage `mesh-node doctor` / `--diagnose` preflight check, per-peer direct/relayed path & RTT telemetry (`[D 12ms]` / `[R 72ms]`), and live `/diag` (`F6`) popup
+
+---
 
 ## Quick Start
 
@@ -26,207 +29,230 @@ git clone <repo-url> && cd mesh-node
 cargo build --release
 ```
 
-This produces two chat binaries:
-- `target/release/mesh-chat-tui` — Full terminal UI (recommended)
-- `target/release/mesh-chat` — Minimal stdin/stdout chat
+This produces three binaries:
+- `target/release/mesh-chat-tui` — Full interactive terminal UI (recommended)
+- `target/release/mesh-chat` — Scriptable CLI & headless `--json` NDJSON bot client
+- `target/release/mesh-node` — Headless mesh node / bootstrap daemon & `doctor` preflight tool
 
 ---
 
-## Setting Up a Chat Network
+## Zero-Friction Onboarding
 
-This walks through the complete flow from zero to a working encrypted group chat.
+### Option A: One-Step Invite Bundle (Recommended)
 
-### Step 1: Alice starts the network
-
-Alice is the first person. She runs the TUI:
+**1. Alice starts a new mesh:**
 
 ```sh
-./target/release/mesh-chat-tui
-```
-
-On first launch, the app:
-1. **Generates a keypair** — saved to `~/.config/mesh-chat/identity.key` (reused on every future launch)
-2. **Asks for a nickname** — e.g. `alice`
-3. **Asks for a seed peer** — Alice presses Enter (no seed — she's starting the network)
-4. **Asks for a relay URL** — Enter keeps n0's public relays; if a URL is given it then asks for the relay token (input masked, Enter = none). See [Custom relay](#custom-relay)
-5. **Saves config** to `~/.config/mesh-chat/config.toml`
-6. **Starts the mesh node** and enters the chat view
-
-Alice sees her identity:
-```
-You are: alice [a1b2c3d4]
-Ticket: endpointaa1b2c3d4e5f6...
-```
-
-Alice presses **Ctrl+E** to view her full public key and shareable node ticket, and shares both with Bob (via text, email, etc.). Bob needs the **ticket** (or just Alice's **NodeId**) to find her, and Alice needs Bob's **pub key** to invite him. (On a LAN, Bob can also find Alice with no ticket at all via mDNS.)
-
-### Step 2: Bob joins
-
-Bob runs the TUI on his machine:
-
-```sh
-./target/release/mesh-chat-tui
-```
-
-On first launch:
-1. Generates his own keypair
-2. Picks nickname `bob`
-3. Enters Alice's node ticket (or bare NodeId) as seed peer: `endpointaa1b2c3d4e5f6...`
-
-Bob's node connects to Alice, but Alice's node **rejects the connection** — the network is invite-only. Bob sees "Recovering..." in the status bar. This is expected.
-
-Bob presses **Ctrl+E** to view his public key and sends the 64-character hex string (which is also his NodeId) to Alice.
-
-### Step 3: Alice invites Bob
-
-In Alice's TUI, she invites Bob by his public key. Either:
-
-- Press **Ctrl+I**, paste Bob's 64-char hex key, press Enter
-- Or type: `/invite <bob's-64-char-hex-pubkey>`
-
-The invitation propagates through Scuttlebutt gossip. Within seconds, Bob's next connection attempt succeeds. Bob sees:
-
-```
-* alice joined
-```
-
-They can now chat.
-
-### Step 4: More people join
-
-Charlie wants to join. The process is the same:
-
-1. Charlie runs `mesh-chat-tui`, picks a nick, enters **any** existing member's ticket (or NodeId) as seed (Alice's or Bob's — doesn't matter)
-2. Charlie shares his pub key with any existing member
-3. Any existing member invites Charlie: `/invite <charlie's-pubkey>`
-4. Charlie's node connects and joins the mesh
-
-**Key point**: Charlie only needs to seed to ONE existing node. Scuttlebutt gossip automatically propagates all membership info — Charlie will discover Alice, Bob, and everyone else within seconds.
-
-### Step 5: Normal usage
-
-Everyone just runs `mesh-chat-tui` from now on. The config and identity persist across restarts. As long as at least one seed peer is reachable, the node rejoins the mesh automatically.
-
----
-
-## Network Topology
-
-### LAN (same network)
-
-Nodes auto-discover each other via mDNS (the `iroh-mdns-address-lookup` crate). No seed peers needed — just start multiple instances:
-
-```sh
-# Terminal 1
-mesh-chat-tui    # nick: alice, no seed
-
-# Terminal 2
-mesh-chat-tui    # nick: bob, no seed — discovered via mDNS
-```
-
-### Remote / across the internet
-
-No VPN needed. One peer shares its node ticket (shown on startup or via Ctrl+E), the other seeds to it:
-
-```sh
-# Alice — copy the ticket she prints on startup
 mesh-chat-tui
-
-# Bob seeds to Alice's ticket (or bare NodeId)
-mesh-chat-tui    # seed: endpointaa1b2c3d4e5f6...
 ```
 
-iroh hole-punches a direct QUIC connection between the peers, falling back to n0's public relays when a direct path can't be established.
+On first launch, the setup wizard creates Alice's Ed25519 identity (`0600`), pins her public key as Founder, asks for her nickname, leaves seed empty, and starts the node in the background (so the TUI renders immediately and `Ctrl+C` always exits cleanly).
 
-### Any routable network
+Alice mints a single-use (or bounded-use) invite link:
 
-With relays enabled (the default, `RelayMode::Default`), even NAT'd peers connect — iroh resolves the NodeId to a network path and traverses NATs automatically. With relays disabled (`RelayMode::Disabled`), connections use direct paths only; the node still publishes its direct IPs to n0's DNS/pkarr unless address lookup is also off (`AddressLookupMode::None`, `--discovery none`). You can also run your own relay (optionally token-gated) and DNS server — see [Custom relay](#custom-relay).
+```text
+/invite-link
+# or with custom uses/expiry or omitting a custom relay token:
+/invite-link 3 60 --no-relay-token
+```
+
+(Or press `F3` → `i` or `F4` → `i` to copy the link via OSC 52.)
+
+**2. Bob joins in one command:**
+
+```sh
+mesh-chat-tui --nick bob --join "mesh-invite://v1/..."
+# or in the CLI client:
+mesh-chat --nick bob --join "mesh-invite://v1/..."
+```
+
+Or Bob simply launches `mesh-chat-tui` and pastes the `mesh-invite://v1/...` link at Step 1 of the setup wizard. The bundle configures seed, pinned founder key, custom relay/discovery (if any), and the single-use join token (kept in RAM only, never saved to disk) — Bob connects and is admitted immediately.
+
+### Option B: Host Knock-to-Join (Ticket / LAN mDNS)
+
+1. Alice shares her node ticket (`F3` → `t`, or `/ticket`). On a LAN, Bob needs no ticket at all — mDNS discovers Alice automatically.
+2. Bob pastes Alice's ticket in Step 1 of the setup wizard (if Alice uses a custom relay not in Bob's config, the wizard detects the mismatch and prefills Step 2 with Alice's relay URL).
+3. Bob's node connects and knocks in invite-only mode; Bob sees a status banner (`Waiting for invite/approval from host...`).
+4. Alice's status bar flashes `F5 knocks(1)`. Alice presses **`F5`** (or runs `/approve bob` / `/deny bob`), approves Bob, and her node immediately gossips the signed invitation and dials Bob back for instant admission.
+
+### Preflight Diagnostics (`doctor` / `--diagnose`)
+
+Before or during troubleshooting connectivity, run the 5-stage self-check:
+
+```sh
+mesh-node doctor --seed <ticket>
+# or on any binary:
+mesh-node --diagnose --relay https://relay.example.com
+mesh-chat --diagnose --seed <ticket>
+mesh-chat-tui --diagnose --profile work
+```
+
+`doctor` checks:
+1. **UDP socket bind** (IPv4/IPv6 ephemeral or pinned port)
+2. **Relay reachability & authentication** (with fast early detection of token/auth denials)
+3. **QUIC Address Discovery (QAD) / public IP & NAT observation**
+4. **Address lookup (n0/pkarr) & LAN mDNS status**
+5. **Optional seed probe** (relay mismatch warning, path type direct vs relayed, and live RTT)
+
+Inside a running TUI, press **`F6`** (or `Alt+D`, `/diag`) for live bound sockets, relay health, seed backoff state, and per-peer `[D 12ms]` / `[R 72ms]` path telemetry.
 
 ---
 
-## Revoking a Key
+## TUI Keybindings & Slash Commands (`mesh-chat-tui`)
 
-If someone's key is compromised or they should no longer have access:
+### Keybindings
 
-```
-/revoke <64-char-hex-pubkey>
-```
+| Key | Action |
+|-----|--------|
+| `F1` / `Alt+H` | Help popup |
+| `F2` / `Alt+M` | Scrollable Members popup (live `[D/R/mesh]` path badges, verified `✓`, `/status`) |
+| `F3` / `Alt+E` | Your Identity popup (unbroken 64-char pubkey, ticket, `[i]` invite link, `[t]` copy ticket, `[k]` copy key) |
+| `F4` / `Alt+I` | Invite popup (`64-hex` counter, `[i]` mint one-step invite link) |
+| `F5` / `Alt+K` | Pending Knock-to-Join requests popup (`y`/`Enter` approve, `n`/`d` deny) |
+| `F6` / `Alt+D` | Live Network Diagnostics popup (`r` refresh, `Up`/`Down`/`PgUp`/`PgDn` scroll) |
+| `Alt+1..9` | Switch conversation pane by index |
+| `Ctrl+N` / `Ctrl+P` (`Alt+Left/Right`) | Cycle next / previous conversation pane (`#general`, `#rooms`, `@peer` DMs) |
+| `Ctrl+F` | Search messages popup (`Enter` jumps to pane & highlights message) |
+| `Alt+S` | Toggle members sidebar (also auto-hides on narrow terminals `< 70` cols) |
+| `Tab` | Autocomplete `/commands`, `#rooms`, `@nick` mentions, and member arguments |
+| `Up` / `Down` | Cycle sent input history (50-entry ring buffer) |
+| `PgUp` / `PgDn` (`Alt+Up`/`Down`) | Scroll history by page / 1 line (`Ctrl+Home`/`End` top/bottom; unread badge when scrolled up) |
+| `Ctrl+W` / `Ctrl+U` / `Esc` | Delete previous word / clear line / clear input or dismiss banner/popup |
+| `Ctrl+C` | Quit gracefully (works immediately even during startup) |
 
-The revocation propagates to all nodes via Scuttlebutt. The revoked key is permanently rejected from connecting — even if a valid invitation exists. Any member can revoke any key.
+### Slash Commands
+
+| Command | Description |
+|---------|-------------|
+| `/join <#room>` / `/part` | Open/switch to a `#room` pane, or close the current non-general pane |
+| `/dm <nick\|hex> [msg]` | Open a dedicated `@peer` DM pane, optionally sending a DM immediately |
+| `/reply <id> <text>` | Reply to a message by its `#4-hex` ID prefix |
+| `/react <id> <emoji>` | Add or toggle an emoji reaction on a message |
+| `/edit <id> <new_text>` | Edit your own message (sender-verified across peers) |
+| `/delete <id>` | Delete/tombstone your own message (sender-verified across peers) |
+| `/search [query]` | Search local messages across panes (`Ctrl+F`) |
+| `/verify <nick\|hex>` | Open SAS safety-number & 4-emoji verification popup (`v` toggles persisted `✓`) |
+| `/status [text]` | Set or clear your Scuttlebutt presence status |
+| `/send [nick\|hex] <path>` | Offer an E2EE file transfer to the active pane, or DM a specific member |
+| `/accept <id_prefix> [dest_dir]` | Accept & download a pending file asynchronously (status bar progress bar) |
+| `/decline <id_prefix>` | Decline a pending file offer and zeroize its transfer key |
+| `/transfers` | List active downloads and pending file offers |
+| `/invite-link [uses] [ttl_min] [--no-relay-token]` | Mint & copy a `mesh-invite://v1/...` bundle |
+| `/invite [64-char-hex]` | Open invite popup or invite a peer directly by public key |
+| `/approve <nick\|hex>` / `/deny <nick\|hex>` | Approve or deny (10m mute) a pending knock-to-join request |
+| `/knocks` | Open the pending join requests popup (`F5`) |
+| `/seed add <ticket> \| list \| remove <n>` | Manage bootstrap seed peers at runtime (persisted to `config.toml`) |
+| `/reconnect` | Reset seed/LAN backoffs and redial immediately |
+| `/diag` | Open live network & path diagnostics (`F6`) |
+| `/export-key <path>` | Export an `MKS1` passphrase-encrypted identity backup (masked prompt or `MESH_KEY_PASSPHRASE`) |
+| `/nick <new_nick>` | Change your display nickname at runtime (persisted & gossiped) |
+| `/revoke <nick\|hex>` | Permanently revoke a peer's key (with `[y/N]` confirmation popup) |
+| `/members` / `/me` / `/ticket` | Open members / identity popup, or copy node ticket |
+| `/clear` / `/help` / `/quit` | Clear view / open help / quit (prefix with `//` to send a literal `/...` message) |
 
 ---
 
-## Configuration
+## CLI Reference & Headless Bot Mode
 
-### Files
+### `mesh-chat-tui` Flags
 
-| File | Purpose |
-|------|---------|
-| `~/.config/mesh-chat/identity.key` | 32-byte Ed25519 seed (binary). Your identity. **Back this up.** Created (`0600` on Unix) only if missing; if it exists but can't be read or isn't 32 bytes, the TUI exits with an error and leaves it untouched |
-| `~/.config/mesh-chat/config.toml` | Nickname, seed peers, network settings (may hold the relay token; saved `0600` on Unix) |
+```sh
+mesh-chat-tui --profile work --nick alice --wan
+mesh-chat-tui --profile test2 --join "mesh-invite://v1/..." --nick bob
+mesh-chat-tui --no-invite-only --no-relay --discovery none
+mesh-chat-tui --reset-config             # deletes config.toml only (never identity.key)
+mesh-chat-tui --diagnose                 # 5-stage preflight check without entering TUI
 
-### config.toml
+# Encrypted identity backup & restore (passphrase read ONLY from MESH_KEY_PASSPHRASE, never argv):
+MESH_KEY_PASSPHRASE='...' mesh-chat-tui --profile work --export-identity backup.mks1
+MESH_KEY_PASSPHRASE='...' mesh-chat-tui --profile work --import-identity backup.mks1
+```
+
+Key flags: `--profile <NAME>`, `--config-dir <PATH>`, `--nick <NICK>`, `--seed <TICKET>` (repeatable), `--join <INVITE_BUNDLE>`, `--wan`, `--no-invite-only`, `--reset-config`, `--diagnose`, `--export-identity <OUT>`, `--import-identity <IN>`, plus shared network flags (`--relay`, `--no-relay`, `--relay-quic-port`, `--discovery`, `--pkarr-relay`, `--dns-origin`, `--no-mdns`).
+
+### `mesh-chat` CLI & `--json` Headless Bot Mode
+
+```sh
+# Persistent identity (raw 32-byte seed or MKS1 encrypted keystore unlocked via MESH_KEY_PASSPHRASE)
+mesh-chat --nick alice --identity-file ~/.config/mesh-chat/identity.key --invite-only
+
+# Join via invite bundle
+mesh-chat --nick bob --join "mesh-invite://v1/..."
+
+# Headless NDJSON bot mode (newline-delimited JSON events on stdout, JSON commands on stdin)
+mesh-chat --nick bot --identity-file ./bot.key --seed <ticket> --json
+```
+
+Interactive commands include `/dm`, `/room`, `/send`, `/accept`, `/decline`, `/transfers`, `/status`, `/verify`, `/invite-link`, `/invite`, `/approve`, `/deny`, `/knocks`, `/revoke`, `/seed`, `/reconnect`, `/members`, `/diag`, `/me`, `/quit`, and `//<literal>`.
+
+In `--json` mode, `mesh-chat` emits single-line JSON events (`ready`, `chat`, `delivered`, `typing`, `file_offer`, `file_progress`, `file_complete`, `file_failed`, `join`, `leave`, `died`, `revoked`, `key_rotated`, `rejected`, `knock`, `members`, `diag`, `verify`, `invite_link`, `ok`, `error`) and accepts NDJSON commands on stdin:
+
+```json
+{"cmd":"broadcast","text":"hello mesh"}
+{"cmd":"room","room":"ops","text":"deploying v2"}
+{"cmd":"dm","to":"bob","text":"secret"}
+{"cmd":"reply","channel":"room","room":"ops","reply_to":"<32-hex>","text":"ack"}
+{"cmd":"react","channel":"broadcast","target":"<32-hex>","emoji":"👍"}
+{"cmd":"edit","channel":"broadcast","target":"<32-hex>","text":"corrected"}
+{"cmd":"delete","channel":"broadcast","target":"<32-hex>"}
+{"cmd":"typing","channel":"direct","to":"bob"}
+{"cmd":"send_file","to":"bob","path":"/path/to/archive.tar.gz"}
+{"cmd":"accept_file","transfer_id":"<hex-prefix>","dest_dir":"/tmp/downloads"}
+{"cmd":"decline_file","transfer_id":"<hex-prefix>"}
+{"cmd":"status","status":"away: lunch"}
+{"cmd":"verify","peer":"bob"}
+{"cmd":"invite_link","uses":1,"ttl_mins":15}
+{"cmd":"approve","peer":"carol"}
+{"cmd":"members"}
+{"cmd":"diag"}
+{"cmd":"quit"}
+```
+
+### `mesh-node` Headless Daemon & `doctor`
+
+```sh
+# 5-stage preflight diagnostics
+mesh-node doctor --timeout 5 --seed <ticket>
+mesh-node --diagnose --relay https://relay.example.com
+
+# Stable headless bootstrap node with identity backup/restore
+mesh-node --identity-file /var/lib/mesh-node/identity.key --port 9000 --wan --require-invitation
+MESH_KEY_PASSPHRASE='...' mesh-node --identity-file /var/lib/mesh-node/identity.key --export-identity node.mks1
+MESH_KEY_PASSPHRASE='...' mesh-node --identity-file /var/lib/mesh-node/identity.key --import-identity node.mks1
+```
+
+---
+
+## Configuration & Storage
+
+### Profile Directory & Files
+
+`mesh-chat-tui` stores files under the platform-native config directory (`dirs::config_dir()/mesh-chat/profiles/<profile>/`, with automatic backward compatibility for legacy `~/.config/mesh-chat/` files on the `default` profile):
+
+| File | Permissions | Purpose |
+|------|-------------|---------|
+| `identity.key` | `0600` | 32-byte Ed25519 seed (or `MKS1` encrypted keystore unlocked via `MESH_KEY_PASSPHRASE`). **Back this up.** Never overwritten if unreadable or malformed |
+| `config.toml` | `0600` | Nickname, `require_invitation`, `founder_pub_key`, `seed_peers`, `verified_peers`, `notifications`, `[relay]`, `[discovery]` |
+| `history.bin` | `0600` | Append-only `MCH2` ChaCha20-Poly1305 encrypted chat history (auto-migrates legacy plaintext history; auto-compacts at cap) |
+| `trust.bin` | `0600` | Atomic durable `TrustStore` persisting verified invitations, revocations, and key rotations |
+| `known_peers.toml` | `0600` | Up to 8 recently seen peers cached as fallback bootstrap seeds |
+| `mesh-chat.log` | `0600` | Profile-scoped diagnostic log file |
+
+### `config.toml` Example
 
 ```toml
 nick = "alice"
-wan_mode = false             # Relaxed timing for high-latency links
+wan_mode = false
+require_invitation = true
+notifications = true
+founder_pub_key = "a1b2c3..."
 seed_peers = [
     "endpointbob1234laptop...",
-    "endpointcharlie5678desktop...",
 ]
-```
+verified_peers = [
+    "d4e5f6...",
+]
 
-`seed_peers` accepts node tickets (`endpoint…` strings) or bare NodeIds (hex/base32). There is no `port`, `discovery_port`, or `bind_addr` key anymore.
-
-Optional `[relay]` and `[discovery]` tables (every key optional; a config without them uses n0's relays + DNS and mDNS):
-
-| Key | Default | Description |
-|-----|---------|-------------|
-| `relay.mode` | `"default"` | `"default"` (n0 public relays), `"disabled"` (no relays, direct paths only; direct IPs are still published to n0 unless `discovery.mode = "none"`), `"custom"` (`relay.urls`) |
-| `relay.urls` | `[]` | Relay URLs for `custom` (at least one; a bad URL is an error, never a silent fallback) |
-| `relay.auth_token` | none | Bearer token sent to the custom relays; env `MESH_RELAY_TOKEN` overrides it (both are trimmed; blank = unset) |
-| `relay.quic_port` | `7842` | UDP port of the relays' QUIC address discovery (QAD) |
-| `discovery.mode` | `"n0"` | Address lookup: `"n0"` (n0 DNS/pkarr), `"custom"` (your iroh-dns-server), `"none"` |
-| `discovery.pkarr_relay` | none | Pkarr relay URL for `custom`, e.g. `https://dns.example.com/pkarr` (publish + HTTP resolve; required) |
-| `discovery.dns_origin` | none | Also resolve via DNS under this origin domain (needs NS delegation; optional) |
-| `discovery.mdns` | `true` | mDNS LAN auto-discovery |
-
-If config.toml fails to parse, the TUI shows the error (line number + reason, never the token) and leaves the file untouched instead of re-running setup.
-
-You can add more seed peers here after initial setup — they'll be used on the next launch.
-
-### MeshConfig (library)
-
-| Field | Default | Description |
-|-------|---------|-------------|
-| `bind_addr` | `None` | Optional fixed UDP socket (`None` = ephemeral). A port-only bind (`0.0.0.0:P`, what `--port P` does) pins P on both IPv4 and IPv6; if P is taken on the other family, that family falls back to an ephemeral port (with a warning) |
-| `relay_mode` | `RelayMode::Default` | Relay servers for WAN/NAT traversal (`Disabled` = direct paths only; lookup still follows `address_lookup`, `Custom(RelayMap)` = your relays; build it with `netcfg::RelaySettings::to_relay_mode`) |
-| `address_lookup` | `AddressLookupMode::N0` | NodeId → address lookup: `N0` (n0 DNS/pkarr), `Custom { pkarr_relay, dns_origin }`, `None`. Independent of `relay_mode` |
-| `relay_ca_tls` | `None` | TLS roots for relays / pkarr (`None` = embedded web PKI roots; tests use a self-signed relay) |
-| `enable_mdns` | `true` | mDNS LAN auto-discovery |
-| `seed_peers` | `[]` | Bootstrap peers (`Vec<EndpointTicket>`) |
-| `min_degree` | `2` | Minimum connections per node |
-| `max_degree` | `3` | Maximum connections per node |
-| `keypair_seed` | `None` | Deterministic key seed (None = random) |
-| `require_invitation` | `false` | Require invitation for incoming connections |
-| `gossip_interval` | `1s` | Scuttlebutt gossip round interval |
-| `heartbeat_interval` | `500ms` | Heartbeat bump interval |
-| `phi_threshold` | `8.0` | Phi accrual failure detection threshold |
-| `rebalance_interval` | `5s` | Topology audit interval |
-| `ihave_timeout` | `500ms` | Plumtree IHave graft timeout |
-| `max_discovery_retries` | `10` | Discovery attempts before going offline |
-| `recovery_base_delay` | `500ms` | Base delay for exponential backoff recovery |
-| `connect_timeout` | `10s` | Outbound connect timeout |
-| `startup_readiness_timeout` | `8s` | Endpoint startup readiness timeout |
-
----
-
-## Custom relay
-
-By default nodes use n0's public relays and n0's DNS/pkarr address lookup. You can point a mesh at your own [iroh-relay](https://github.com/n0-computer/iroh/tree/main/iroh-relay), optionally gated by a shared token, and optionally at a self-hosted iroh-dns-server. Relay and address lookup are configured independently.
-
-**config.toml** (TUI):
-
-```toml
 [relay]
 mode = "custom"                   # default | disabled | custom
 urls = ["https://relay.example.com"]
@@ -240,140 +266,86 @@ mode = "n0"                       # n0 | custom | none
 mdns = true
 ```
 
-**CLI** (`mesh-node` and `mesh-chat` take the same flags):
+### Custom Relay & Address Lookup
 
-```sh
-export MESH_RELAY_TOKEN='…'        # the token is never a flag (argv is visible in ps)
-mesh-chat --nick alice --relay https://relay.example.com
-mesh-node --identity-file /var/lib/mesh-node/identity.key \
-          --relay https://relay.example.com --relay-quic-port 7842 \
-          --discovery custom --pkarr-relay https://dns.example.com/pkarr --dns-origin dns.example.com
-```
+By default nodes use n0's public relays and DNS/pkarr address lookup. You can point a mesh at your own [iroh-relay](https://github.com/n0-computer/iroh/tree/main/iroh-relay) (optionally token-gated via `MESH_RELAY_TOKEN`) and/or self-hosted `iroh-dns-server`. Relay mode and address lookup are independent (`--no-relay` still uses n0 DNS unless `--discovery none` is also set). Invalid combinations fail loudly at startup rather than silently falling back to n0.
 
-| Flag | Meaning |
-|------|---------|
-| `--relay <URL>` | Use this relay (repeatable; implies custom relay mode) |
-| `--no-relay` | Disable relays: direct paths only. Direct IPs are still published to n0's DNS/pkarr unless you also pass `--discovery none` (conflicts with `--relay`) |
-| `--relay-quic-port <PORT>` | QAD port of the custom relays (default 7842; needs `--relay`) |
-| `--discovery <n0\|custom\|none>` | Address lookup (default `n0`) |
-| `--pkarr-relay <URL>` | Pkarr relay for `--discovery custom` |
-| `--dns-origin <DOMAIN>` | DNS origin for `--discovery custom` (optional) |
-| `--no-mdns` | Disable mDNS LAN discovery |
-| `--identity-file <PATH>` | `mesh-node` only: read the 32-byte identity seed, or create one if missing (stable NodeId/ticket, e.g. for a bootstrap node; conflicts with `--keypair-seed`) |
+**Tickets don't carry tokens** (whereas `mesh-invite://v1/...` bundles optionally include the relay token unless `--no-relay-token` is passed). Every node using a token-gated relay must configure that relay URL and token.
 
-Address lookup is independent of the relay choice: `--no-relay` (or `mode = "disabled"`) still publishes to / resolves via n0's DNS unless you also pass `--discovery none` (`[discovery] mode = "none"`). Settings that would otherwise be silently ignored are errors: relay `urls` with mode `"default"`, or `pkarr_relay` / `dns_origin` with discovery mode `"n0"` (e.g. `--pkarr-relay` without `--discovery custom`).
+### `MeshConfig` (Library)
 
-Both binaries print the node's home relay next to its ticket at startup; the TUI shows it in the status bar and in the identity popup (Ctrl+E). Invalid relay/discovery settings are an error at startup, never a silent fallback to n0.
-
-**Tickets don't carry tokens.** A ticket includes the peer's home relay URL. When a node dials that URL and the relay is *not* in its own relay map, iroh opens a connection to it with no token: `start_active_relay` (iroh `socket/transports/relay/actor.rs`) looks the token up only in the node's own relay map. A token-gated relay refuses that connection, so the relay path fails, and only a direct path can still work. In practice, every node in a mesh that uses a gated relay must configure that relay and its token. `tests/relay.rs` covers this: the gated relay records the dialer's attempts, all of them with no token, while a control with an open relay and identical timing connects.
-
-**Server side** — a minimal `iroh-relay` config (`iroh-relay --config-path relay.toml`) with token access and QAD:
-
-```toml
-enable_relay = true
-http_bind_addr = "[::]:80"
-enable_quic_addr_discovery = true      # UDP 7842 by default
-access.shared_token = ["change-me"]    # or env IROH_RELAY_ACCESS_TOKEN (overrides the list)
-
-[tls]
-cert_mode = "LetsEncrypt"
-hostname = "relay.example.com"
-contact = "admin@example.com"
-```
-
-Open TCP 80/443 and UDP 7842. Clients then use `--relay https://relay.example.com` with `MESH_RELAY_TOKEN=change-me`.
-
----
-
-## TUI Keybindings
-
-| Key | Action |
-|-----|--------|
-| Type + **Enter** | Broadcast message to all |
-| `/dm <nick> <msg>` | Send encrypted direct message |
-| `/invite <hex>` | Invite a pub key to the network |
-| `/revoke <hex>` | Revoke a pub key |
-| `/members` | Show member list |
-| `/me` | Show your identity |
-| `/help` | Show help |
-| `/quit` | Exit |
-| **Ctrl+I** | Invite popup |
-| **Ctrl+M** | Member list popup |
-| **Ctrl+E** | Your identity popup |
-| **Ctrl+H** | Help popup |
-| **PgUp / PgDn** | Scroll message history |
-| **Ctrl+C** | Quit |
-
----
-
-## CLI Chat (mesh-chat)
-
-A minimal alternative to the TUI for scripts or simple use:
-
-```sh
-# Start a network (port is optional — defaults to an ephemeral UDP port)
-mesh-chat --nick alice
-
-# Join with seed (ticket or NodeId, repeatable)
-mesh-chat --nick bob --seed endpointaa1b2c3d4e5f6...
-
-# Pin a fixed UDP port
-mesh-chat --nick alice --port 9000
-
-# With persistent identity
-mesh-chat --nick alice --keypair-seed $(cat ~/.config/mesh-chat/identity.key | xxd -p -c 64)
-
-# Through your own relay (token from the environment only)
-MESH_RELAY_TOKEN='…' mesh-chat --nick alice --relay https://relay.example.com
-
-# Invite-only mode, relaxed WAN timing
-mesh-chat --nick alice --invite-only --wan
-```
-
-Messages are typed directly — each line is a broadcast. Use `/dm <nick> <msg>` for direct messages, `/invite <hex>` to invite, `/members` to list peers.
+| Field | Default | Description |
+|-------|---------|-------------|
+| `bind_addr` | `None` | Optional fixed UDP socket (`None` = ephemeral; port-only binds both IPv4 & IPv6 with fallback) |
+| `relay_mode` | `RelayMode::Default` | `Default`, `Disabled`, or `Custom(RelayMap)` |
+| `address_lookup` | `AddressLookupMode::N0` | `N0`, `Custom { pkarr_relay, dns_origin }`, or `None` |
+| `relay_ca_tls` | `None` | Custom TLS roots for relays / pkarr |
+| `enable_mdns` | `true` | LAN mDNS auto-discovery |
+| `seed_peers` | `[]` | Bootstrap peers (`Vec<EndpointTicket>`) |
+| `min_degree` / `max_degree` | `2` / `3` | Target direct connection degree bounds |
+| `keypair_seed` | `None` | Deterministic 32-byte Ed25519 seed (zeroized immediately after derivation) |
+| `require_invitation` | `false` | Require signed invitation (or valid join token) on incoming links |
+| `founder_pub_key` | `None` | Optional pinned Founder public key (`mesh_id` root of trust) |
+| `trust_store_path` | `None` | Optional path for durable `0600` `TrustStore` persistence |
+| `initial_nick` | `None` | Initial display nickname sent in `ConnectRequest` knock hints |
+| `join_token` | `None` | Optional 32-byte single/bounded-use join token (RAM-only, zeroized after use) |
+| `ephemeral_mode` | `false` | Strict zero-retention forward secrecy (no in-memory history, refuses `SyncRequest`) |
+| `max_file_size_bytes` | `50 MiB` | Maximum offered or accepted file transfer size |
+| `gossip_interval` / `heartbeat_interval` | `1s` / `500ms` | Scuttlebutt digest round & heartbeat intervals |
+| `phi_threshold` / `ghost_timeout` | `8.0` / `None` | Phi accrual failure detection threshold & `< MIN_SAMPLES` ghost expiry |
+| `rebalance_interval` / `ihave_timeout` | `5s` / `500ms` | Topology rebalance & Plumtree IHave graft timeout |
+| `connect_timeout` / `startup_readiness_timeout` | `10s` / `8s` | Outbound connect & startup readiness bounds |
 
 ---
 
 ## Library API
 
 ```rust
-use mesh_node::{MeshConfig, MeshEvent, MeshNode};
+use std::path::Path;
+use mesh_node::chat::message::Channel;
+use mesh_node::{ChatContent, MeshConfig, MeshEvent, MeshNode};
 
 let node = MeshNode::start(MeshConfig {
     keypair_seed: Some(seed),
     require_invitation: true,
+    founder_pub_key: Some(founder_pk),
     ..Default::default()
 }).await?;
 
-// Identity — NodeId == iroh EndpointId == ed25519 pub key (one identity)
+// Identity — NodeId == iroh EndpointId == Ed25519 public key
 node.set_nick("alice").await?;
-let pub_key: [u8; 32] = node.pub_key();     // raw 32-byte ed25519 key
-let id = node.id();                         // NodeId (Display = short hex)
-let ticket = node.ticket();                 // shareable EndpointTicket for seeding
+node.set_status("online").await?;
+let ticket = node.ticket();
 
-// Encrypted chat
+// Forward-secret E2EE chat (Double Ratchet DMs, Epoch Sender Keys Broadcast/Rooms)
 node.send_chat(b"hello everyone").await?;
-node.send_direct_chat(peer_id, b"secret").await?;
-let history = node.chat_history(0).await;
+node.send_room_chat("ops", b"release ready").await?;
+node.send_direct_chat(peer_id, b"private message").await?;
 
-// Membership management
-node.invite(other_pub_key).await?;
-node.revoke(bad_pub_key).await?;
-let members = node.members().await;     // Vec<MemberInfo> with node_id, pub_key, nick
-let conns = node.connections().await;   // directly connected peer IDs
+// Structured rich messaging inside E2EE ciphertext
+let reply = ChatContent::Text { body: "agreed!".into(), reply_to: Some(target_msg_id) }.encode()?;
+node.send_chat(&reply).await?;
 
-// Raw broadcast (non-chat, application-level)
-node.broadcast(b"raw payload").await?;
-node.send(peer_id, b"raw to peer").await?;
+// E2EE P2P file transfer over secondary mesh-node/file/1 QUIC streams
+let offer = node.offer_file(Channel::Direct(peer_id), Path::new("report.pdf")).await?;
+let pending = node.pending_file_offers().await;
+let saved_path = node.accept_file(offer.transfer_id, Path::new("./downloads")).await?;
+
+// Onboarding, trust, key rotation, and live diagnostics
+let invite_uri = node.create_invite_bundle(1, std::time::Duration::from_secs(900), None, None, Some("alice".into())).await?;
+node.approve_join(knocking_peer).await?;
+node.revoke(compromised_pk).await?;
+let diag = node.diagnostics().await;
 
 // Events
-let mut events = node.subscribe();
+let (mut events, initial_members) = node.subscribe_with_members().await;
 while let Ok(event) = events.recv().await {
     match event {
-        MeshEvent::ChatMessageReceived { sender_pub_key, plaintext, .. } => { /* ... */ }
-        MeshEvent::NodeJoined(id) => { /* ... */ }
-        MeshEvent::NodeLeft(id) => { /* ... */ }
-        MeshEvent::BroadcastReceived { payload, .. } => { /* raw broadcast */ }
+        MeshEvent::ChatMessageReceived { sender_pub_key, channel, plaintext, .. } => { /* ... */ }
+        MeshEvent::FileOfferReceived { transfer_id, filename, size, .. } => { /* ... */ }
+        MeshEvent::FileTransferCompleted { path, bytes, .. } => { /* ... */ }
+        MeshEvent::JoinRequested { peer, nick } => { /* ... */ }
+        MeshEvent::MessageDelivered { peer, msg_id } => { /* ... */ }
         _ => {}
     }
 }
@@ -383,133 +355,133 @@ node.shutdown().await?;
 
 ---
 
-## Architecture
+## Architecture & Wire Protocol
 
-```
-MeshNode (orchestrates lifecycle, exposes public API)
+```text
+MeshNode (orchestrates lifecycle, public API, FileTransferManager)
   │
-  ├─ ChatActor ─── encrypt/decrypt chat, history, sync
-  ├─ MessageRouter ── demuxes iroh QUIC stream messages by variant ──┬─► MembershipActor (Scuttlebutt + phi failure detector)
-  │                                                                  ├─► PlumtreeActor (epidemic broadcast tree)
-  │                                                                  └─► TopologyActor (graph + rebalance + invitation check)
-  ├─ DiscoveryActor (mDNS LAN discovery + seed-ticket dial)
+  ├─ IrohTransport (iroh 1.0 QUIC Endpoint + multi-ALPN Router)
+  │    ├─ ALPN "mesh-node/2"       ──► per-peer framed bi-stream ──► MessageRouter
+  │    │                                                              ├─► MembershipActor (signed Scuttlebutt + TrustStore + phi)
+  │    │                                                              ├─► PlumtreeActor (epidemic broadcast tree + Message::Direct)
+  │    │                                                              └─► TopologyActor (graph + rebalance + admission + knocks)
+  │    └─ ALPN "mesh-node/file/1"  ──► FileProto (admitted + Semaphore(4)) ──► FileTransferManager (64 KiB AEAD chunked streams)
+  ├─ ChatActor (X3DH + Double Ratchet DMs, Epoch Sender Keys Broadcast/Rooms, authentic paginated sync, FileOffer registration)
+  ├─ DiscoveryActor (mDNS LAN + seed-ticket dial + dynamic runtime seeds + exponential backoff)
   └─ Event Bus (broadcast channel) ◄── all actors emit/subscribe
 ```
 
-### Subsystems
+### Wire Protocols
 
-- **crypto** — Ed25519 keygen/sign/verify, Ed25519→X25519 derivation, ECIES encrypt/decrypt (ephemeral X25519 DH + SHA-256 KDF + ChaCha20-Poly1305)
-- **invitation** — Invitation and revocation creation/verification, Scuttlebutt key format
-- **chat** — ChatMessage/EncryptedEnvelope wire format, in-memory history, ChatActor (encrypt outgoing, decrypt incoming, history sync)
-- **membership** — Scuttlebutt anti-entropy for cluster state (nick, invitations, revocations), phi accrual failure detector for node death detection
-- **plumtree** — Epidemic Broadcast Trees for efficient message dissemination (Gossip/IHave/Graft/Prune protocol)
-- **topology** — Degree-constrained adjacency graph, automatic rebalancing, invitation and revocation enforcement on connect
-- **discovery** — mDNS (iroh-mdns-address-lookup) for LAN auto-discovery + seed-ticket dial for WAN; iroh resolves NodeIds to network paths
-- **transport** — iroh QUIC endpoint: authenticated peer connections, per-peer long-lived bidirectional stream with length-prefixed bincode framing, NAT traversal + relay fallback
+| ALPN | Category | Messages / Framing |
+|------|----------|--------------------|
+| `mesh-node/2` | Scuttlebutt | `ScuttlebuttDigest`, `ScuttlebuttDelta` (Ed25519-signed KV entries & `TrustRecord`s) |
+| `mesh-node/2` | Plumtree | `Gossip`, `IHave`, `Graft`, `Prune`, `Direct` (authenticated point-to-point) |
+| `mesh-node/2` | Topology / Lifecycle | `ConnectRequest` (nick hint + optional join token), `ConnectAccept`, `ConnectReject(RejectReason)`, `Leave` |
+| `mesh-node/2` | Chat (`0xC4` magic) | `RatchetDirect` (X3DH + Double Ratchet), `SenderKeyDist`, `SenderKeyChat`, `SenderKeyRequest`, `Chat` (hybrid-DEK ECIES v2 fallback), `SyncRequest`, `SyncResponse`, `DeliveryAck`, `Typing` |
+| `mesh-node/file/1` | File Transfer | `[u32 len][FileStreamRequest]` → `[u8 status]` → `[u32 ct_len][u8 is_final][ChaCha20-Poly1305(chunk, nonce(idx), AAD)]*` |
 
-### Wire Protocol
+---
 
-All messages serialized with `bincode`:
+## Security Model
 
-| Category | Messages | Transport |
-|----------|----------|-----------|
-| Scuttlebutt | `ScuttlebuttDigest`, `ScuttlebuttDelta` | iroh QUIC stream |
-| Plumtree | `Gossip`, `IHave`, `Graft`, `Prune` | iroh QUIC stream |
-| Topology | `ConnectRequest`, `ConnectAccept`, `ConnectReject` | iroh QUIC stream |
-| Lifecycle | `Leave` | iroh QUIC stream |
-| Chat | `ChatMessage`, `SyncRequest`, `SyncResponse` | iroh QUIC stream (via Plumtree, `0xC4` prefix) |
-
-Discovery is handled by iroh (mDNS + relays), not by application messages.
+- **Identity & Encrypted Keystore (`MKS1`)**: Each node has a single Ed25519 identity (`NodeId == iroh EndpointId == chat/trust pubkey`). `identity.key` is created `0600` and supports both raw 32-byte seeds and versioned `MKS1` passphrase-encrypted keystores (PBKDF2-HMAC-SHA256 600k iterations + random 16-byte salt + ChaCha20-Poly1305, unlocked via `MESH_KEY_PASSPHRASE`, never via CLI argv). All key material is zeroized on drop (`zeroize`).
+- **Forward-Secret Direct Messages (X3DH + Double Ratchet)**: Nodes publish Ed25519-signed rotatable X25519 prekey bundles via Scuttlebutt (`prekey`, max 2 secrets in RAM). Pairwise DMs use X3DH + Double Ratchet with contributory DH checks, HKDF/HMAC KDF chains, bounded skipped-key buffers (100 keys, max skip 64, 24h TTL), simultaneous-initiation tie-breaking, replay rejection, and graceful ECIES v2 fallback before prekeys converge.
+- **Forward-Secret Broadcast & Rooms (Epoch-Ratcheted Sender Keys)**: Group messages use O(1) symmetric chain-ratcheted ChaCha20-Poly1305 AEAD + dual Ed25519 `author_sig` & `envelope_sig`, with Sender Key distribution encrypted pairwise over Double Ratchet (or ECIES v2 fallback) and **automatic epoch rotation** on peer revocation, 500 messages, or 24h (zeroizing old chain keys so revoked members cannot decrypt future messages).
+- **Delegated Trust, Active Revocation & Key Rotation**: `TrustStore` (`trust.bin`, `0600`) evaluates signed `Invitation`, `Revocation`, and dual-signed `KeyRotation` records with revocation-first fixed-point semantics over a Founder → Admin → Member hierarchy (when `founder_pub_key` is pinned). Revocations immediately evict active peers across topology, Plumtree, chat, and file transfers. Planned `KeyRotation` transfers authority to a new key and retires the old key while preserving the historical invitation DAG.
+- **Authenticated Gossip & Sync**: Every Scuttlebutt entry is Ed25519-signed and version-monotonic. Paginated history sync serves only Broadcast/Room messages (never private DMs), verifies original `author_sig` on every synced record, and is completely disabled in `ephemeral_mode`.
+- **E2EE File Transfer (`mesh-node/file/1`)**: Per-transfer random 32-byte ChaCha20-Poly1305 keys travel end-to-end inside the Double Ratchet / Sender Key `ChatContent::FileOffer` ciphertext. Secondary QUIC streams enforce peer admission, non-revocation, DM recipient-only authorization, a 4-stream concurrency semaphore, configurable size caps (50 MiB default), per-chunk AAD (`mesh-file-v1:` + `transfer_id` + `idx` + `is_final`), constant-time SHA-256 verification, cross-platform filename sanitization, `0600` `.part` staging with immediate cleanup on tamper/error, and non-overwriting atomic rename.
+- **Encrypted Local History (`MCH2`) & DoS Hardening**: TUI history is encrypted at rest (`MCH2`, per-record AEAD, `0600`). Wire framing enforces a 256 KiB frame cap, admission gates block unadmitted gossip/direct/file traffic, transport sends are mutex-free with bounded timeouts, sync/typing/knock queues are rate-limited and bounded, and remote strings are stripped of ANSI escape sequences and control characters before terminal rendering.
 
 ---
 
 ## Testing
 
 ```sh
-# Unit tests (crypto, invitation, membership, plumtree, topology, codec, router)
+# All tests (hermetic, parallel, 100% offline)
+cargo test --offline --locked
+
+# Individual suites
 cargo test --lib
-
-# Integration tests (multi-node bootstrap, broadcast, encrypted chat, invitations, history sync)
 cargo test --test integration
-
-# Custom relay tests (in-process token-gated relay + pkarr server)
 cargo test --test relay
-
-# All tests
-cargo test
+cargo test --bin mesh-chat-tui
+cargo test --bin mesh-chat
 ```
 
-Integration tests are hermetic (relays + mDNS + address lookup disabled, seed-based bootstrap on loopback) and run in parallel — no special flags needed. The relay tests run iroh's in-process test relay / pkarr servers (dev-dependency features `iroh/test-utils`, `iroh-relay/server`; production builds are unaffected). iroh requires Rust 1.91+.
+Integration tests are hermetic (loopback bind, relays + mDNS + address lookup disabled, seed-ticket bootstrap) and run cleanly in parallel. Relay tests spin up in-process token-gated `iroh-relay` and pkarr servers (`dev-dependencies` only).
 
-### Test coverage
+### Test Coverage (`296 passed, 0 failed, 1 ignored`, 0 warnings)
 
-- 105 library unit tests: crypto roundtrips, sign/verify, invitation create/verify/tamper, Scuttlebutt anti-entropy, phi accrual detector, Plumtree state machine, protocol codec, message routing
-- 15 integration tests (+1 `#[ignore]`d n0 relay smoke test needing internet): single node lifecycle, two-node bootstrap (seed ticket), three-node cluster formation, Plumtree broadcast delivery, graceful leave, encrypted broadcast chat, direct message delivery, invitation accept/reject, history sync on join, simultaneous dial, dual-stack `--port` bind
-- 5 relay tests: right token → two nodes connect via a relay-only ticket and chat; wrong token → refused; ticket relay outside the node's own map gets no token → refused (and the open-relay control connects); custom address lookup publishes to a local pkarr server
-- (included above) netcfg unit tests: seed parsing, relay/discovery settings → iroh config (errors, env token override, QAD port), TOML round-trips, CLI flags, identity file, token redaction in Debug; 13 TUI tests: old-format config.toml, parse errors without secrets, setup wizard relay steps, TestBackend render checks (masked token, relay in status bar / identity popup, wrapped error popup)
+- **188 library unit tests (`src/lib.rs`)**: Ed25519/X25519/HKDF/PBKDF2/ECIES/SAS crypto, `MKS1` keystore, X3DH + Double Ratchet + Epoch Sender Keys, `ChatContent` rich payloads & `FileOffer`, `file_transfer` filename sanitization / non-overwrite / chunk AEAD & tamper rejection, `TrustStore` delegation/revocation/`KeyRotation`, signed Scuttlebutt anti-entropy, phi accrual + ghost expiry, Plumtree state machine, `mesh-node/2` codec bounds, `MessageRouter` spoofing/admission gates, lock-free transport, `netcfg` / `mesh-invite://v1` bundles, and 5-stage `doctor` diagnostics
+- **54 `mesh-chat-tui` unit & `TestBackend` tests**: UTF-8/emoji `TextInput`, wrapped-row scroll, setup wizard + relay mismatch + invite bundle parsing, multi-profile isolation, `MCH2` encrypted history & legacy migration, multi-pane routing, rich messaging mutations, `/search`, `/verify`, `/knocks`, `/diag`, `/send`/`/accept`/`/decline`/`/transfers`, and live file progress bar rendering
+- **5 `mesh-chat` CLI/JSON unit tests**: ANSI sanitization, member disambiguation, `--join`/`--diagnose` CLI parsing, and full NDJSON command & event round-trips (including file transfer commands & events)
+- **1 `mesh-node` CLI unit test**: `doctor` subcommand & `--diagnose` flag parsing
+- **42 integration tests (`tests/integration.rs`)** (+1 `#[ignore]`d n0 relay smoke test needing internet): lifecycle, bootstrap, cluster formation, Plumtree broadcast, graceful leave & restart recovery, dual-stack `--port` bind, unadmitted injection & spoofing rejection, active revocation eviction, Chat v2 & `#rooms`, DM privacy & delivery ACKs, typing & `/status` presence, one-step `mesh-invite://v1` bundles, knock-to-join approve/deny, live `diagnostics()`, multi-turn Double Ratchet DMs, post-revocation Epoch Sender Key exclusion, ephemeral FS mode, dual-signed `KeyRotation`, multi-chunk E2EE DM file transfer round-trip, and 3-node file transfer authorization & size-cap security
+- **6 in-process relay tests (`tests/relay.rs`)**: token-gated relay auth success/refusal, relay-map token isolation, custom pkarr address lookup, and `doctor` Stage 2 relay auth pass/fail
 
 ---
 
 ## Project Structure
 
-```
+```text
 mesh-node/
 ├── Cargo.toml
 ├── src/
-│   ├── lib.rs                      # Public API re-exports
-│   ├── main.rs                     # mesh-node CLI binary
+│   ├── lib.rs                      # Public library API re-exports
+│   ├── main.rs                     # mesh-node CLI binary & `doctor` subcommand
 │   ├── config.rs                   # MeshConfig, AddressLookupMode
-│   ├── netcfg.rs                   # Seed parsing, RelaySettings / DiscoverySettings, shared CLI flags, identity file
-│   ├── node.rs                     # MeshNode orchestrator
-│   ├── identity.rs                 # NodeId (= iroh EndpointId), NodeInfo { id }
+│   ├── netcfg.rs                   # Seeds, RelaySettings, DiscoverySettings, InviteBundleV1, NetArgs
+│   ├── diag.rs                     # 5-stage run_doctor, NodeDiagnostics, PeerLinkDiag, RelayDiag
+│   ├── node.rs                     # MeshNode orchestrator & public async API
+│   ├── identity.rs                 # NodeId (= iroh EndpointId), NodeInfo
 │   ├── event.rs                    # MeshEvent enum
-│   ├── error.rs                    # Error types
-│   ├── crypto.rs                   # Ed25519, X25519, ECIES, hex utils
-│   ├── invitation.rs               # Invitation + Revocation (create/verify)
-│   ├── router.rs                   # Stateless iroh message demuxer
+│   ├── error.rs                    # MeshError & Result
+│   ├── crypto.rs                   # Ed25519, X25519, HKDF-SHA256, PBKDF2-HMAC-SHA256, ECIES, SAS
+│   ├── keystore.rs                 # MKS1 authenticated passphrase-encrypted identity keystore
+│   ├── ratchet.rs                  # SignedPreKeyBundle, X3DH + DoubleRatchet, Epoch Sender Keys
+│   ├── file_transfer.rs            # mesh-node/file/1 E2EE chunked P2P file transfer engine
+│   ├── invitation.rs               # Invitation, Revocation, KeyRotation, Role, TrustRecord
+│   ├── router.rs                   # Admission-gated stateless iroh message demuxer
+│   ├── protocol/
+│   │   ├── codec.rs                # Bounded length-prefixed bincode framing (256 KiB cap)
+│   │   └── messages.rs             # Wire Message enum, RejectReason, SignedScuttlebuttEntry
 │   ├── chat/
-│   │   ├── actor.rs                # ChatActor: encrypt, decrypt, sync
-│   │   ├── message.rs              # ChatMessage, EncryptedEnvelope, wire format
-│   │   └── history.rs              # In-memory append-only message store
+│   │   ├── actor.rs                # ChatActor: Double Ratchet, Sender Keys, sync, typing, FileOffer
+│   │   ├── content.rs              # Versioned in-ciphertext ChatContent (Text/Reaction/Edit/Delete/FileOffer)
+│   │   ├── message.rs              # Channel, wire envelopes, canonical AAD & signing bytes
+│   │   └── history.rs              # Bounded deduplicated paginated in-memory chat history
 │   ├── membership/
-│   │   ├── actor.rs                # Scuttlebutt gossip + MembershipQuery handler
-│   │   ├── state.rs                # ScuttlebuttState (per-node KV namespaces)
-│   │   └── phi.rs                  # Phi accrual failure detector
+│   │   ├── actor.rs                # Signed Scuttlebutt gossip, TrustStore, JoinTokenStore, MembershipQuery
+│   │   ├── state.rs                # Signed per-node ScuttlebuttState KV namespaces
+│   │   ├── trust.rs                # Durable Founder/Admin/Member TrustStore & KeyRotation evaluation
+│   │   └── phi.rs                  # Phi accrual failure detector + ghost expiry
 │   ├── plumtree/
-│   │   ├── actor.rs                # Plumtree epidemic broadcast
-│   │   └── state.rs                # Eager/lazy peer sets, IHave timers, message cache
+│   │   ├── actor.rs                # Plumtree epidemic broadcast + authenticated Message::Direct
+│   │   └── state.rs                # Eager/lazy peer sets, IHave timers, bounded message cache
 │   ├── topology/
-│   │   ├── actor.rs                # Connect/leave/rebalance + invitation/revocation check
-│   │   └── graph.rs                # Adjacency list with degree constraints
+│   │   ├── actor.rs                # Connect/leave/rebalance, invitation/token gate, knock-to-join queue
+│   │   ├── departed.rs             # Bounded recently-departed peer tracking
+│   │   └── graph.rs                # Degree-constrained adjacency graph
 │   ├── discovery/
-│   │   └── actor.rs                # Discovery lifecycle (mDNS subscribe + seed-ticket dial)
+│   │   └── actor.rs                # mDNS LAN discovery, seed-ticket dial, runtime seed management
 │   ├── transport/
-│   │   └── iroh.rs                 # iroh QUIC transport: Endpoint + Router/ProtocolHandler accept loop + per-peer framed bi-stream
+│   │   └── iroh.rs                 # iroh 1.0 Endpoint + multi-ALPN Router (mesh-node/2 & mesh-node/file/1)
+│   ├── model/                      # Optional Stateright formal model-checking suite (--features model-check)
 │   └── bin/
-│       ├── mesh_chat.rs            # Minimal stdin/stdout chat client
-│       └── mesh_chat_tui/          # Full TUI chat client (ratatui)
-│           ├── main.rs
-│           ├── app.rs              # App state, run loop, event handling
-│           ├── config.rs           # Identity + config persistence
+│       ├── mesh_chat.rs            # Interactive CLI & --json headless NDJSON bot client
+│       ├── model_check.rs          # Stateright model checker binary
+│       └── mesh_chat_tui/          # Full interactive TUI client (ratatui)
+│           ├── main.rs             # clap TuiArgs, --profile, --diagnose, --export/import-identity
+│           ├── app.rs              # Non-blocking App state, panes, commands, transfers, events
+│           ├── config.rs           # Profile dirs, config.toml, MCH2 encrypted history, known_peers
 │           └── ui/
-│               ├── mod.rs
-│               ├── theme.rs        # Tailwind color palette
-│               ├── chat.rs         # Messages + input + sidebar
-│               ├── setup.rs        # First-run wizard
-│               └── popup.rs        # Invite, members, help, identity
+│               ├── chat.rs         # Tab bar, wrapped messages, progress bar, responsive sidebar
+│               ├── input.rs        # UTF-8/emoji-safe scrolling TextInput widget
+│               ├── popup.rs        # Invite, Members, Knocks, Diag, Search, Verify, ExportKey, Help, Identity
+│               ├── setup.rs        # First-run wizard (invite bundles, relay mismatch, masked token)
+│               └── theme.rs        # Color palette & deterministic nick colors
 └── tests/
-    ├── integration.rs              # Multi-node integration tests
-    └── relay.rs                    # Custom relay / token / pkarr tests (in-process servers)
+    ├── integration.rs              # 42 hermetic multi-node integration tests (+1 ignored n0 smoke test)
+    └── relay.rs                    # 6 in-process custom relay, token, pkarr & doctor tests
 ```
-
----
-
-## Security Model
-
-- **Identity**: Ed25519 keypairs. The 32-byte seed in `identity.key` IS your identity — treat it like a private key.
-- **Encryption**: Every chat message is encrypted per-recipient using ECIES (ephemeral X25519 Diffie-Hellman + SHA-256 KDF + ChaCha20-Poly1305). Only the intended recipient can decrypt.
-- **Invitation**: Signed by the sponsor's Ed25519 key, verified by all nodes. Propagated via Scuttlebutt.
-- **Revocation**: Same mechanism as invitations. Any member can revoke any key. Revocation overrides invitation.
-- **Transport**: The transport itself is encrypted and authenticated by iroh — QUIC over TLS, with each connection authenticated by the peer's ed25519 node identity (the NodeId). On top of that, chat payloads carry an additional **application-layer end-to-end** encryption (per-recipient ECIES), so even relays and intermediary nodes never see message contents. Relays only ever observe encrypted connection metadata.
-- **No forward secrecy**: A compromised long-term key can decrypt past messages if ciphertext was captured. Forward secrecy via ratcheting is planned for v2.
-- **Trust model**: Any member can invite or revoke anyone (one-approver). There is no consensus or voting — this is designed for small trusted groups, not adversarial environments.
